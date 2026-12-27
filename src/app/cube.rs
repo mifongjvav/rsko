@@ -804,6 +804,7 @@ impl App {
     }
 
     fn cube_close_tab(&mut self, idx: usize) {
+        let old_selected = self.cube.selected;
         let Some(&id) = self.tabs.get(idx) else {
             return;
         };
@@ -812,20 +813,29 @@ impl App {
             return;
         }
         let n = self.tabs.len();
-        let selected = if let Some(active_idx) = self.tab_index(self.active_tab) {
-            active_idx.min(n - 1)
-        } else {
+        // Keep the overview highlight where the user expects it:
+        // - deleting the highlighted tab selects the next tab at the same slot
+        //   (or the new last tab when deleting the last one);
+        // - closing a different tab (e.g. via face ×) keeps the highlighted tab
+        //   selected, shifting its index if an earlier tab was removed.
+        let selected = if idx == old_selected {
             idx.min(n - 1)
+        } else if idx < old_selected {
+            (old_selected - 1).min(n - 1)
+        } else {
+            old_selected.min(n - 1)
         };
         self.cube.selected = selected;
         if self.overview_style == OverviewStyle::Cube {
             let target = nearest_angle(cube_target_angle(selected, n), self.cube.angle);
             self.cube.target_angle = target;
         } else {
-            self.cube.stack_scroll = self
-                .cube
-                .stack_scroll
-                .clamp(-0.3, (n.saturating_sub(1)) as f32 + 0.3);
+            if idx < old_selected {
+                self.cube.stack_scroll = (self.cube.stack_scroll - 1.0).max(0.0);
+            }
+            let max_scroll = n.saturating_sub(1) as f32;
+            self.cube.stack_scroll = self.cube.stack_scroll.clamp(0.0, max_scroll);
+            self.cube.stack_scroll_vel = 0.0;
         }
         self.cube.pending_switch = None;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
@@ -865,7 +875,7 @@ impl App {
                 self.cube_close();
             }
             WinitKey::Named(NamedKey::Backspace) | WinitKey::Named(NamedKey::Delete) => {
-                let idx = self.cube.selected;
+                let idx = self.cube.selected.min(self.tabs.len().saturating_sub(1));
                 self.cube_close_tab(idx);
             }
             WinitKey::Character(s) => match s.as_str() {
