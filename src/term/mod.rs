@@ -1295,8 +1295,14 @@ impl Terminal {
             self.tabs.truncate(new_cols);
             self.prompt_marks.clear();
         } else {
-            // Rows-only resize. Shrinking the main screen pushes the dropped
-            // top rows into scrollback, keeping every line.
+            // Rows-only resize. Ignore empty padding rows below the cursor,
+            // then (if the remaining content still doesn't fit) push the
+            // oldest top rows into scrollback so the cursor stays visible.
+            while self.main_screen.len() > main_cursor.0 + 1
+                && self.main_screen.last().is_some_and(|r| r.is_blank())
+            {
+                self.main_screen.pop();
+            }
             if new_rows < self.main_screen.len() {
                 let removed = self.main_screen.len() - new_rows;
                 let drained: Vec<Row> = self.main_screen.drain(..removed).collect();
@@ -1364,6 +1370,11 @@ impl Terminal {
         // When the alt screen is active, main_screen still keeps the main
         // buffer, so `h + cursor_row` is the absolute main cursor line.
         let cursor_row_abs = (h + cursor_row).min(all.len() - 1);
+        // Trailing blank padding rows below the cursor are not scrollback
+        // content: reflowing them must not push older real lines into history.
+        while all.len() > cursor_row_abs + 1 && all.last().is_some_and(|r| r.is_blank()) {
+            all.pop();
+        }
 
         let mut out_rows: Vec<Row> = Vec::with_capacity(all.len() + new_rows);
         let mut cursor_new_abs = 0usize;

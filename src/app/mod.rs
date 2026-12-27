@@ -40,6 +40,13 @@ use cursor::CursorAnim;
 use fade::TextFade;
 use vfx::VfxSystem;
 
+/// Wait for interactive window resizes to pause before reflowing the active
+/// terminal and sending the new dimensions to the shell. Reflowing and
+/// signaling the shell on every resize event races shell prompt redraws
+/// (notably fish + Tide) and leaves prompt fragments behind; coalescing to one
+/// final resize mirrors foot's `resize-delay-ms` behavior.
+const ACTIVE_RESIZE_DELAY: Duration = Duration::from_millis(100);
+
 // -------------------------------------------------------------------------
 // Small UI state types
 // -------------------------------------------------------------------------
@@ -630,6 +637,11 @@ pub struct App {
     pub taa_frame: u32,
     pub taa_was_moving: bool,
     pub taa_reset_pending: bool,
+    /// Latest window size waiting to be applied to the active tab after the
+    /// interactive resize settles.
+    pub pending_window_size: Option<(u32, u32)>,
+    /// Deadline for applying `pending_window_size`.
+    pub active_resize_due: Option<Instant>,
     /// Deferred resize of inactive tabs while the window is being resized.
     pub inactive_resize_due: Option<Instant>,
     /// Remaining inactive tab ids to resize incrementally after a resize.
@@ -683,6 +695,8 @@ impl App {
             taa_frame: 0,
             taa_was_moving: false,
             taa_reset_pending: false,
+            pending_window_size: None,
+            active_resize_due: None,
             inactive_resize_due: None,
             inactive_resize_queue: Vec::new(),
             tab_rotate: None,
@@ -1235,6 +1249,8 @@ impl App {
         let old_cfg = std::mem::replace(&mut self.config, new_cfg);
         let cfg = self.config.clone();
         let window = self.window.clone();
+        // The layout is recomputed below with the current window size.
+        self.cancel_pending_active_resize();
         if self.overview_style != cfg.ui.overview_style {
             self.overview_style = cfg.ui.overview_style;
             self.reset_overview_style_motion();
@@ -2059,6 +2075,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.pending_drop.is_some() {
             self.poll_tab_drop(now);
         }
+        if self.active_resize_due.is_some_and(|due| now >= due) {
+            self.active_resize_due = None;
+            self.apply_pending_active_resize(now);
+        }
         if self.inactive_resize_due.is_some() {
             self.process_inactive_resize(now);
         }
@@ -2068,6 +2088,7 @@ impl ApplicationHandler<UserEvent> for App {
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
         let preview_pending = cube_visible
             && !rotate_animating
+            && self.active_resize_due.is_none()
             && self.inactive_resize_due.is_none()
             && self.state.as_ref().is_some_and(|st| {
                 !st.renderer.has_fresh_previews(&self.tabs) || !self.preview_dirty.is_empty()
@@ -2082,6 +2103,9 @@ impl ApplicationHandler<UserEvent> for App {
             } else {
                 wake_cap = wake_cap.min(preview_due);
             }
+        }
+        if let Some(due) = self.active_resize_due {
+            wake_cap = wake_cap.min(due);
         }
         if let Some(due) = self.inactive_resize_due {
             wake_cap = wake_cap.min(due);
@@ -2223,14 +2247,42 @@ impl App {
         }
         if let Some(st) = self.state.as_mut() {
             st.renderer.resize(width, height);
-            st.recompute_layout(width, height, &self.config);
         }
+        // Keep the current grid visible (clipped/extended by the renderer)
+        // while the user drags; apply the actual reflow and PTY size change
+        // once the resize has been idle for ACTIVE_RESIZE_DELAY.
+        self.pending_window_size = Some((width, height));
+        self.active_resize_due = Some(Instant::now() + ACTIVE_RESIZE_DELAY);
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    fn apply_pending_active_resize(&mut self, now: Instant) {
+        let Some((width, height)) = self.pending_window_size.take() else {
+            self.active_resize_due = None;
+            return;
+        };
+        if let Some(st) = self.state.as_mut() {
+            st.recompute_layout(width, height, &self.config);
+            self.last_preview_update = now - Duration::from_secs(5);
+            self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
+            self.preview_dirty.insert(self.active_tab);
+            if let Some(st) = self.state.as_mut() {
+                st.now = now;
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn cancel_pending_active_resize(&mut self) {
+        self.pending_window_size = None;
+        self.active_resize_due = None;
     }
 
     pub(super) fn zoom_font(&mut self, steps: f32) {
@@ -2245,8 +2297,10 @@ impl App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        let mut applied = false;
         match FontEngine::new(&cfg.font, st.scale_factor) {
             Ok(font) => {
+                applied = true;
                 st.font = font;
                 st.pad_x = (cfg.window.padding_x * st.scale_factor).round();
                 st.pad_y = (cfg.window.padding_y * st.scale_factor).round() + st.titlebar_h;
@@ -2281,6 +2335,9 @@ impl App {
                 log::error!("font zoom failed: {e:#}");
             }
         }
+        if applied {
+            self.cancel_pending_active_resize();
+        }
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
@@ -2296,8 +2353,10 @@ impl App {
         if (sf - st.scale_factor).abs() < 1e-4 {
             return;
         }
+        let mut applied = false;
         match FontEngine::new(&cfg.font, sf) {
             Ok(font) => {
+                applied = true;
                 st.font = font;
                 st.scale_factor = sf;
                 st.pad_x = (cfg.window.padding_x * sf).round();
@@ -2322,6 +2381,9 @@ impl App {
                 }
             }
             Err(e) => log::error!("failed to rebuild fonts for new scale factor: {e:#}"),
+        }
+        if applied {
+            self.cancel_pending_active_resize();
         }
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);

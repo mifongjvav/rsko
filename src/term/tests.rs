@@ -275,6 +275,43 @@ fn resize_rows_shrinking_pushes_top_to_history() {
 }
 
 #[test]
+fn rows_resize_ignores_trailing_blank_padding_rows() {
+    let (mut t, mut p) = new_term(20, 30);
+    feed_str(&mut t, &mut p, "line1\r\nline2\r\nprompt");
+    assert_eq!(t.history.len(), 0);
+    // The cursor is on row 2; rows 3..29 are empty padding. Shrinking rows
+    // must discard that padding rather than scrolling real content into
+    // history on every resize step.
+    for rows in [27usize, 24, 18, 10, 6, 3] {
+        t.resize(20, rows);
+        assert_eq!(t.history.len(), 0, "rows={rows}");
+        assert_eq!(t.rows, rows);
+        assert_eq!(row_text(&t, 0), "line1");
+        assert_eq!(row_text(&t, 1), "line2");
+        assert_eq!(row_text(&t, 2), "prompt");
+        assert_eq!(t.cursor_row, 2);
+    }
+}
+
+#[test]
+fn reflow_does_not_wrap_trailing_blank_padding_into_history() {
+    let (mut t, mut p) = new_term(20, 20);
+    feed_str(&mut t, &mut p, "abcdefghijklmnopqrst\r\nabcdefghij");
+    // Reflow at narrower widths needs 5 rows for the two logical lines. The
+    // eight blank padding rows below the cursor must not consume screen rows
+    // and push real lines into scrollback.
+    for cols in [8usize, 6, 4, 2] {
+        t.resize(cols, 20);
+        assert_eq!(t.history.len(), 0, "cols={cols}");
+        let cur = row_text(&t, t.history.len() + t.cursor_row);
+        assert!(
+            cur.is_empty() || cur.ends_with('j'),
+            "cols={cols} cur={cur:?}"
+        );
+    }
+}
+
+#[test]
 fn osc_title_link_clipboard_and_colors() {
     let (mut t, mut p) = new_term(20, 4);
     feed_str(

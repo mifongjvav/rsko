@@ -179,6 +179,12 @@ impl Row {
             .get_or_insert_with(|| Box::new(RowExtras::default()))
     }
 
+    /// True when every cell is the default blank and there are no extras.
+    pub fn is_blank(&self) -> bool {
+        self.cells.iter().all(|c| c.is_default_blank())
+            && self.extras.as_ref().is_none_or(|e| e.is_empty())
+    }
+
     pub fn cleanup_extras(&mut self) {
         if let Some(e) = &self.extras {
             if e.is_empty() {
