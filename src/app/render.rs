@@ -1018,7 +1018,7 @@ impl App {
         // Newly displayed output text fades in (active-grid rows at live
         // bottom only; history scrollback, alt screen and animations=off do
         // not fade).
-        let fade_ms_cfg = if cfg.ui.animations {
+        let fade_ms_cfg = if cfg.ui.animations && cfg.ui.text_fade {
             cfg.ui.text_fade_ms
         } else {
             0
@@ -1083,12 +1083,20 @@ impl App {
                 let inverse = attrs & A_INVERSE != 0;
                 let hidden = attrs & A_HIDDEN != 0;
                 let blink = attrs & A_BLINK != 0;
-                let blink_visible = !blink
-                    || if attrs & A_BLINK_FAST != 0 {
-                        text_blink_fast
-                    } else {
-                        text_blink_slow
-                    };
+                let blink_fast = attrs & A_BLINK_FAST != 0;
+                let blink_factor = if !blink {
+                    1.0
+                } else if cfg.ui.text_blink_fade {
+                    st.text_blink_alpha(now, blink_fast)
+                } else if if blink_fast {
+                    text_blink_fast
+                } else {
+                    text_blink_slow
+                } {
+                    1.0
+                } else {
+                    0.0
+                };
                 let superscript = attrs & A_SUPERSCRIPT != 0;
                 let subscript = attrs & A_SUBSCRIPT != 0;
                 let strike = attrs & A_STRIKE != 0;
@@ -1162,7 +1170,7 @@ impl App {
                         .push(UiInstance::rect(x, y, width, ch, lin_rgba(bg, bg_a)));
                 }
 
-                if hidden || !blink_visible {
+                if hidden || blink_factor <= 0.001 {
                     flush_run(
                         &mut st.renderer,
                         &mut st.font,
@@ -1185,9 +1193,10 @@ impl App {
                 };
                 let cell_baseline = baseline_y + script_shift;
 
-                let fg_alpha = (if dim { 0.62 } else { 1.0 }) * fade_a;
+                let vis_a = fade_a * blink_factor;
+                let fg_alpha = (if dim { 0.62 } else { 1.0 }) * vis_a;
                 let fg_lin = lin_rgba(fg, fg_alpha);
-                let shadow_color = text_shadow_color(bold, fg_lin, fade_a, text_shadow);
+                let shadow_color = text_shadow_color(bold, fg_lin, vis_a, text_shadow);
                 let ul_thickness = st.font.underline_thickness;
                 let ul_y = baseline_y + st.font.underline_offset;
                 let ul_base_rgb = row.ul_color(col).unwrap_or(fg);

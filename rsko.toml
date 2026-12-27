@@ -100,8 +100,12 @@ wheel_lines = 3.0
 # 查找栏、右键菜单、新输出文本的淡入/滑入动画
 animations = true
 fade_ms = 120
+# 新输出文本淡入（默认开启；同时需要 animations = true 且 text_fade_ms > 0）
+text_fade = true
 # 新输出文本淡入时长（毫秒；0 = 关闭；备用屏/应用内重绘不启用）
 text_fade_ms = 70
+# ANSI 闪烁文本（SGR 5/6）使用平滑淡入淡出，而不是硬开/硬关（默认关闭）
+text_blink_fade = false
 # 文本阴影：普通字符为深色阴影，粗体字符使用字符自身颜色
 text_shadow = true
 # 滚动时在右侧显示一条自动淡出的滚动条

@@ -821,6 +821,19 @@ impl State {
         elapsed < period_ms / 2
     }
 
+    /// Smooth opacity for SGR 5/6 blinking text when `ui.text_blink_fade` is
+    /// enabled: 1 at the start of the period, fading to 0 at the midpoint and
+    /// back to 1.
+    pub fn text_blink_alpha(&self, now: Instant, fast: bool) -> f32 {
+        let period_ms = if fast { 500.0f64 } else { 1000.0f64 };
+        let elapsed_ms = now
+            .saturating_duration_since(self.text_blink_origin)
+            .as_secs_f64()
+            * 1000.0;
+        let phase = (elapsed_ms % period_ms) / period_ms;
+        (0.5 + 0.5 * (phase * std::f64::consts::TAU).cos()) as f32
+    }
+
     /// Whether new terminal content should be held back by synchronized
     /// output (DEC private mode 2026) until its deadline expires.
     pub fn sync_output_blocking(&self, now: Instant) -> bool {
@@ -963,11 +976,18 @@ impl State {
             return true;
         }
         if cfg.ui.animations
+            && cfg.ui.text_fade
             && cfg.ui.text_fade_ms > 0
             && !self.term.alt_active
             && self.text_fade.is_active(now, cfg.ui.text_fade_ms)
         {
             return true;
+        }
+        if cfg.ui.text_blink_fade {
+            let (slow, fast) = self.term.has_blinking_cells();
+            if slow || fast {
+                return true;
+            }
         }
         if self.search.open && self.search_anim < 1.0 {
             return true;

@@ -39,7 +39,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 - **VT 兼容性**：完整实现常用控制序列与模式：
   - C0/C1 控制、CSI 光标/擦除/插入/删除/滚动、滚动区域 DECSTBM、原点模式、插入模式、制表位、DECALN、软/硬复位；
   - 备用屏幕（47 / 1047 / 1048 / 1049）以及主/备屏独立的 Kitty 键盘栈；
-  - 真彩色（分号与冒号两种 SGR 38/48/58 形式）、256 色、`38/48/58` 的颜色，以及粗体/暗色/斜体/下划线样式与下划线颜色/慢闪(5)/快闪(6)/反显/隐藏/删除线/上划线/上标(73)/下标(74) 等 SGR 属性；慢闪与快闪文本会按 1s / 0.5s 周期真正闪烁；
+  - 真彩色（分号与冒号两种 SGR 38/48/58 形式）、256 色、`38/48/58` 的颜色，以及粗体/暗色/斜体/下划线样式与下划线颜色/慢闪(5)/快闪(6)/反显/隐藏/删除线/上划线/上标(73)/下标(74) 等 SGR 属性；慢闪与快闪文本会按 1s / 0.5s 周期真正闪烁（默认硬开/硬关；`ui.text_blink_fade = true` 时平滑淡入淡出）；
   - Kitty 键盘协议：`CSI > flags u` 压栈、`CSI < n u` 出栈、`CSI = flags ; mode u` 增强、`CSI ? u` 查询；支持消歧、事件上报、备用键值、全键上报、文本上报与序列号；
   - 鼠标上报：X10 / 1000 / 1002 / 1003，编码支持 SGR (1006)、UTF-8 (1005)、urxvt (1015)、X10；备用屏滚轮在没有鼠标上报时会转换为方向键，方便 `less`/`man` 滚动；
   - 括号粘贴（2004）、焦点上报（1004）、同步输出（2026，真正延迟合帧，收到关闭序列或 150ms 安全超时后统一刷新）、修改其他键状态（2048）等；
@@ -75,7 +75,8 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 - **光标轻微阴影**：`cursor.glow = true` 时不再给光标套大范围光晕，而是使用与光标完全同心（0 偏移）的紧凑光标色柔光（颜色取 `colors.cursor`，约 2px 模糊、低透明度）；光晕随光标呼吸缩放，并沿用网格边缘淡出，不会溢出内边距或覆盖其他 UI。`glow_intensity` 控制阴影深浅。
 - **紧凑面板阴影**：查找栏阴影从 18px 大光晕缩小到约 5px 的柔和投影，不再拖出巨大黑边。
 - **光标粒子 VFX（Neovide 同款）**：沿光标移动轨迹生成粒子，默认开启全部三种 `["railgun", "torpedo", "pixiedust"]`，可多选 `railgun`（螺旋小环）、`torpedo`（散射圆环）、`pixiedust`（漂浮方块）。物理参数与 Neovide 对齐（`vfx_opacity`、`vfx_particle_lifetime`、`vfx_particle_density`、`vfx_particle_speed`、`vfx_particle_phase`、`vfx_particle_curl`），所有特效都裁剪在终端网格内并在边界柔和淡出，不会溢出窗口或被裁出硬边。
-- **新文本淡入**：正常屏幕（主屏）底部新写入/变化的字符与色块按 `ui.text_fade_ms`（默认 70ms，`0` 关闭）从透明平滑淡入；整行新输出共享同一出生时间所以仍按整段 shaping，逐字流式输出也不会卡。删除/清空立即生效不淡出；历史回滚行、备用屏（vim/btop 等 TUI）、`ui.animations = false` 不启用，避免干扰全屏应用。
+- **新文本淡入**：正常屏幕（主屏）底部新写入/变化的字符与色块按 `ui.text_fade`（默认开启）与 `ui.text_fade_ms`（默认 70ms，`0` 关闭）从透明平滑淡入；整行新输出共享同一出生时间所以仍按整段 shaping，逐字流式输出也不会卡。删除/清空立即生效不淡出；历史回滚行、备用屏（vim/btop 等 TUI）、`ui.animations = false` 或 `ui.text_fade = false` 不启用，避免干扰全屏应用。
+- **ANSI 闪烁文本淡入淡出**：`SGR 5/6` 默认按周期硬切显示/隐藏；在配置中开启 `ui.text_blink_fade = true` 后改为平滑的余弦淡入淡出（默认关闭）。
 - **自制着色器渲染协议（终端内 GLSL）**：通过自定义 DCS `ESC P + s <header>\n<GLSL 源码> ESC \` 在终端里嵌入并实时渲染 GLSL fragment shader：
   - header 使用空白分隔的 `key=value`：`cmd=set|delete|clear`、`id=<u32>`（0/省略自动分配，重复 id 会替换旧 shader）、`cols=<单元格列数>`、`rows=<单元格行数>`、`mode=auto|full|shadertoy`（默认 auto：定义 `mainImage` 且无 `main` 时按 Shadertoy 包装，否则按完整 GLSL 处理）；
   - **完整 GLSL 450 fragment shader**：自有 `#version`/`void main()`、多个函数/结构体/数组/矩阵/循环/`switch`/位运算/导数/`discard`、自定义输出变量（支持 `gl_FragColor` 回退与 `gl_FragDepth` 安全忽略）；`in` varying 会自动合成一个全屏四边形顶点阶段（`vec2` 为矩形内 uv、标量取 u、int/uint 为 0），无需另写 vertex shader；同时兼容旧式 `varying`、`texture2D()` 等写法；
@@ -122,7 +123,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[colors]` | 可选的 One Half Dark 覆盖项：背景/前景/光标/选区/匹配高亮/UI 颜色，以及 16 色 `palette` |
 | `[cursor]` | `style`（默认 `bar`，可选 `block`/`underline`）、`blink`、`blink_style`（`expand` 默认 / `smooth` / `blink`）、`blink_interval_ms`、`smooth`、`duration_ms`（长动画，默认 90）、`short_duration_ms`（短跳，默认 45）、`trail`、`trail_size`（Neovide 式前/后角滞后，默认 0.8）、`trail_length`（额外残影个数，默认 0 关闭）、`glow`、`glow_intensity`、`vfx`（粒子模式列表，默认开启全部三种：`["railgun", "torpedo", "pixiedust"]`）、`vfx_opacity`、`vfx_particle_lifetime`、`vfx_particle_density`、`vfx_particle_speed`、`vfx_particle_phase`、`vfx_particle_curl` |
 | `[scrolling]` | `smooth`、`duration_ms`、`wheel_lines` |
-| `[ui]` | `animations`、`fade_ms`、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms` |
+| `[ui]` | `animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms` |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
 

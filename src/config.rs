@@ -181,10 +181,16 @@ pub struct ScrollingConfig {
 pub struct UiConfig {
     pub animations: bool,
     pub fade_ms: u64,
+    /// Enable fade-in for newly displayed output text in the active screen.
+    /// Also requires `animations = true` and `text_fade_ms > 0`.
+    pub text_fade: bool,
     /// Fade-in time for newly displayed output text in the active screen (ms).
     /// Set to 0 to disable; ignored on the alternate screen and when
     /// `animations = false`.
     pub text_fade_ms: u64,
+    /// Animate ANSI blinking text (SGR 5/6) with a smooth fade in/out instead
+    /// of a hard on/off toggle.
+    pub text_blink_fade: bool,
     /// Text shadow behind terminal glyphs (dark normally; glyph colour for bold).
     pub text_shadow: bool,
     pub scrollbar: bool,
@@ -321,7 +327,9 @@ impl Default for UiConfig {
         Self {
             animations: true,
             fade_ms: 120,
+            text_fade: true,
             text_fade_ms: 70,
+            text_blink_fade: false,
             text_shadow: true,
             scrollbar: true,
             scrollbar_fade_ms: 650,
@@ -521,6 +529,13 @@ mod tests {
     fn parse_text_validates_and_roundtrips_default() {
         let cfg = Config::parse_text(DEFAULT_CONFIG).expect("default config parses");
         assert_eq!(cfg.cursor.blink_style, CursorBlinkStyle::Expand);
+        assert!(cfg.ui.text_fade);
+        assert!(cfg.ui.text_fade_ms > 0);
+        assert!(!cfg.ui.text_blink_fade);
+        let overridden = Config::parse_text("[ui]\ntext_fade = false\ntext_blink_fade = true\n")
+            .expect("ui fade overrides parse");
+        assert!(!overridden.ui.text_fade);
+        assert!(overridden.ui.text_blink_fade);
         assert!(Config::parse_text("[ui]\ntext_fade_ms = 70\n").is_ok());
         assert!(Config::parse_text("[cursor]\nblink_interval_ms = 10\n").is_err());
         assert!(Config::parse_text("not valid toml =").is_err());

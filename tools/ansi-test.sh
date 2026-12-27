@@ -57,7 +57,7 @@ printf '\n%s\n' '== SGR attributes =='
 printf '\e[1mbold\e[0m \e[2mdim\e[0m \e[3mitalic\e[0m \e[7mreverse\e[0m \e[9mstrike\e[0m \e[53moverline\e[0m \e[8mhidden\e[0m\n'
 printf 'underline: \e[4:1msingle\e[0m \e[4:2mdouble\e[0m \e[4:3mcurly\e[0m \e[4:4mdotted\e[0m \e[4:5mdashed\e[0m\n'
 printf 'underline color: \e[4:1;58:2::255:60:60mred\e[0m \e[4:3;58:5:46mgreen\e[0m\n'
-printf 'blink: \e[5;38;2;255;170;60mslow 1s\e[0m  \e[6;38;2;120;200;255mfast 0.5s\e[0m\n'
+printf 'blink: \e[5;38;2;255;170;60mslow 1s\e[0m  \e[6;38;2;120;200;255mfast 0.5s\e[0m (set ui.text_blink_fade = true for smooth fade)\n'
 printf 'script: x\e[73;38;2;255;170;60m2\e[0m, H\e[74;38;2;120;200;255m2\e[0mO (73 superscript / 74 subscript / 75 off)\n'
 
 printf '\n%s\n' '== synchronized output 2026 (2s animation) =='
