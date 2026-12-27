@@ -90,6 +90,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.5));
-    let alpha = clamp(in.params.y, 0.0, 1.0);
+    let alpha = clamp(in.params.y * sample.a, 0.0, 1.0);
     return vec4<f32>(rgb * alpha, alpha);
 }

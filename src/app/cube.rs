@@ -22,6 +22,8 @@ const CUBE_VIEW_PITCH: f32 = 0.26;
 const CUBE_PITCH_LIMIT: f32 = 0.65;
 const CUBE_FACE_GAP: f32 = 0.12;
 const CUBE_NEAR: f32 = 0.15;
+const CUBE_ZOOM_MIN: f32 = 0.45;
+const CUBE_ZOOM_MAX: f32 = 1.35;
 const CUBE_TAU: f32 = std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +54,9 @@ pub struct CubeState {
     pub pitch: f32,
     pub pitch_vel: f32,
     pub target_pitch: f32,
+    /// Smooth wheel zoom factor for the cube camera.
+    pub zoom: f32,
+    pub zoom_target: f32,
     /// Index into `App::tabs` currently facing the viewer in the cube.
     pub selected: usize,
     pub drag: Option<CubeDrag>,
@@ -78,6 +83,8 @@ impl Default for CubeState {
             pitch: CUBE_VIEW_PITCH,
             pitch_vel: 0.0,
             target_pitch: CUBE_VIEW_PITCH,
+            zoom: 1.0,
+            zoom_target: 1.0,
             selected: 0,
             drag: None,
             hover_close: None,
@@ -105,6 +112,8 @@ impl CubeState {
         self.pitch = CUBE_VIEW_PITCH;
         self.target_pitch = CUBE_VIEW_PITCH;
         self.pitch_vel = 0.0;
+        self.zoom = 1.0;
+        self.zoom_target = 1.0;
         self.drag = None;
         self.pending_switch = None;
         self.transient_switch = false;
@@ -164,7 +173,7 @@ struct CubeView {
 }
 
 impl CubeView {
-    fn new(w: f32, h: f32, cx: f32, cy: f32, fit_scale: f32, count: usize) -> Self {
+    fn new(w: f32, h: f32, cx: f32, cy: f32, fit_scale: f32, zoom: f32, count: usize) -> Self {
         let (_, apothem) = cube_prism(count);
         let tan_half = (CUBE_FOV_DEG * 0.5).to_radians().tan();
         let focal = (h * 0.5) / tan_half;
@@ -174,7 +183,7 @@ impl CubeView {
         // enough room for the header hint / bottom button overlay. The extra
         // 1.55 radius factor keeps multi-tab cubes from overflowing when the
         // selected face is yawed and pitched.
-        let k = (0.93 * fit_scale).clamp(0.05, 1.0);
+        let k = (0.93 * fit_scale * zoom.clamp(CUBE_ZOOM_MIN, CUBE_ZOOM_MAX)).clamp(0.05, 2.0);
         let cam_d = apothem * 1.55 + t_over / k;
         Self {
             w,
@@ -314,6 +323,7 @@ impl App {
             || self.cube.angle_vel.abs() > 0.01
             || (self.cube.pitch - self.cube.target_pitch).abs() > 0.0008
             || self.cube.pitch_vel.abs() > 0.01
+            || (self.cube.zoom - self.cube.zoom_target).abs() > 0.0008
     }
 
     pub(super) fn update_cube(&mut self, now: Instant) {
@@ -328,6 +338,11 @@ impl App {
             self.cube.anim += (target_anim - self.cube.anim) * k;
             if (self.cube.anim - target_anim).abs() < 0.002 {
                 self.cube.anim = target_anim;
+            }
+            let zk = 1.0 - (-dt * 16.0).exp();
+            self.cube.zoom += (self.cube.zoom_target - self.cube.zoom) * zk;
+            if (self.cube.zoom - self.cube.zoom_target).abs() < 0.0006 {
+                self.cube.zoom = self.cube.zoom_target;
             }
             if self.cube.drag.is_none() {
                 let stiffness = 190.0f32;
@@ -409,6 +424,8 @@ impl App {
             self.cube.pitch = 0.02;
             self.cube.target_pitch = CUBE_VIEW_PITCH;
             self.cube.pitch_vel = 0.0;
+            self.cube.zoom = 1.0;
+            self.cube.zoom_target = 1.0;
         }
         self.cube.target_angle = target;
         self.cube.drag = None;
@@ -419,6 +436,7 @@ impl App {
         self.cube.hover_plus = false;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = idx.min(self.tabs.len().saturating_sub(1));
+        self.preview_dirty.clear();
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -531,6 +549,9 @@ impl App {
         let to = rot.to;
         let delta = rot.delta;
         let start = rot.start;
+        let workspace_no = self.tab_index(to).map(|i| i + 1).unwrap_or(1);
+        let workspace_total = self.tabs.len();
+        let cfg = self.config.clone();
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -569,9 +590,23 @@ impl App {
         }
         faces.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-        let bg = lin_rgba(st.term.theme.background, 1.0);
+        let transparent = st.renderer.is_transparent();
+        let opacity = if transparent {
+            self.config.window.opacity.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        let bg = lin_rgba(st.term.theme.background, opacity);
         let mut frame = Frame::default();
-        frame.clear = premul(bg);
+        // Keep the window's opacity during the transition: leave the clear
+        // transparent so faces carry the terminal alpha without stacking a
+        // second opaque background underneath them.
+        frame.clear = if transparent {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            premul(bg)
+        };
+        frame.anti_alias = true;
         for (key, _a, _depth, clip, tint) in faces {
             frame.cube_faces.push(CubeFaceDraw {
                 key,
@@ -583,6 +618,18 @@ impl App {
                 chrome: 0.0,
             });
         }
+        let scale = st.scale_factor.clamp(0.75, 2.5);
+        let badge = format!("工作区 {workspace_no} / {workspace_total}");
+        draw_workspace_badge(
+            st,
+            &mut frame,
+            &badge,
+            w * 0.5,
+            h - 46.0 * scale,
+            scale,
+            1.0,
+        );
+        super::render::draw_custom_titlebar(st, &cfg, &mut frame);
         if let Err(e) = st.renderer.render(frame) {
             log::error!("render error: {e:#}");
         }
@@ -877,10 +924,13 @@ impl App {
         if !self.cube.open {
             return false;
         }
-        if delta_y > 0.0 {
-            self.cube_select_step(-1);
-        } else if delta_y < 0.0 {
-            self.cube_select_step(1);
+        if delta_y.abs() > 0.001 {
+            let factor = (delta_y * 0.12).exp();
+            let z = (self.cube.zoom_target * factor).clamp(CUBE_ZOOM_MIN, CUBE_ZOOM_MAX);
+            self.cube.zoom_target = z;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
         true
     }
@@ -939,6 +989,8 @@ impl App {
             self.cube.pitch = CUBE_VIEW_PITCH;
             self.cube.target_pitch = CUBE_VIEW_PITCH;
             self.cube.pitch_vel = 0.0;
+            self.cube.zoom = 1.0;
+            self.cube.zoom_target = 1.0;
         }
         self.cube.pending_switch = Some(target_idx);
         self.cube.drag = None;
@@ -1011,7 +1063,7 @@ impl App {
 
         // Layout: hint line at the top, new-tab pill anchored near the bottom,
         // and the cube fitted inside the space in between.
-        let hint_y = 16.0 * scale;
+        let hint_y = st.titlebar_h + 16.0 * scale;
         let top_margin = hint_y + st.font.cell_h + 10.0 * scale;
         let btn_label = format!("+ 新建标签页 ({})", n);
         let btn_h = (34.0 * scale).min((h - 8.0 * scale).max(18.0));
@@ -1022,7 +1074,8 @@ impl App {
         let fit_scale = (avail_h / h).min(avail_w / w).clamp(0.08, 1.0);
         let cx = w * 0.5;
         let cy = top_margin + avail_h * 0.5;
-        let view = CubeView::new(w, h, cx, cy, fit_scale, n);
+        let zoom = self.cube.zoom;
+        let view = CubeView::new(w, h, cx, cy, fit_scale, zoom, n);
         let hh = view.hh;
         let d = view.d;
         // Front-face size fraction (at yaw 0) used for shadow sizing.
@@ -1304,8 +1357,18 @@ impl App {
             false,
         );
 
-        let hint_full = "←/→ 或滚轮旋转 · 上下拖动倾斜 · Enter/点击切换 · × 删除标签 · 拖出窗口可撕下/移动到其他 rsko · Esc 关闭";
-        let hint_short = "←/→ 旋转 · 拖动倾斜 · Enter 切换 · × 删除 · 拖出撕下 · Esc 关闭";
+        let shown_idx = if cube.drag.is_some() {
+            let raw = (CUBE_VIEW_TILT - cube.angle) / step;
+            (raw.round() as isize).rem_euclid(n as isize) as usize
+        } else {
+            cube.selected.min(n.saturating_sub(1))
+        };
+        let osd = format!("工作区 {} / {}", shown_idx + 1, n);
+        let osd_y = (btn_y - 34.0 * scale).max(st.titlebar_h + 44.0 * scale);
+        draw_workspace_badge(st, frame, &osd, w * 0.5, osd_y, scale, anim);
+
+        let hint_full = "←/→ 旋转 · 滚轮缩放 · 上下拖动倾斜 · Enter/点击切换 · × 删除标签 · 拖出窗口可撕下/移动到其他 rsko · Esc 关闭";
+        let hint_short = "←/→ 旋转 · 滚轮缩放 · 拖动倾斜 · Enter 切换 · × 删除 · Esc 关闭";
         let hint_candidates = [hint_full, hint_short];
         let mut hint = hint_full;
         for candidate in hint_candidates {
@@ -1330,7 +1393,53 @@ impl App {
     }
 }
 
-fn truncate_cells(text: &str, max_cells: usize) -> String {
+/// Draw a compact centered workspace-number OSD pill on top of the cube /
+/// rotation frame (uses the full-window overlay pass).
+fn draw_workspace_badge(
+    st: &mut State,
+    frame: &mut Frame,
+    text: &str,
+    cx: f32,
+    y: f32,
+    scale: f32,
+    alpha: f32,
+) {
+    let text_w = ui_text_width(&st.font, text);
+    let h = 26.0 * scale;
+    let w = text_w + 24.0 * scale;
+    let x = cx - w * 0.5;
+    let theme = st.term.theme.clone();
+    frame.cube_ui.push(UiInstance::rounded(
+        x,
+        y,
+        w,
+        h,
+        h * 0.5,
+        lin_rgba(0x14161a, 0.82 * alpha),
+    ));
+    frame.cube_ui.push(UiInstance::border(
+        x,
+        y,
+        w,
+        h,
+        h * 0.5,
+        1.0 * scale,
+        lin_rgba(0xffffff, 0.18 * alpha),
+    ));
+    let baseline = y + (h - st.font.cell_h) * 0.5 + st.font.baseline;
+    st.renderer.push_ui_text(
+        &mut st.font,
+        &mut frame.cube_glyphs,
+        x + (w - text_w) * 0.5,
+        baseline,
+        text,
+        lin_rgba(theme.foreground, 0.95 * alpha),
+        false,
+        false,
+    );
+}
+
+pub(super) fn truncate_cells(text: &str, max_cells: usize) -> String {
     if max_cells == 0 {
         return String::new();
     }
@@ -1367,7 +1476,7 @@ mod tests {
         // Front face projected without yaw/pitch must have the same width and
         // height proportions as the terminal window (no vertical squashing).
         let (w, h) = (954.0f32, 1030.0f32);
-        let view = CubeView::new(w, h, w * 0.5, h * 0.5, 0.8, 4);
+        let view = CubeView::new(w, h, w * 0.5, h * 0.5, 0.8, 1.0, 4);
         let p = |lx, ly| view.project(0.0, 0.0, lx, ly).0;
         let tl = p(-1.0, -view.hh);
         let tr = p(1.0, -view.hh);
@@ -1390,7 +1499,7 @@ mod tests {
     #[test]
     fn cube_clip_matches_projection() {
         let (w, h) = (800.0f32, 600.0f32);
-        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 5);
+        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 1.0, 5);
         for (lx, ly) in [(-1.0, -view.hh), (1.0, view.hh)] {
             let (p, depth) = view.project(0.8, 0.2, lx, ly);
             let clip = view.clip(0.8, 0.2, lx, ly);
@@ -1406,7 +1515,7 @@ mod tests {
     fn cube_back_faces_are_facing_away() {
         let (w, h) = (800.0f32, 600.0f32);
         let (step, _) = cube_prism(4);
-        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 4);
+        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 1.0, 4);
         let (_, cp) = 0.26f32.sin_cos();
         let facing = |i: usize| {
             let a = i as f32 * step;

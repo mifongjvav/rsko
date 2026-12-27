@@ -691,16 +691,12 @@ impl App {
         let mut preview_redraw = false;
         if cube_visible {
             if self.inactive_resize_due.is_none() {
-                let due = now
-                    .saturating_duration_since(self.last_preview_update)
-                    .as_millis()
-                    >= 70;
                 let stale = self
                     .state
                     .as_ref()
                     .map(|st| !st.renderer.has_fresh_previews(&self.tabs))
                     .unwrap_or(false);
-                if due || stale {
+                if stale {
                     self.last_preview_update = now;
                     self.render_tab_previews_batch(now, 2);
                     preview_redraw = self
@@ -708,16 +704,29 @@ impl App {
                         .as_ref()
                         .map(|st| !st.renderer.has_fresh_previews(&self.tabs))
                         .unwrap_or(false);
+                } else if !self.preview_dirty.is_empty() {
+                    let due = now
+                        .saturating_duration_since(self.last_preview_update)
+                        .as_millis()
+                        >= 40;
+                    if due {
+                        self.last_preview_update = now;
+                        self.render_dirty_previews(now, 2);
+                    }
                 }
             }
-        } else if let Some(st) = self.state.as_mut() {
-            // Preview textures are only needed while the cube is visible.
-            st.renderer.clear_previews();
+        } else {
+            if let Some(st) = self.state.as_mut() {
+                // Preview textures are only needed while the cube is visible.
+                st.renderer.clear_previews();
+            }
+            self.preview_dirty.clear();
         }
-        let Some(mut frame) = self.build_frame() else {
+        let Some(mut frame) = self.build_frame(true) else {
             return;
         };
         if cube_visible {
+            frame.anti_alias = true;
             let cfg = self.config.clone();
             self.draw_cube_overlay(&mut frame, &cfg, now);
         }
@@ -781,6 +790,22 @@ impl App {
         self.preview_cursor = cursor;
     }
 
+    /// Render up to `budget` tabs whose contents changed since last preview.
+    pub(super) fn render_dirty_previews(&mut self, now: Instant, budget: usize) {
+        let mut rendered = 0;
+        while rendered < budget {
+            let Some(&id) = self.preview_dirty.iter().next() else {
+                break;
+            };
+            self.preview_dirty.remove(&id);
+            if !self.tabs.contains(&id) {
+                continue;
+            }
+            self.render_preview_for_tab(id, now);
+            rendered += 1;
+        }
+    }
+
     /// Build and render one tab's offscreen preview texture. Inactive tabs are
     /// swapped into `State` only for the duration of building their frame.
     pub(super) fn render_preview_for_tab(&mut self, id: u64, now: Instant) {
@@ -789,7 +814,7 @@ impl App {
             if let Some(st) = self.state.as_mut() {
                 st.now = now;
             }
-            self.build_frame()
+            self.build_frame(false)
         } else {
             let Some((cols, rows, px_w, px_h)) = self.state.as_ref().map(|st| {
                 let px_w = (st.cols as f32 * st.font.cell_w).round() as usize;
@@ -814,7 +839,7 @@ impl App {
             let old = st.swap_session(old_id, new_tab);
             self.inactive_tabs.insert(old_id, old);
             self.active_tab = id;
-            let frame = self.build_frame();
+            let frame = self.build_frame(false);
             let old_tab = self.inactive_tabs.remove(&old_id);
             if let (Some(st), Some(old_tab)) = (self.state.as_mut(), old_tab) {
                 let current = st.swap_session(id, old_tab);
@@ -830,9 +855,10 @@ impl App {
                 }
             }
         }
+        self.preview_dirty.remove(&id);
     }
 
-    pub(super) fn build_frame(&mut self) -> Option<Frame> {
+    pub(super) fn build_frame(&mut self, draw_chrome: bool) -> Option<Frame> {
         let cfg = self.config.clone();
         let st = self.state.as_mut()?;
         let now = st.now;
@@ -1567,8 +1593,92 @@ impl App {
         } else {
             true
         };
+        if draw_chrome && st.titlebar_h > 0.0 {
+            draw_custom_titlebar(st, &cfg, &mut frame);
+        }
 
         Some(frame)
+    }
+}
+
+/// Draw the client-side Windows 10 Acrylic titlebar into the full-window
+/// overlay buffers (`cube_ui`/`cube_glyphs` are rendered after the scene pass
+/// and are not clipped by the terminal grid scissor).
+pub(super) fn draw_custom_titlebar(st: &mut State, cfg: &Config, frame: &mut Frame) {
+    let h = st.titlebar_h;
+    if h <= 0.0 {
+        return;
+    }
+    let w = st.renderer.size().0 as f32;
+    let scale = st.scale_factor.clamp(0.75, 2.5);
+    let theme = st.term.theme.clone();
+
+    frame
+        .cube_ui
+        .push(UiInstance::rect(0.0, 0.0, w, h, lin_rgba(0x000000, 0.22)));
+    frame.cube_ui.push(UiInstance::rect(
+        0.0,
+        h - 1.0,
+        w,
+        1.0,
+        lin_rgba(theme.overlay_border, 0.55),
+    ));
+
+    let bw = (46.0 * scale).min(w / 4.0);
+    for i in 0..3u8 {
+        if st.titlebar_hover == Some(i) {
+            let x = w - (3.0 - i as f32) * bw;
+            let col = if i == 2 {
+                lin_rgba(0xe06c75, 0.82)
+            } else {
+                lin_rgba(0xffffff, 0.13)
+            };
+            frame.cube_ui.push(UiInstance::rect(x, 0.0, bw, h, col));
+        }
+    }
+
+    let ch = st.font.cell_h;
+    let baseline = (h - ch) * 0.5 + st.font.baseline;
+    let glyphs = ["─", "□", "×"];
+    for (i, g) in glyphs.iter().enumerate() {
+        let region_x = w - (3.0 - i as f32) * bw;
+        let gw = ui_text_width(&st.font, g);
+        let col = if st.titlebar_hover == Some(i as u8) && i == 2 {
+            lin_rgba(0xffffff, 0.98)
+        } else {
+            lin_rgba(theme.foreground, 0.86)
+        };
+        st.renderer.push_ui_text(
+            &mut st.font,
+            &mut frame.cube_glyphs,
+            region_x + (bw - gw) * 0.5,
+            baseline,
+            g,
+            col,
+            false,
+            false,
+        );
+    }
+
+    let title = if st.last_title.is_empty() {
+        cfg.window.title.clone()
+    } else {
+        st.last_title.clone()
+    };
+    let max_w = (w - 3.0 * bw - 24.0 * scale).max(0.0);
+    let max_cells = (max_w / st.font.cell_w.max(1.0)).floor() as usize;
+    if max_cells >= 2 {
+        let text = super::cube::truncate_cells(&title, max_cells);
+        st.renderer.push_ui_text(
+            &mut st.font,
+            &mut frame.cube_glyphs,
+            14.0 * scale,
+            baseline,
+            &text,
+            lin_rgba(theme.foreground, 0.84),
+            false,
+            false,
+        );
     }
 }
 
@@ -2047,13 +2157,13 @@ fn render_menu_overlay(st: &mut State, cfg: &Config, frame: &mut Frame) {
     let radius = 10.0 * scale;
 
     frame.ui_fg.push(UiInstance::glow(
-        x - 4.0 * scale,
-        y + 3.0 * scale,
-        menu_w + 8.0 * scale,
-        menu_h + 7.0 * scale,
-        radius + 4.0 * scale,
-        lin_rgba(0x000000, 0.38 * alpha),
-        20.0 * scale,
+        x,
+        y + 1.0 * scale,
+        menu_w,
+        menu_h,
+        radius,
+        lin_rgba(0x000000, 0.28 * alpha),
+        5.0 * scale,
     ));
     frame.ui_fg.push(UiInstance::rounded(
         x,

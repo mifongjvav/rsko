@@ -10,7 +10,7 @@ mod input;
 mod render;
 mod vfx;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -316,6 +316,42 @@ mod win_backdrop {
         unsafe { func(hwnd, &mut data) != 0 }
     }
 
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+
+    /// True on Windows 11 22H2+ (build 22621+), where the official DWM
+    /// SYSTEMBACKDROP_TYPE material API is available and does not leak blur
+    /// outside the window frame.
+    pub fn supports_system_backdrop() -> bool {
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
+        let module = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) };
+        if module.is_null() {
+            return false;
+        }
+        let Some(proc) = (unsafe { GetProcAddress(module, c"RtlGetVersion".as_ptr().cast()) })
+        else {
+            return false;
+        };
+        let func: RtlGetVersionFn = unsafe { std::mem::transmute(proc) };
+        let mut info = OsVersionInfoW {
+            size: std::mem::size_of::<OsVersionInfoW>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            csd: [0; 128],
+        };
+        let status = unsafe { func(&mut info) };
+        status == 0 && info.build >= 22621
+    }
+
     pub fn apply(window: &Window, backdrop: WindowBackdrop) {
         let Some(hwnd) = hwnd(window) else {
             return;
@@ -334,23 +370,27 @@ mod win_backdrop {
             return;
         }
 
-        let value = system_value(backdrop);
-        let hr = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                &value as *const i32 as *const c_void,
-                std::mem::size_of::<i32>() as u32,
-            )
-        };
-        if hr >= 0 {
-            unsafe {
-                set_accent(hwnd, ACCENT_DISABLED, 0, 0);
+        if supports_system_backdrop() {
+            let value = system_value(backdrop);
+            let hr = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    &value as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                )
+            };
+            if hr >= 0 {
+                unsafe {
+                    set_accent(hwnd, ACCENT_DISABLED, 0, 0);
+                }
+                return;
             }
-            return;
         }
 
         // Windows 10 fallback: Acrylic backdrop via the user32 composition API.
+        // The window is frameless in this mode (custom titlebar) so the accent
+        // blur cannot leak into the standard frame/shadow region.
         // ABGR gradient; a tiny alpha is required for Acrylic to stay enabled,
         // while the terminal paints its own themed background with `opacity`.
         let gradient = 0x0100_0000u32;
@@ -360,6 +400,37 @@ mod win_backdrop {
                 set_accent(hwnd, ACCENT_ENABLE_BLURBEHIND, 2, 0);
             }
         }
+    }
+}
+
+/// On Windows 10 (or pre-22H2 Windows 11) DWM has no system backdrop API, so
+/// we fall back to the classic Acrylic accent API. That API leaks outside a
+/// standard decorated window frame, therefore use a frameless window with a
+/// lightweight client-side titlebar whenever the native backdrop is missing.
+fn custom_titlebar_for(cfg: &Config) -> bool {
+    if !cfg.window.decorations {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        cfg.window.backdrop != WindowBackdrop::None && !win_backdrop::supports_system_backdrop()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cfg;
+        false
+    }
+}
+
+fn frameless_for(cfg: &Config) -> bool {
+    !cfg.window.decorations || custom_titlebar_for(cfg)
+}
+
+fn titlebar_height_for(custom: bool, scale: f32) -> f32 {
+    if custom {
+        (30.0 * scale).round().max(24.0)
+    } else {
+        0.0
     }
 }
 
@@ -377,6 +448,10 @@ pub struct State {
     pub scale_factor: f32,
     pub pad_x: f32,
     pub pad_y: f32,
+    /// Height of the client-side custom titlebar (0 when using native frame
+    /// or hidden decorations).
+    pub titlebar_h: f32,
+    pub titlebar_hover: Option<u8>,
     pub cols: usize,
     pub rows: usize,
 
@@ -532,10 +607,15 @@ pub struct App {
     pub next_tab_id: u64,
     pub inactive_tabs: HashMap<u64, TabSession>,
     pub cube: cube::CubeState,
+    /// Client-side custom titlebar active (Windows 10 Acrylic fallback).
+    pub custom_titlebar: bool,
+    pub last_titlebar_click: Option<Instant>,
     pub quit_requested: bool,
     pub last_preview_update: Instant,
     /// Round-robin cursor for incremental cube preview rendering.
     pub preview_cursor: usize,
+    /// Tabs whose preview content changed since the last preview render.
+    pub preview_dirty: HashSet<u64>,
     /// Deferred resize of inactive tabs while the window is being resized.
     pub inactive_resize_due: Option<Instant>,
     /// Remaining inactive tab ids to resize incrementally after a resize.
@@ -577,9 +657,12 @@ impl App {
             next_tab_id: 1,
             inactive_tabs: HashMap::new(),
             cube: cube::CubeState::default(),
+            custom_titlebar: false,
+            last_titlebar_click: None,
             quit_requested: false,
             last_preview_update: Instant::now() - Duration::from_secs(10),
             preview_cursor: 0,
+            preview_dirty: HashSet::new(),
             inactive_resize_due: None,
             inactive_resize_queue: Vec::new(),
             tab_rotate: None,
@@ -839,6 +922,7 @@ impl App {
             // Force stale previews to re-render incrementally at the new size.
             self.last_preview_update = now - Duration::from_secs(5);
             self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
+            self.preview_dirty.extend(self.tabs.iter().copied());
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1131,8 +1215,20 @@ impl App {
         let old_cfg = std::mem::replace(&mut self.config, new_cfg);
         let cfg = self.config.clone();
         let window = self.window.clone();
+        let new_custom_titlebar = custom_titlebar_for(&cfg);
+        let new_frameless = frameless_for(&cfg);
+        if new_custom_titlebar != self.custom_titlebar
+            || cfg.window.decorations != old_cfg.window.decorations
+        {
+            self.custom_titlebar = new_custom_titlebar;
+            if let Some(w) = &window {
+                w.set_decorations(!new_frameless);
+            }
+        }
         #[cfg(windows)]
-        if cfg.window.backdrop != old_cfg.window.backdrop {
+        if cfg.window.backdrop != old_cfg.window.backdrop
+            || new_custom_titlebar != custom_titlebar_for(&old_cfg)
+        {
             if let Some(w) = &window {
                 win_backdrop::apply(w, cfg.window.backdrop);
             }
@@ -1140,6 +1236,8 @@ impl App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        st.titlebar_h = titlebar_height_for(new_custom_titlebar, st.scale_factor);
+        st.titlebar_hover = None;
         if let Ok(theme) = Theme::from_config(&cfg.colors) {
             st.term.theme = theme.clone();
             st.term.base_theme = theme;
@@ -1156,7 +1254,7 @@ impl App {
             }
         }
         st.pad_x = (cfg.window.padding_x * st.scale_factor).round();
-        st.pad_y = (cfg.window.padding_y * st.scale_factor).round();
+        st.pad_y = (cfg.window.padding_y * st.scale_factor).round() + st.titlebar_h;
         let shape = match cfg.cursor.style {
             CursorShapeConfig::Block => CursorShape::Block,
             CursorShapeConfig::Bar => CursorShape::Bar,
@@ -1209,6 +1307,7 @@ impl App {
         }
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_dirty.extend(self.tabs.iter().copied());
         log::info!("configuration reloaded from {}", self.config_path.display());
     }
 
@@ -1219,11 +1318,15 @@ impl App {
             || cfg.window.backdrop != WindowBackdrop::None
             || cfg!(windows);
         let window_icon = load_window_icon();
+        let custom_titlebar = custom_titlebar_for(&cfg);
+        let frameless = frameless_for(&cfg);
+        self.custom_titlebar = custom_titlebar;
         let attrs = Window::default_attributes()
             .with_title(&cfg.window.title)
             .with_inner_size(LogicalSize::new(1120.0, 720.0))
             .with_min_inner_size(LogicalSize::new(320.0, 200.0))
             .with_theme(Some(WinitTheme::Dark))
+            .with_decorations(!frameless)
             .with_window_icon(window_icon.clone());
         #[cfg(not(windows))]
         let attrs = attrs.with_transparent(transparent_requested);
@@ -1253,7 +1356,9 @@ impl App {
         // Snap padding to whole physical pixels so grid lines, block elements
         // and glyph bitmaps stay pixel-aligned.
         let pad_x = (cfg.window.padding_x * sf).round();
-        let pad_y = (cfg.window.padding_y * sf).round();
+        let base_pad_y = (cfg.window.padding_y * sf).round();
+        let titlebar_h = titlebar_height_for(custom_titlebar, sf);
+        let pad_y = base_pad_y + titlebar_h;
         let cols0 = cfg.window.cols;
         let rows0 = cfg.window.rows;
         let cursor_shape = match cfg.cursor.style {
@@ -1306,7 +1411,7 @@ impl App {
             (term, pty)
         };
         let desired_w = cols0 as f32 * font.cell_w + 2.0 * pad_x;
-        let desired_h = rows0 as f32 * font.cell_h + 2.0 * pad_y;
+        let desired_h = rows0 as f32 * font.cell_h + 2.0 * base_pad_y + titlebar_h;
         let _ = window.request_inner_size(PhysicalSize::new(
             desired_w.round().max(320.0) as u32,
             desired_h.round().max(200.0) as u32,
@@ -1325,6 +1430,8 @@ impl App {
             scale_factor: sf,
             pad_x,
             pad_y,
+            titlebar_h,
+            titlebar_hover: None,
             cols: cols0,
             rows: rows0,
             now,
@@ -1429,7 +1536,8 @@ impl State {
         let cell_w = self.font.cell_w;
         let cell_h = self.font.cell_h;
         let avail_w = (win_w as f32 - 2.0 * self.pad_x).max(cell_w);
-        let avail_h = (win_h as f32 - 2.0 * self.pad_y).max(cell_h);
+        let bottom_pad = (self.pad_y - self.titlebar_h).max(0.0);
+        let avail_h = (win_h as f32 - self.pad_y - bottom_pad).max(cell_h);
         let cols = (avail_w / cell_w).floor().max(1.0) as usize;
         let rows = (avail_h / cell_h).floor().max(1.0) as usize;
         let cols = cols.clamp(2, 2000);
@@ -1455,6 +1563,24 @@ impl State {
 
     pub fn cell_size(&self) -> (f32, f32) {
         (self.font.cell_w, self.font.cell_h)
+    }
+
+    pub fn titlebar_button_at(&self, x: f32, y: f32) -> Option<u8> {
+        if self.titlebar_h <= 0.0 || y < 0.0 || y >= self.titlebar_h {
+            return None;
+        }
+        let w = self.renderer.size().0 as f32;
+        let scale = self.scale_factor.clamp(0.75, 2.5);
+        let bw = (46.0 * scale).min(w / 4.0);
+        if x >= w - bw {
+            Some(2)
+        } else if x >= w - 2.0 * bw {
+            Some(1)
+        } else if x >= w - 3.0 * bw {
+            Some(0)
+        } else {
+            None
+        }
     }
 
     /// Convert a pixel position to a grid cell. Rows use the logical target
@@ -1864,6 +1990,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::PtyOutput(tab_id, bytes) => {
+                self.preview_dirty.insert(tab_id);
                 if tab_id == self.active_tab {
                     self.handle_pty_output(bytes);
                 } else {
@@ -1915,11 +2042,15 @@ impl ApplicationHandler<UserEvent> for App {
         let cube_animating = self.cube_animating();
         let rotate_animating = self.tab_rotate.is_some();
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
-        let preview_active =
-            cube_visible && !rotate_animating && self.inactive_resize_due.is_none();
-        let preview_due = self.last_preview_update + Duration::from_millis(70);
+        let preview_pending = cube_visible
+            && !rotate_animating
+            && self.inactive_resize_due.is_none()
+            && self.state.as_ref().is_some_and(|st| {
+                !st.renderer.has_fresh_previews(&self.tabs) || !self.preview_dirty.is_empty()
+            });
+        let preview_due = self.last_preview_update + Duration::from_millis(40);
         let mut wake_cap = poll_at;
-        if preview_active {
+        if preview_pending {
             if now >= preview_due {
                 if let Some(w) = &self.window {
                     w.request_redraw();
@@ -1966,6 +2097,10 @@ impl ApplicationHandler<UserEvent> for App {
                 !st.last_search_phase
             })
             || text_blink_due;
+        if cube_visible && blink_due {
+            let active = self.active_tab;
+            self.preview_dirty.insert(active);
+        }
         if st.has_frame_animations(&self.config, now)
             || blink_due
             || cube_animating
@@ -2090,7 +2225,7 @@ impl App {
             Ok(font) => {
                 st.font = font;
                 st.pad_x = (cfg.window.padding_x * st.scale_factor).round();
-                st.pad_y = (cfg.window.padding_y * st.scale_factor).round();
+                st.pad_y = (cfg.window.padding_y * st.scale_factor).round() + st.titlebar_h;
                 st.renderer.clear_atlas();
                 st.cursor.reset();
                 st.vfx.reset();
@@ -2125,6 +2260,7 @@ impl App {
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
+        self.preview_dirty.extend(self.tabs.iter().copied());
     }
 
     fn handle_scale_factor(&mut self, scale_factor: f64) {
@@ -2141,7 +2277,9 @@ impl App {
                 st.font = font;
                 st.scale_factor = sf;
                 st.pad_x = (cfg.window.padding_x * sf).round();
-                st.pad_y = (cfg.window.padding_y * sf).round();
+                let custom = custom_titlebar_for(&cfg);
+                st.titlebar_h = titlebar_height_for(custom, sf);
+                st.pad_y = (cfg.window.padding_y * sf).round() + st.titlebar_h;
                 st.renderer.clear_atlas();
                 st.cursor.reset();
                 st.vfx.reset();
@@ -2164,6 +2302,7 @@ impl App {
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
+        self.preview_dirty.extend(self.tabs.iter().copied());
     }
 
     fn handle_pty_output(&mut self, bytes: Vec<u8>) {

@@ -81,6 +81,10 @@ pub struct WindowConfig {
     pub background_gradient: Vec<String>,
     /// DWM system backdrop material (Windows 11 22H2+; ignored elsewhere).
     pub backdrop: WindowBackdrop,
+    /// Show native window titlebar/decorations. `false` creates a borderless
+    /// window (on Windows 10 with a backdrop, decorations are replaced by a
+    /// lightweight client-side titlebar so Acrylic cannot leak outside).
+    pub decorations: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -282,6 +286,7 @@ impl Default for WindowConfig {
             } else {
                 WindowBackdrop::None
             },
+            decorations: true,
         }
     }
 }
@@ -548,6 +553,8 @@ mod tests {
         for b in ["none", "mica", "mica_alt", "acrylic"] {
             assert!(Config::parse_text(&format!("[window]\nbackdrop = \"{b}\"\n")).is_ok());
         }
+        let borderless = Config::parse_text("[window]\ndecorations = false\n").unwrap();
+        assert!(!borderless.window.decorations);
         assert!(Config::parse_text("[window]\nbackdrop = \"bogus\"\n").is_err());
     }
 

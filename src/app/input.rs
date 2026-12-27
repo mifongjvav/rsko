@@ -830,6 +830,31 @@ impl App {
             return;
         };
         st.last_mouse_pos = Some((x, y));
+        if st.titlebar_h > 0.0 && y >= 0.0 && y < st.titlebar_h {
+            let hover = st.titlebar_button_at(x, y);
+            if st.titlebar_hover != hover {
+                st.titlebar_hover = hover;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            if let Some(w) = &self.window {
+                let icon = if hover.is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                };
+                w.set_cursor(icon);
+            }
+            return;
+        }
+        if st.titlebar_hover.take().is_some() {
+            st.cursor_icon = CursorIcon::Text;
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::Text);
+                w.request_redraw();
+            }
+        }
         if self.cube.open {
             self.cube_cursor_moved(x, y);
             return;
@@ -890,6 +915,63 @@ impl App {
     }
 
     pub(super) fn handle_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        // Client-side titlebar (Windows 10 Acrylic fallback).
+        let titlebar_hit = self.state.as_ref().and_then(|st| {
+            if st.titlebar_h <= 0.0 {
+                return None;
+            }
+            let (x, y) = st.last_mouse_pos?;
+            if y < 0.0 || y >= st.titlebar_h {
+                return None;
+            }
+            Some(st.titlebar_button_at(x, y))
+        });
+        if let Some(btn) = titlebar_hit {
+            if button == MouseButton::Left {
+                if state == ElementState::Pressed {
+                    match btn {
+                        Some(2) => {
+                            self.quit_requested = true;
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                        Some(1) => {
+                            if let Some(w) = &self.window {
+                                let max = w.is_maximized();
+                                w.set_maximized(!max);
+                            }
+                        }
+                        Some(0) => {
+                            if let Some(w) = &self.window {
+                                w.set_minimized(true);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            let now = Instant::now();
+                            let double = self.last_titlebar_click.is_some_and(|t| {
+                                now.saturating_duration_since(t)
+                                    <= std::time::Duration::from_millis(400)
+                            });
+                            if double {
+                                self.last_titlebar_click = None;
+                                if let Some(w) = &self.window {
+                                    let max = w.is_maximized();
+                                    w.set_maximized(!max);
+                                }
+                            } else {
+                                self.last_titlebar_click = Some(now);
+                                if let Some(w) = &self.window {
+                                    let _ = w.drag_window();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if self.cube.open {
             self.cube_mouse_button(state, button);
             return;
@@ -1168,7 +1250,12 @@ impl App {
             MouseScrollDelta::PixelDelta(p) => (p.y as f32, true),
         };
         if self.cube.open {
-            if self.cube_via_wheel(dy_lines) {
+            let zoom_delta = if from_pixels {
+                dy_lines / 60.0
+            } else {
+                dy_lines
+            };
+            if self.cube_via_wheel(zoom_delta) {
                 return;
             }
         }

@@ -345,6 +345,21 @@ impl PtySession {
         Ok(session)
     }
 
+    #[cfg(not(unix))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt(
+        _fd: i32,
+        _pid: Option<u32>,
+        _cols: usize,
+        _rows: usize,
+        _pixel_width: usize,
+        _pixel_height: usize,
+        _tab_id: u64,
+        _proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<Self> {
+        anyhow::bail!("importing a transferred tab is only supported on Unix")
+    }
+
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
         self.writer.write_all(data)?;
         self.writer.flush()

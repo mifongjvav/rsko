@@ -32,5 +32,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(scene_tex, samp, in.uv);
     let a = max(c.a, 0.00001);
-    return vec4<f32>(c.rgb / a, 1.0);
+    // Straight colour + original scene alpha so window opacity survives the
+    // cube / tab-rotation compositing path.
+    return vec4<f32>(c.rgb / a, clamp(c.a, 0.0, 1.0));
 }

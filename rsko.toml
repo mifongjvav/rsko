@@ -34,6 +34,8 @@ padding_y = 14.0
 # Windows 使用 backdrop：none | mica | mica_alt | acrylic（默认 mica；Windows 10 自动回退亚克力模糊）
 opacity = 1.0
 # backdrop = "mica"
+# true = 显示系统标题栏；false = 隐藏标题栏/窗口边框（无边框模式）
+decorations = true
 # 可选的垂直背景渐变（两个颜色），默认关闭以保持 One Half Dark 纯色背景
 # background_gradient = ["#282c34", "#1b1f27"]
 

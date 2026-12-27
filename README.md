@@ -62,11 +62,12 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
   - 标签页排列在可旋转的 3D 立方体/棱柱侧面上（参考 KDE Plasma 6 立方体效果：每个面与窗口等比，避免预览被压扁；面与面之间留出间距），每个面显示该标签页**真实渲染内容**（离屏渲染的实时终端预览，约 12fps 刷新）、标签标题和主题色标题条；
   - 真实 45° 透视投影与透视正确贴图（齐次坐标裁剪空间，不再有仿射纹理扭曲）；面为双面渲染（不剔除背面），转到背面的标签页也可透过面间缝隙看到，拖到正面即可切换；
   - 光影采用中性全局光照（半球环境光 + 主方向光 + 地面/接触阴影），每个面带柔和的边缘/角落环境光遮蔽（AO）压暗，选中面仅用中性亮边和轻微内提亮；**不使用蓝色主题色光晕/描边**；
-  - `←`/`→`（或 `↑`/`↓`/`PageUp`/`PageDown`）与鼠标滚轮旋转立方体；水平拖动旋转（yaw，默认向左拖顺时针、向右拖逆时针），垂直拖动上下倾斜（pitch），松手后角度带回弹吸附；`ui.cube_invert_x` / `ui.cube_invert_y` 可分别反转鼠标水平/垂直拖动方向；拖动标签页拖出窗口时被拖动的面会变暗；
-  - 打开立方体时背景做全屏高斯模糊并按比例压暗（遮罩覆盖整个窗口，不受终端网格裁剪区限制）；标签页数量多时预览按每帧最多 2 个轮询增量渲染，改变窗口尺寸时非活动标签页的 reflow 会去抖并分批处理，避免几十个标签页同时更新造成卡顿；
+  - 立方体界面启用 FXAA 抗锯齿；底部显示当前 `工作区 X / N` 编号，旋转/拖动时实时更新；
+  - `←`/`→`（或 `↑`/`↓`/`PageUp`/`PageDown`）旋转选择，**鼠标滚轮缩放立方体**（0.45×–1.35× 平滑缩放）；水平拖动旋转（yaw，默认向左拖顺时针、向右拖逆时针），垂直拖动上下倾斜（pitch），松手后角度带回弹吸附；`ui.cube_invert_x` / `ui.cube_invert_y` 可分别反转鼠标水平/垂直拖动方向；拖动标签页拖出窗口时被拖动的面会变暗；
+  - 打开立方体时背景做全屏高斯模糊并按比例压暗（遮罩覆盖整个窗口，不受终端网格裁剪区限制）；标签页数量多时预览按每帧最多 2 个轮询增量渲染，并通过脏标记只重绘有新输出的标签页/活动标签页（空闲时不再定时重绘全部预览）；改变窗口尺寸时非活动标签页的 reflow 会去抖并分批处理，避免几十个标签页同时更新造成卡顿；
   - `Enter`/`Space` 或单击某个面：切换到该标签页并关闭立方体；`Esc` 或右键：关闭立方体不切换；
   - **创建/关闭标签页都在立方体页面内**：点击底部 `+ 新建标签页` 按钮（或按 `n`/`+`）在立方体中新建标签页并旋转到它；每个面右上角 `×` 按钮（或选中后按 `Backspace`/`Delete`/`x`）关闭对应标签页；底部按钮会自动限制在窗口内，小窗口/高缩放下不会溢出。
-- **快捷键旋转切换**：`Ctrl+Shift+←` / `Ctrl+Shift+→` 直接切换到相邻标签页，并播放短暂的**全窗口内容旋转过渡**（把当前标签页和相邻标签页的真实渲染内容作为相邻面绕竖轴旋转切换，不显示立方体界面、模糊遮罩或标题/按钮）。
+- **快捷键旋转切换**：`Ctrl+Shift+←` / `Ctrl+Shift+→` 直接切换到相邻标签页，并播放短暂的**全窗口内容旋转过渡**（把当前标签页和相邻标签页的真实渲染内容作为相邻面绕竖轴旋转切换，带 FXAA 抗锯齿，不显示立方体界面、模糊遮罩或标题/按钮）；过渡期间保留窗口透明度（预览/面纹理携带终端 alpha），并在底部显示目标 `工作区 X / N` 编号。
 - **拖拽标签页**：
   - 在立方体中按住某个标签面拖出窗口即可把它拖走；拖动过程带立方体旋转/倾斜动画；
   - 松手时如果落点在其他 rsko 窗口上，该窗口会接管这个标签页（通过 Unix socket + `SCM_RIGHTS` 传递 PTY master fd，并序列化终端画面/回滚/模式/颜色，**shell 进程继续运行**），并用立方体旋转动画把新标签页接入；
@@ -136,7 +137,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | 段 | 说明 |
 | --- | --- |
 | `[font]` | `family`、`fallback`、`size`、`line_height`、`weight`、`ligatures`、`features`、`hinting` |
-| `[window]` | `title`、`cols`、`rows`、`padding_x/y`、`opacity`、`background_gradient`、`backdrop`（Windows：`none` / `mica` 默认 / `mica_alt` / `acrylic`） |
+| `[window]` | `title`、`cols`、`rows`、`padding_x/y`、`opacity`、`background_gradient`、`backdrop`（Windows：`none` / `mica` 默认 / `mica_alt` / `acrylic`）、`decorations`（默认 `true`；设为 `false` 隐藏标题栏/窗口边框） |
 | `[colors]` | 可选的 One Half Dark 覆盖项：背景/前景/光标/选区/匹配高亮/UI 颜色，以及 16 色 `palette` |
 | `[cursor]` | `style`（默认 `bar`，可选 `block`/`underline`）、`blink`、`blink_style`（`expand` 默认 / `smooth` / `blink`）、`blink_interval_ms`、`smooth`、`duration_ms`（长动画，默认 90）、`short_duration_ms`（短跳，默认 45）、`trail`、`trail_size`（Neovide 式前/后角滞后，默认 0.8）、`trail_length`（额外残影个数，默认 0 关闭）、`glow`、`glow_intensity`、`vfx`（粒子模式列表，默认开启全部三种：`["railgun", "torpedo", "pixiedust"]`）、`vfx_opacity`、`vfx_particle_lifetime`、`vfx_particle_density`、`vfx_particle_speed`、`vfx_particle_phase`、`vfx_particle_curl` |
 | `[scrolling]` | `smooth`、`duration_ms`、`wheel_lines` |
@@ -221,7 +222,7 @@ Windows 构建已接入：winit + wgpu DX12、portable-pty ConPTY、原生 Win32
 - 默认 shell：优先 `pwsh.exe`，其次 `powershell.exe`（自动加 `-NoLogo`），否则 `%COMSPEC%` / `cmd.exe`；也可在 `[shell]` 中显式配置，或用 `rsko -e cmd.exe` / `rsko -e wsl.exe`。
 - 配置路径：`%APPDATA%\rsko\rsko.toml`（若没有 APPDATA 则回退 `%USERPROFILE%\.config\rsko\rsko.toml`）。
 - 字体：Windows 默认配置为 `family = "Consolas"`，回退列表为 `["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Emoji"]`；首次启动生成的 `%APPDATA%\rsko\rsko.toml` 会直接写入这套 Windows 默认值。
-- 背景材质：Windows 默认 `opacity = 0.5`、`backdrop = "mica"`（首次生成的配置自动写入）。`[window] backdrop` 支持 `none` / `mica` / `mica_alt`（Mica Alt）/ `acrylic`（亚克力）；Windows 11 22H2+ 由 DWM 系统背景材质渲染 Mica / Mica Alt / Acrylic，标题栏同步使用同一套材质并保持深色模糊；**Windows 10（1809+）自动回退到 Acrylic 亚克力模糊**（通过 `SetWindowCompositionAttribute` 的 `ACCENT_ENABLE_ACRYLICBLURBEHIND`，Mica/Mica Alt/Acrylic 均回退为亚克力客户区模糊，标题栏保持 Windows 10 深色普通标题栏）；更老系统或失败时退化为普通半透明。通过 DX12 DirectComposition 透明交换链显示（默认 DX12 后端；强制 `WGPU_BACKEND=vulkan/gl` 时不支持该系统背景）。已存在的旧 Windows 配置需要手动加 `backdrop = "mica"` 并把 `opacity` 改为 `0.5`（或删除旧配置让它重新生成）。
+- 背景材质：Windows 默认 `opacity = 0.5`、`backdrop = "mica"`（首次生成的配置自动写入）。`[window] backdrop` 支持 `none` / `mica` / `mica_alt`（Mica Alt）/ `acrylic`（亚克力）；Windows 11 22H2+ 由 DWM 系统背景材质渲染 Mica / Mica Alt / Acrylic，标题栏同步使用同一套材质并保持深色模糊；**Windows 10（1809+）自动回退到 Acrylic 亚克力模糊**（通过 `SetWindowCompositionAttribute` 的 `ACCENT_ENABLE_ACRYLICBLURBEHIND`，Mica/Mica Alt/Acrylic 均回退为亚克力客户区模糊）；由于 Windows 10 的 Acrylic 在标准原生窗口边框下会向窗口外阴影区域溢出，此时 `decorations = true` 会自动改用无边框窗口 + 内置客户端标题栏（可拖动、双击最大化、最小化/最大化/关闭按钮），使客户区覆盖整个窗口从而消除溢出；`decorations = false` 则完全隐藏标题栏；更老系统或失败时退化为普通半透明。通过 DX12 DirectComposition 透明交换链显示（默认 DX12 后端；强制 `WGPU_BACKEND=vulkan/gl` 时不支持该系统背景）。已存在的旧 Windows 配置需要手动加 `backdrop = "mica"` 并把 `opacity` 改为 `0.5`（或删除旧配置让它重新生成）。
 - GPU 后端：默认 `dx12 | vulkan | gl`，优先 Direct3D 12；可用环境变量 `WGPU_BACKEND=dx12` / `vulkan` / `gl` 强制指定。
 - 自定义 GLSL shader：完整 GLSL 450 编译依赖 `glslangValidator.exe`。安装 Vulkan SDK（或 `glslang`），或把 `glslangValidator.exe` 放在 `rsko.exe` 同目录，或设置环境变量 `RSKO_GLSLANG` 指向它；没有时回退到 naga 自带 GLSL 前端（Shadertoy 与较基础的 GLSL）。
 - 已知限制：DWM Mica / Mica Alt / Acrylic 需要 Windows 11 22H2+，Windows 10 1809+ 自动回退为 Acrylic 客户区模糊（标题栏不模糊）；两者都需要默认 DX12 DirectComposition 后端。ConPTY 在部分 Windows 版本会过滤未知 DCS 序列，可能影响 Sixel / 终端内自定义 GLSL shader 注入（普通 VT/OSC/真彩色/Kitty 键盘/鼠标不受影响）；字体/输入法/ConPTY/剪贴板为实验性适配，如遇问题请带 `RUST_LOG=rsko=debug` 日志反馈。

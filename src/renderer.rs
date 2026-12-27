@@ -305,6 +305,8 @@ pub struct Frame {
     pub cube_ui: Vec<UiInstance>,
     /// Cube labels/hints drawn above faces.
     pub cube_glyphs: Vec<GlyphInstance>,
+    /// Apply FXAA to the final scene target (cube / tab-content rotation).
+    pub anti_alias: bool,
 }
 
 // -------------------------------------------------------------------------
@@ -643,6 +645,8 @@ pub struct Renderer {
     image_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     preview_blit_pipeline: wgpu::RenderPipeline,
+    fxaa_pipeline: wgpu::RenderPipeline,
+    fxaa_layout: wgpu::BindGroupLayout,
     cube_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     blur_layout: wgpu::BindGroupLayout,
@@ -660,7 +664,9 @@ pub struct Renderer {
     // Scene target (recreated on resize)
     scene_view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
+    blit_aa_bind_group: wgpu::BindGroup,
     preview_blit_bind_group: wgpu::BindGroup,
+    fxaa_bind_group: wgpu::BindGroup,
     blur_temp_texture: Option<wgpu::Texture>,
     blur_temp_view: Option<wgpu::TextureView>,
     blur_h_bind: Option<wgpu::BindGroup>,
@@ -1200,6 +1206,75 @@ impl Renderer {
                 cache: None,
             });
 
+        let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsko fxaa shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/fxaa.wgsl").into()),
+        });
+        let fxaa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rsko fxaa layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let fxaa_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rsko fxaa pipeline layout"),
+            bind_group_layouts: &[&fxaa_layout],
+            push_constant_ranges: &[],
+        });
+        let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rsko fxaa pipeline"),
+            layout: Some(&fxaa_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &fxaa_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fxaa_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rsko blur shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/blur.wgsl").into()),
@@ -1437,6 +1512,8 @@ impl Renderer {
             image_pipeline,
             blit_pipeline,
             preview_blit_pipeline,
+            fxaa_pipeline,
+            fxaa_layout,
             cube_pipeline,
             blur_pipeline,
             blur_layout,
@@ -1451,7 +1528,9 @@ impl Renderer {
             blit_layout,
             scene_view: atlas_view.clone(), // replaced immediately below
             blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            blit_aa_bind_group: atlas_bind_group.clone(), // replaced immediately below
             preview_blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            fxaa_bind_group: atlas_bind_group.clone(), // replaced immediately below
             blur_temp_texture: None,
             blur_temp_view: None,
             blur_h_bind: None,
@@ -1601,6 +1680,38 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.blur_v_params.as_entire_binding(),
+                },
+            ],
+        });
+        self.blit_aa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko blit aa bind group"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&temp_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.blit_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.fxaa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko fxaa bind group"),
+            layout: &self.fxaa_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.screen_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -2943,6 +3054,29 @@ impl Renderer {
             }
         }
 
+        if frame.anti_alias {
+            if let Some(temp_view) = self.blur_temp_view.as_ref() {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rsko fxaa pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: temp_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_pipeline(&self.fxaa_pipeline);
+                rp.set_bind_group(0, &self.fxaa_bind_group, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rsko output pass"),
@@ -2962,6 +3096,9 @@ impl Renderer {
             if preview {
                 rp.set_pipeline(&self.preview_blit_pipeline);
                 rp.set_bind_group(0, &self.preview_blit_bind_group, &[]);
+            } else if frame.anti_alias {
+                rp.set_pipeline(&self.blit_pipeline);
+                rp.set_bind_group(0, &self.blit_aa_bind_group, &[]);
             } else {
                 rp.set_pipeline(&self.blit_pipeline);
                 rp.set_bind_group(0, &self.blit_bind_group, &[]);
@@ -2999,6 +3136,7 @@ mod tests {
             ),
             ("blur.wgsl", include_str!("../shaders/blur.wgsl")),
             ("cube.wgsl", include_str!("../shaders/cube.wgsl")),
+            ("fxaa.wgsl", include_str!("../shaders/fxaa.wgsl")),
             ("ui.wgsl", include_str!("../shaders/ui.wgsl")),
             ("glyph.wgsl", include_str!("../shaders/glyph.wgsl")),
             ("cursor.wgsl", include_str!("../shaders/cursor.wgsl")),
