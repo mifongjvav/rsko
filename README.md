@@ -210,15 +210,28 @@ Windows 构建已接入：winit + wgpu DX12、portable-pty ConPTY、原生 Win32
 
 ```text
 rsko [--config <FILE>] [-C|--working-directory <DIR>] [-e|--command <COMMAND>...]
+rsko --server [--config <FILE>] [--socket <PATH>]
 
 --config <FILE>              指定 TOML 配置文件
 -C, --working-directory DIR  指定 shell 的工作目录
 -e, --command CMD [ARGS...]  以指定命令代替默认 shell（其后的所有参数都会传给该命令）
+--server                     以常驻服务端运行（Unix）：预加载配置/字体并为每个客户端请求 fork 新窗口
+--socket <PATH>              覆盖服务端/客户端使用的 Unix socket 路径
 -h, --help                   帮助
 -V, --version                版本
 ```
 
 环境变量：`RSKO_GPU_POWER=high|low|auto` 可覆盖默认的 GPU 电源偏好（默认尝试高性能独显，然后自动回退）；`WGPU_BACKEND` 可指定 wgpu 后端（如 Windows 下 `dx12`、`vulkan`）；`RSKO_GLSLANG` 可指定 `glslangValidator` 路径。`RUST_LOG=rsko=debug` 可打开详细日志（含 GPU、字体指标、IME 事件等）。
+
+### Client/Server 模式（Linux，加速启动）
+
+借鉴 foot 的 client/server 架构：
+
+- `rsko --server` 启动常驻服务端：加载配置，初始化并预扫描 FreeType 字体数据库，然后监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，可用 `--socket PATH` 覆盖，权限 0600）。
+- 之后普通 `rsko`（可带 `-C`、`-e`）启动时会先尝试连接服务端，把工作目录和命令发送过去后立即退出（通常只需几毫秒）；服务端 `fork` 一个继承了预加载配置与字体数据库的子进程来创建窗口，省掉每个窗口重复的系统字体扫描和配置解析，类似 foot 的 `foot --server` + `footclient`。没有运行服务端时自动回退到原来的单进程模式。
+- 配置以服务端 `--config` 为准：客户端未显式传 `--config` 时使用服务端配置；显式指定且与服务端不同的配置文件时会回退单进程，避免配置错乱。服务端会在每次收到请求前检查配置文件，有变化则重载并把新配置传给新窗口；已打开窗口仍照常独立热重载。
+- 服务端使用自己的环境变量（`WAYLAND_DISPLAY` 等）；窗口子进程和 shell 继承服务端环境。`-C` 工作目录和 `-e` 命令由客户端请求传入。
+- niri 用户可在 `~/.config/niri/config.kdl` 中加入 `spawn-at-startup "rsko" "--server"`（或用 systemd user service 启动 `rsko --server`），之后所有 `rsko` 启动都会走服务端。Windows 目前保持单进程模式。
 
 ### 测试
 
@@ -226,7 +239,7 @@ rsko [--config <FILE>] [-C|--working-directory <DIR>] [-e|--command <COMMAND>...
 cargo test
 ```
 
-当前包含 83 个单元测试，覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符与多次往返）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏等。
+当前包含 87 个单元测试，覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符与多次往返）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码等。
 
 ---
 
@@ -244,6 +257,7 @@ src/
     input.rs       传统编码 + Kitty 键盘协议编码
   font.rs          fontdb 字体发现、FreeType（raw FFI）光栅化、rustybuzz 连字
   search.rs        回滚历史增量查找与命中索引、词选择辅助
+  server.rs        Unix socket 客户端/服务端：预加载配置/字体、fork 窗口进程
   pty.rs           portable-pty 启动 shell、PTY 读写线程、winit 事件代理
   renderer.rs      wgpu 表面/管线/线性场景/字形图集/最终 sRGB 合成
   app/

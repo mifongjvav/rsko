@@ -175,6 +175,52 @@ impl FontEngine {
             bail!("no system fonts found; install a monospace font (e.g. Cascadia Code)");
         }
 
+        let mut engine = FontEngine {
+            lib,
+            db,
+            faces: Vec::new(),
+            loaded_by_id: HashMap::new(),
+            primary_family: String::new(),
+            fallback_families: Vec::new(),
+            primary_styles: [StyleFace::default(); 4],
+            fallback_style_cache: HashMap::new(),
+            char_cache: HashMap::new(),
+            shape_cache: HashMap::new(),
+            base_weight: 400,
+            hinting: Hinting::Slight,
+            features: Vec::new(),
+            px: 1.0,
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            ascent: 12.0,
+            descent: 3.0,
+            underline_offset: 2.0,
+            underline_thickness: 1.0,
+            strike_offset: 4.0,
+            primary_face_name: String::new(),
+        };
+        engine.configure(cfg, scale_factor)?;
+        Ok(engine)
+    }
+
+    /// Reuse this engine's FreeType library and already-scanned font database
+    /// at a new config/scale. Used by a forked client/server window process so
+    /// it skips system font discovery.
+    pub fn reconfigure(&mut self, cfg: &FontConfig, scale_factor: f32) -> Result<()> {
+        self.configure(cfg, scale_factor)
+    }
+
+    fn configure(&mut self, cfg: &FontConfig, scale_factor: f32) -> Result<()> {
+        self.faces.clear();
+        self.loaded_by_id.clear();
+        self.fallback_style_cache.clear();
+        self.char_cache.clear();
+        self.shape_cache.clear();
+        self.primary_family = cfg.family.clone();
+        self.fallback_families = cfg.fallback.clone();
+        self.primary_styles = [StyleFace::default(); 4];
+        self.primary_face_name.clear();
         let hinting = match cfg.hinting.as_str() {
             "none" => Hinting::None,
             "normal" => Hinting::Normal,
@@ -230,51 +276,28 @@ impl FontEngine {
 
         let px_int = ((cfg.size * scale_factor).round() as u32).max(1);
         let px = px_int as f32;
-
-        let mut engine = FontEngine {
-            lib,
-            db,
-            faces: Vec::new(),
-            loaded_by_id: HashMap::new(),
-            primary_family: cfg.family.clone(),
-            fallback_families: cfg.fallback.clone(),
-            primary_styles: [StyleFace::default(); 4],
-            fallback_style_cache: HashMap::new(),
-            char_cache: HashMap::new(),
-            shape_cache: HashMap::new(),
-            base_weight: cfg.weight,
-            hinting,
-            features,
-            px,
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 12.0,
-            ascent: px * 0.8,
-            descent: px * 0.2,
-            underline_offset: 2.0,
-            underline_thickness: 1.0,
-            strike_offset: 4.0,
-            primary_face_name: String::new(),
-        };
-
+        self.hinting = hinting;
+        self.features = features;
+        self.base_weight = cfg.weight;
+        self.px = px;
         // Resolve primary family, falling back to the generic monospace family.
         let mut family = cfg.family.clone();
-        if engine.family_faces(&family).is_empty() {
+        if self.family_faces(&family).is_empty() {
             let q = Query {
                 families: &[Family::Name(&cfg.family), Family::Monospace],
                 weight: Weight(cfg.weight),
                 style: Style::Normal,
                 stretch: fontdb::Stretch::Normal,
             };
-            if let Some(id) = engine.db.query(&q) {
-                if let Some(info) = engine.db.face(id) {
+            if let Some(id) = self.db.query(&q) {
+                if let Some(info) = self.db.face(id) {
                     if let Some((name, _)) = info.families.first() {
                         family = name.clone();
                     }
                 }
             }
         }
-        if engine.family_faces(&family).is_empty() {
+        if self.family_faces(&family).is_empty() {
             // Try well-known monospace families before scanning all faces.
             #[cfg(windows)]
             const MONO_CANDIDATES: &[&str] = &[
@@ -293,32 +316,32 @@ impl FontEngine {
                 "Courier New",
             ];
             for cand in MONO_CANDIDATES {
-                if !engine.family_faces(cand).is_empty() {
+                if !self.family_faces(cand).is_empty() {
                     family = (*cand).to_string();
                     break;
                 }
             }
         }
-        if engine.family_faces(&family).is_empty() {
+        if self.family_faces(&family).is_empty() {
             // Then any installed monospaced face.
-            if let Some(info) = engine.db.faces().find(|f| f.monospaced) {
+            if let Some(info) = self.db.faces().find(|f| f.monospaced) {
                 if let Some((name, _)) = info.families.first() {
                     family = name.clone();
                 }
             }
         }
-        if engine.family_faces(&family).is_empty() {
+        if self.family_faces(&family).is_empty() {
             // Last resort: use any face.
-            if let Some(info) = engine.db.faces().next() {
+            if let Some(info) = self.db.faces().next() {
                 if let Some((name, _)) = info.families.first() {
                     family = name.clone();
                 }
             }
         }
-        if engine.family_faces(&family).is_empty() {
+        if self.family_faces(&family).is_empty() {
             bail!("no usable fonts found");
         }
-        engine.primary_family = family.clone();
+        self.primary_family = family.clone();
 
         // If the requested family is not a Nerd Font variant, automatically
         // prefer its installed Nerd-patched sibling for PUA icon fallback
@@ -331,8 +354,8 @@ impl FontEngine {
                 if cand == cfg.family || cand == family {
                     continue;
                 }
-                if !engine.family_faces(&cand).is_empty()
-                    && !engine.fallback_families.contains(&cand)
+                if !self.family_faces(&cand).is_empty()
+                    && !self.fallback_families.contains(&cand)
                     && !nf_fallbacks.contains(&cand)
                 {
                     nf_fallbacks.push(cand);
@@ -340,7 +363,7 @@ impl FontEngine {
             }
         }
         for cand in nf_fallbacks.into_iter().rev() {
-            engine.fallback_families.insert(0, cand);
+            self.fallback_families.insert(0, cand);
         }
 
         log::info!(
@@ -348,7 +371,7 @@ impl FontEngine {
             cfg.family,
             family,
             px_int,
-            engine.fallback_families.join(", ")
+            self.fallback_families.join(", ")
         );
 
         // Select the four primary faces: normal, bold, italic, bold+italic.
@@ -360,18 +383,18 @@ impl FontEngine {
         ];
         let mut primary_styles = [StyleFace::default(); 4];
         for (idx, (bold, italic, target_weight)) in styles.iter().enumerate() {
-            let sf = engine
+            let sf = self
                 .pick_style_in_family(&family, *target_weight, *italic, *bold)
                 .ok_or_else(|| anyhow!("unable to load primary font family {family:?}"))?;
             primary_styles[idx] = sf;
         }
-        engine.primary_styles = primary_styles;
+        self.primary_styles = primary_styles;
 
         // Font-wide metrics from the primary regular face.
-        let normal = engine.primary_styles[0];
-        engine.compute_metrics(cfg, normal.face)?;
-        engine.primary_face_name = family.clone();
-        Ok(engine)
+        let normal = self.primary_styles[0];
+        self.compute_metrics(cfg, normal.face)?;
+        self.primary_face_name = family.clone();
+        Ok(())
     }
 
     fn family_faces<'a>(&'a self, family: &str) -> Vec<fontdb::FaceInfo> {

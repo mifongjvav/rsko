@@ -12,7 +12,7 @@
 
 ## 构建与测试
 
-- 单元测试：`cargo test`（当前 83 项全部通过）。
+- 单元测试：`cargo test`（当前 87 项全部通过）。
 - Linux release ELF：`cargo build --release` → `target/release/rsko`。
 - Windows 交叉编译（llvm-mingw；本机工具链在 `/tmp/opencode/llvm-mingw/bin`，不存在时按 README 准备）：
 
@@ -52,6 +52,7 @@
 - `src/app/cursor.rs` / `fade.rs` / `vfx.rs`：Neovide 风格光标弹簧/拖尾/粒子、新文本淡入。
 - `src/app/clipboard.rs`：Linux 用 wl-copy/wl-paste（xclip/xsel 回退）/OSC52，Windows 原生 Win32 剪贴板。
 - `src/pty.rs`：portable-pty PTY 启动、reader 线程、shell 解析；Windows 默认 shell `pwsh.exe` → `powershell.exe` → `COMSPEC`/`cmd.exe`；Unix `shutdown()` 发 SIGHUP。Wine ConPTY helper 位于 `mod conpty_helper`。
+- `src/server.rs`（Unix）：Client/Server 模式，`rsko --server` 预加载配置与 `FontEngine`（字体数据库 + FreeType 库）并监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，`--socket` 可覆盖）；普通 `rsko` 若有服务端则发送 cwd/config/command 后立即退出，服务端 `fork` 子进程并通过 `FontEngine::reconfigure()` 复用继承的字体数据库来启动窗口；无服务端时回退单进程。配置以服务端为准，客户端显式 `--config` 不同则回退单进程；服务端每次请求前检查配置变化。
 - `src/config.rs`：TOML 配置、校验、默认配置文本（`default_config_text()`：Linux 用 `rsko.toml` 模板；Windows 替换字体为 Consolas + Microsoft YaHei 回退、opacity 0.5、backdrop mica）、默认路径（XDG vs `%APPDATA%\rsko\rsko.toml`）。
 - `src/font.rs`：FreeType + fontdb 字体发现/回退、rustybuzz shaping 连字、合成粗斜体、Nerd Font 变体自动回退、Emoji 采样、程序化方块/制表符/圆角度量。
 - `src/renderer.rs`：wgpu 渲染器；Linux Vulkan→GLES，Windows DX12（默认，可切 Vulkan/GL）；Windows DirectComposition 透明交换链；自定义 GLSL shader 两遍渲染（离屏 Rgba8UnormSrgb → 合成）。
@@ -69,7 +70,7 @@
 - **配置热重载**：修改配置后重算字体/布局/PTY、背景材质等，不要破坏窗口标题等热更新逻辑。
 - **Linux 透明**：依赖合成器窗口规则（niri app-id `^rsko$`）；不支持时回退 opacity 1.0。Windows 透明依赖 DX12 DirectComposition（`WGPU_BACKEND=vulkan/gl` 时不可用，仅警告回退）。
 - **许可证**：MPL-2.0；新 Rust 源文件沿用现有文件头风格（`//! ...` + `SPDX-License-Identifier: MPL-2.0`）。
-- **测试**：`cargo test`（当前 83 passed）。解析/配置/shader 有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
+- **测试**：`cargo test`（当前 87 passed）。解析/配置/shader/服务端协议有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
 - **脚本兼容性**：`tools/rsko-shader.ps1` 需兼容 Windows PowerShell 5.1（不要用 `??`、三元运算符、`` `e `` 等新语法）。
 - `.gitignore` 忽略 `target/`、`*.log`、`*.exe`；根目录的 `glslangValidator.exe` 例外入库（静态 Windows 分发二进制，供 CI 打包 Release，许可证见 `glslangValidator.LICENSE.txt`）。
 - **CI 与 Release**：`.github/workflows/build.yml` 在 push 到 `main` 或手动触发时构建 Linux ELF / Windows EXE 并上传 `rsko-linux-x86_64`、`rsko-windows-x86_64` artifacts（也作为可复用 workflow 被 Release 调用）；`.github/workflows/release.yml` 只能手动 `workflow_dispatch`，输入 tag（和是否 prerelease），构建后通过 `gh release create` 创建 GitHub Release 并上传两个压缩包（已存在则用 `gh release upload --clobber` 更新）。`dev` 分支用于日常开发，开发完成后合并到 `main` 触发构建。

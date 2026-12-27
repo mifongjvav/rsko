@@ -8,6 +8,8 @@ mod font;
 mod pty;
 mod renderer;
 mod search;
+#[cfg(unix)]
+mod server;
 mod term;
 mod theme;
 
@@ -50,6 +52,15 @@ struct Cli {
         allow_hyphen_values = true
     )]
     command: Vec<String>,
+
+    /// Run as a persistent Unix server: preload config/fonts and open a window
+    /// in a forked process for each client invocation
+    #[arg(long, conflicts_with_all = ["working_directory", "command"])]
+    server: bool,
+
+    /// Override the Unix socket path used for server/client communication
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -64,6 +75,39 @@ fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+
+    if let Some(dir) = &cli.working_directory {
+        if !dir.is_dir() {
+            eprintln!("rsko: working directory does not exist: {}", dir.display());
+            return ExitCode::from(1);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let socket = server::socket_path(cli.socket.as_deref());
+        if cli.server {
+            if let Err(e) = server::run_server(&socket, cli.config.as_deref()) {
+                eprintln!("rsko: server: {e:#}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::SUCCESS;
+        }
+        if let Some(code) = server::try_client(
+            &socket,
+            cli.config.as_deref(),
+            cli.working_directory.as_deref(),
+            &cli.command,
+        ) {
+            return code;
+        }
+    }
+    #[cfg(not(unix))]
+    if cli.server || cli.socket.is_some() {
+        eprintln!("rsko: --server/--socket are only supported on Unix");
+        return ExitCode::from(1);
+    }
+
     let config = match Config::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -71,36 +115,36 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Some(dir) = &cli.working_directory {
-        if !dir.is_dir() {
-            eprintln!("rsko: working directory does not exist: {}", dir.display());
-            return ExitCode::from(1);
-        }
-    }
-    // Validate the color configuration early for a friendly error.
-    if let Err(e) = theme::Theme::from_config(&config.colors) {
-        eprintln!("rsko: invalid colors: {e:#}");
-        return ExitCode::from(1);
-    }
-
-    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
-        Ok(el) => el,
-        Err(e) => {
-            eprintln!("rsko: failed to create event loop: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    event_loop.set_control_flow(ControlFlow::Wait);
-    let proxy = event_loop.create_proxy();
+    let config_path = config::resolve_path(cli.config.as_deref());
     let launch = LaunchOptions {
         cwd: cli.working_directory,
         command: cli.command,
     };
-    let config_path = config::resolve_path(cli.config.as_deref());
-    let mut app = App::new(config, config_path, launch, proxy);
-    if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("rsko: event loop error: {e}");
-        return ExitCode::from(1);
+    match run_gui(config, config_path, launch, None) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rsko: {e:#}");
+            ExitCode::from(1)
+        }
     }
-    ExitCode::SUCCESS
+}
+
+pub(crate) fn run_gui(
+    config: Config,
+    config_path: PathBuf,
+    launch: LaunchOptions,
+    preloaded_font: Option<font::FontEngine>,
+) -> anyhow::Result<()> {
+    // Validate the color configuration early for a friendly error.
+    theme::Theme::from_config(&config.colors)?;
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to create event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new(config, config_path, launch, proxy, preloaded_font);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| anyhow::anyhow!("event loop error: {e}"))?;
+    Ok(())
 }

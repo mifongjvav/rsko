@@ -435,6 +435,8 @@ pub struct App {
     pub state: Option<State>,
     pub proxy: EventLoopProxy<UserEvent>,
     pub gpu_power: String,
+    /// Font engine preloaded (and inherited across fork) from `--server`.
+    pub preloaded_font: Option<FontEngine>,
 }
 
 impl App {
@@ -443,6 +445,7 @@ impl App {
         config_path: std::path::PathBuf,
         launch: LaunchOptions,
         proxy: EventLoopProxy<UserEvent>,
+        preloaded_font: Option<FontEngine>,
     ) -> Self {
         let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
         Self {
@@ -455,6 +458,7 @@ impl App {
             state: None,
             proxy,
             gpu_power: std::env::var("RSKO_GPU_POWER").unwrap_or_else(|_| "high".into()),
+            preloaded_font,
         }
     }
 
@@ -570,7 +574,13 @@ impl App {
         #[cfg(windows)]
         win_backdrop::apply(&window, cfg.window.backdrop);
         let sf = window.scale_factor() as f32;
-        let font = FontEngine::new(&cfg.font, sf)?;
+        let font = match self.preloaded_font.take() {
+            Some(mut font) => {
+                font.reconfigure(&cfg.font, sf)?;
+                font
+            }
+            None => FontEngine::new(&cfg.font, sf)?,
+        };
         let renderer = Renderer::new(window.clone(), transparent_requested, &self.gpu_power)?;
         // Snap padding to whole physical pixels so grid lines, block elements
         // and glyph bitmaps stay pixel-aligned.
