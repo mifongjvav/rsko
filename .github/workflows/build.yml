@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
@@ -47,7 +47,7 @@ jobs:
           tar -C dist -czf rsko-linux-x86_64.tar.gz rsko-linux-x86_64
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rsko-linux-x86_64
           path: rsko-linux-x86_64.tar.gz
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
@@ -103,10 +103,10 @@ jobs:
           cp glslangValidator.exe glslangValidator.LICENSE.txt LICENSE README.md "$stage/"
           cp examples/*.glsl "$stage/examples/"
           cp tools/rsko-shader.ps1 tools/rsko-shader.py "$stage/tools/"
-          (cd dist && zip -qr rsko-windows-x86_64.zip rsko-windows-x86_64)
+          (cd dist && zip -qr ../rsko-windows-x86_64.zip rsko-windows-x86_64)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rsko-windows-x86_64
           path: rsko-windows-x86_64.zip
