@@ -26,9 +26,9 @@ const CUBE_NEAR: f32 = 0.15;
 const CUBE_ZOOM_MIN: f32 = 0.45;
 const CUBE_ZOOM_MAX: f32 = 1.35;
 const CUBE_TAU: f32 = std::f32::consts::TAU;
-const DELETE_ANIM_SECS: f32 = 0.24;
+const DELETE_ANIM_SECS: f32 = 0.16;
 const APPEAR_ANIM_SECS: f32 = 0.20;
-const SHIFT_ANIM_SECS: f32 = 0.24;
+const SHIFT_ANIM_SECS: f32 = 0.28;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClosingItem {
@@ -45,6 +45,8 @@ pub struct ShiftAnim {
     pub key: u64,
     pub start: Instant,
     pub amount: f32,
+    /// Hold the old slot for this long before sliding to the new slot.
+    pub delay: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +97,8 @@ pub struct CubeState {
     pub hover_style: bool,
     /// Closing-card/face ghost animations.
     pub closing: Vec<ClosingItem>,
+    /// Pause layout/rotation springs briefly while the delete ghost fades.
+    pub anim_hold_until: Option<Instant>,
     /// Smooth card shifting after deletion in stack style.
     pub shift_anims: Vec<ShiftAnim>,
     /// New-card pop-in animations + pending previews.
@@ -134,6 +138,7 @@ impl Default for CubeState {
             style_rect: [0.0; 4],
             hover_style: false,
             closing: Vec::new(),
+            anim_hold_until: None,
             shift_anims: Vec::new(),
             appear: Vec::new(),
             appear_pending: HashSet::new(),
@@ -171,6 +176,7 @@ impl CubeState {
         self.hover_style = false;
         self.style_rect = [0.0; 4];
         self.closing.clear();
+        self.anim_hold_until = None;
         self.shift_anims.clear();
         self.appear.clear();
         self.appear_pending.clear();
@@ -414,6 +420,7 @@ impl App {
         let target_anim = if self.cube.open { 1.0 } else { 0.0 };
         let anim = (self.cube.anim - target_anim).abs() > 0.002;
         let fx = !self.cube.closing.is_empty()
+            || self.cube.anim_hold_until.is_some()
             || !self.cube.shift_anims.is_empty()
             || !self.cube.appear.is_empty();
         if self.overview_style == OverviewStyle::Stack {
@@ -443,14 +450,19 @@ impl App {
         self.cube
             .closing
             .retain(|c| now.saturating_duration_since(c.start).as_secs_f32() < DELETE_ANIM_SECS);
-        self.cube
-            .shift_anims
-            .retain(|s| now.saturating_duration_since(s.start).as_secs_f32() < SHIFT_ANIM_SECS);
+        self.cube.shift_anims.retain(|s| {
+            now.saturating_duration_since(s.start).as_secs_f32() < s.delay + SHIFT_ANIM_SECS
+        });
+        let holding = self.cube.anim_hold_until.is_some_and(|until| now < until);
+        if self.cube.anim_hold_until.is_some() && !holding {
+            self.cube.anim_hold_until = None;
+        }
         self.cube.appear.retain(|(_, start)| {
             now.saturating_duration_since(*start).as_secs_f32() < APPEAR_ANIM_SECS
         });
         if !self.cube.open {
             self.cube.closing.clear();
+            self.cube.anim_hold_until = None;
             self.cube.shift_anims.clear();
             self.cube.appear.clear();
             self.cube.appear_pending.clear();
@@ -468,7 +480,7 @@ impl App {
             if (self.cube.zoom - self.cube.zoom_target).abs() < 0.0006 {
                 self.cube.zoom = self.cube.zoom_target;
             }
-            if self.cube.drag.is_none() {
+            if self.cube.drag.is_none() && !holding {
                 if self.overview_style == OverviewStyle::Stack {
                     let target = self.cube.selected as f32;
                     let acc = -200.0 * (self.cube.stack_scroll - target)
@@ -626,6 +638,7 @@ impl App {
         self.cube.transient_switch = false;
         self.cube.drag_outside = false;
         self.cube.closing.clear();
+        self.cube.anim_hold_until = None;
         self.cube.shift_anims.clear();
         self.cube.appear.clear();
         self.cube.appear_pending.clear();
@@ -898,6 +911,12 @@ impl App {
             return;
         }
         let now = Instant::now();
+        let hold_until = now + std::time::Duration::from_secs_f32(DELETE_ANIM_SECS);
+        self.cube.anim_hold_until = Some(
+            self.cube
+                .anim_hold_until
+                .map_or(hold_until, |old| old.max(hold_until)),
+        );
         self.cube.closing.push(ClosingItem {
             key: old_key,
             start: now,
@@ -913,6 +932,7 @@ impl App {
                         key,
                         start: now,
                         amount: 1.0,
+                        delay: DELETE_ANIM_SECS,
                     });
                 }
             }
@@ -937,12 +957,14 @@ impl App {
         if self.overview_style == OverviewStyle::Cube {
             let target = nearest_angle(cube_target_angle(selected, n), self.cube.angle);
             self.cube.target_angle = target;
+        } else if idx < old_selected {
+            // A tab before the highlighted one was removed: keep the same
+            // visual card under the cursor while the layout shifts.
+            self.cube.stack_scroll = (self.cube.stack_scroll - 1.0).max(0.0);
+            self.cube.stack_scroll_vel = 0.0;
         } else {
-            if idx < old_selected {
-                self.cube.stack_scroll = (self.cube.stack_scroll - 1.0).max(0.0);
-            }
-            let max_scroll = n.saturating_sub(1) as f32;
-            self.cube.stack_scroll = self.cube.stack_scroll.clamp(0.0, max_scroll);
+            // Keep the old scroll during the short delete hold; the spring
+            // (and delayed ShiftAnims) smoothly switch after the ghost fades.
             self.cube.stack_scroll_vel = 0.0;
         }
         self.cube.pending_switch = None;
@@ -1517,11 +1539,12 @@ impl App {
 
         cube.last_face_quads.retain(|k, _| tab_ids.contains(k));
         let appear_now = now;
+        let holding = cube.anim_hold_until.is_some_and(|until| now < until);
         let mut face_hits: Vec<CubeFaceHit> = Vec::new();
         let mut close_rects: Vec<(usize, [f32; 4])> = Vec::new();
         for f in &faces {
             let data = &faces_data[f.idx];
-            let selected = f.idx == cube.selected;
+            let selected = !holding && f.idx == cube.selected;
             let front_side = f.facing > 0.0;
             let dragged = cube
                 .drag
@@ -1685,17 +1708,17 @@ impl App {
             let t = (now.saturating_duration_since(ghost.start).as_secs_f32() / DELETE_ANIM_SECS)
                 .clamp(0.0, 1.0);
             let ease = ease_out_cubic(t);
-            let shrink = 1.0 - 0.20 * ease;
+            let shrink = 1.0 - 0.08 * ease;
             let cxm = (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) * 0.25;
             let cym = (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) * 0.25;
-            let lift = 34.0 * scale * ease;
+            let lift = 10.0 * scale * ease;
             let mut clip = [[0.0f32; 4]; 4];
             for (i, p) in corners.iter().enumerate() {
                 let sx = cxm + (p[0] - cxm) * shrink;
                 let sy = cym + (p[1] - cym) * shrink - lift;
                 clip[i] = [2.0 * sx / w - 1.0, 1.0 - 2.0 * sy / h, 0.0, 1.0];
             }
-            let alpha = anim * (1.0 - t).powf(1.5).max(0.0);
+            let alpha = anim * (1.0 - t).powi(2).max(0.0);
             frame.cube_faces.push(CubeFaceDraw {
                 key: ghost.key,
                 clip,
@@ -1882,8 +1905,8 @@ fn draw_stack_overview(
 
     let mut shift_map: HashMap<u64, f32> = HashMap::new();
     for sh in &cube.shift_anims {
-        let t = (now.saturating_duration_since(sh.start).as_secs_f32() / SHIFT_ANIM_SECS)
-            .clamp(0.0, 1.0);
+        let elapsed = now.saturating_duration_since(sh.start).as_secs_f32();
+        let t = ((elapsed - sh.delay) / SHIFT_ANIM_SECS).clamp(0.0, 1.0);
         let rem = sh.amount * (1.0 - ease_out_cubic(t));
         if rem > 0.0001 {
             *shift_map.entry(sh.key).or_insert(0.0) += rem;
@@ -1975,7 +1998,8 @@ fn draw_stack_overview(
     for &(i, d, x, y, cw, ch, sc, appear_ease) in &items {
         let ad = d.abs();
         let data = &faces_data[i];
-        let selected = i == cube.selected;
+        let holding = cube.anim_hold_until.is_some_and(|until| now < until);
+        let selected = !holding && i == cube.selected;
         let dragged = cube
             .drag
             .as_ref()
@@ -2078,16 +2102,16 @@ fn draw_stack_overview(
         let ease = ease_out_cubic(t);
         let d = ghost.old_index as f32 - ghost.old_scroll;
         let (x, y0, cw0, ch0, _sc) = card_geom(d);
-        let shrink = 1.0 - 0.18 * ease;
+        let shrink = 1.0 - 0.08 * ease;
         let cw = cw0 * shrink;
         let ch = ch0 * shrink;
         let x0 = x - cw * 0.5;
-        let y0 = y0 - ch * 0.5 - 34.0 * scale * ease;
+        let y0 = y0 - ch * 0.5 - 10.0 * scale * ease;
         let x1 = x0 + cw;
         let y1 = y0 + ch;
         let ndc = |sx: f32, sy: f32| [2.0 * sx / w - 1.0, 1.0 - 2.0 * sy / h, 0.0, 1.0];
         let clip = [ndc(x0, y0), ndc(x1, y0), ndc(x1, y1), ndc(x0, y1)];
-        let alpha = anim * (1.0 - t).powf(1.5).max(0.0);
+        let alpha = anim * (1.0 - t).powi(2).max(0.0);
         let radius_px = (16.0 * scale * shrink).max(2.0);
         frame.cube_faces.push(CubeFaceDraw {
             key: ghost.key,
