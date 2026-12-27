@@ -191,6 +191,10 @@ pub struct UiConfig {
     /// Animate ANSI blinking text (SGR 5/6) with a smooth fade in/out instead
     /// of a hard on/off toggle.
     pub text_blink_fade: bool,
+    /// Invert horizontal mouse drag while rotating the cube tab switcher.
+    pub cube_invert_x: bool,
+    /// Invert vertical mouse drag (pitch tilt) while rotating the cube.
+    pub cube_invert_y: bool,
     /// Text shadow behind terminal glyphs (dark normally; glyph colour for bold).
     pub text_shadow: bool,
     pub scrollbar: bool,
@@ -330,6 +334,8 @@ impl Default for UiConfig {
             text_fade: true,
             text_fade_ms: 70,
             text_blink_fade: false,
+            cube_invert_x: false,
+            cube_invert_y: false,
             text_shadow: true,
             scrollbar: true,
             scrollbar_fade_ms: 650,

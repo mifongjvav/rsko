@@ -59,13 +59,14 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 
 - **多标签页**：每个标签页有独立的终端状态、无限回滚历史、PTY/shell、查找状态、选区、光标动画和前端预加载；后台标签页继续解析 PTY 输出、响应 DA/DSR 等查询，切换回来立即显示。
 - **KDE 风格 3D 立方体**（默认 `Ctrl+Shift+C` 打开/关闭）：
-  - 标签页排列在可旋转的 3D 立方体/棱柱侧面上，每个面显示标签标题、当前标记、主题色头部和终端内容缩略预览；
-  - `←`/`→`（或 `↑`/`↓`/`PageUp`/`PageDown`）与鼠标滚轮旋转立方体；拖动鼠标可连续旋转，松手自动吸附到最近的面；
+  - 标签页排列在可旋转的 3D 立方体/棱柱侧面上，每个面显示该标签页**真实渲染内容**（离屏渲染的实时终端预览，约 12fps 刷新）、标签标题和主题色标题条；
+  - 立方体带方向光、明暗渐变、选中面强调描边/内发光、顶部高光条和柔和投影；打开时背景做全屏高斯模糊并按比例压暗（遮罩覆盖整个窗口，不受终端网格裁剪区限制）；
+  - `←`/`→`（或 `↑`/`↓`/`PageUp`/`PageDown`）与鼠标滚轮旋转立方体；水平拖动旋转（yaw），垂直拖动上下倾斜（pitch），松手后角度带回弹吸附；`ui.cube_invert_x` / `ui.cube_invert_y` 可分别反转鼠标水平/垂直拖动方向；
   - `Enter`/`Space` 或单击某个面：切换到该标签页并关闭立方体；`Esc` 或右键：关闭立方体不切换；
-  - **创建/关闭标签页都在立方体页面内**：点击底部 `+ 新建标签页` 按钮（或按 `n`/`+`）在立方体中新建标签页并旋转到它；每个面右上角 `×` 按钮（或选中后按 `Backspace`/`Delete`/`x`）关闭对应标签页。
+  - **创建/关闭标签页都在立方体页面内**：点击底部 `+ 新建标签页` 按钮（或按 `n`/`+`）在立方体中新建标签页并旋转到它；每个面右上角 `×` 按钮（或选中后按 `Backspace`/`Delete`/`x`）关闭对应标签页；底部按钮会自动限制在窗口内，小窗口/高缩放下不会溢出。
 - **快捷键旋转切换**：`Ctrl+Shift+←` / `Ctrl+Shift+→` 直接切换到相邻标签页，并播放短暂的立方体旋转动画。
 - **拖拽标签页**：
-  - 在立方体中按住某个标签面拖出窗口即可把它拖走；拖动过程带立方体旋转动画；
+  - 在立方体中按住某个标签面拖出窗口即可把它拖走；拖动过程带立方体旋转/倾斜动画；
   - 松手时如果落点在其他 rsko 窗口上，该窗口会接管这个标签页（通过 Unix socket + `SCM_RIGHTS` 传递 PTY master fd，并序列化终端画面/回滚/模式/颜色，**shell 进程继续运行**），并用立方体旋转动画把新标签页接入；
   - 如果没有其他 rsko 窗口接收，则自动**撕下为独立的新 rsko 窗口**，同样保留正在运行的 shell 和终端内容。标签拖出后原立方体淡出并移除该标签页；仅剩最后一个标签页被拖出时源窗口关闭。
 
@@ -137,7 +138,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[colors]` | 可选的 One Half Dark 覆盖项：背景/前景/光标/选区/匹配高亮/UI 颜色，以及 16 色 `palette` |
 | `[cursor]` | `style`（默认 `bar`，可选 `block`/`underline`）、`blink`、`blink_style`（`expand` 默认 / `smooth` / `blink`）、`blink_interval_ms`、`smooth`、`duration_ms`（长动画，默认 90）、`short_duration_ms`（短跳，默认 45）、`trail`、`trail_size`（Neovide 式前/后角滞后，默认 0.8）、`trail_length`（额外残影个数，默认 0 关闭）、`glow`、`glow_intensity`、`vfx`（粒子模式列表，默认开启全部三种：`["railgun", "torpedo", "pixiedust"]`）、`vfx_opacity`、`vfx_particle_lifetime`、`vfx_particle_density`、`vfx_particle_speed`、`vfx_particle_phase`、`vfx_particle_curl` |
 | `[scrolling]` | `smooth`、`duration_ms`、`wheel_lines` |
-| `[ui]` | `animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms` |
+| `[ui]` | `animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转立方体鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms` |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
 

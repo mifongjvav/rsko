@@ -1,10 +1,11 @@
 //! KDE-style 3D cube tab switcher.
 //!
 //! Tabs are arranged on the side faces of a rotating prism (a real cube for
-//! four tabs). Dragging rotates the cube; clicking a face switches to it;
-//! `+` creates tabs and `×` closes them, all inside the cube page. A short
-//! transient cube rotation is also played when switching with
-//! Ctrl+Shift+Left/Right.
+//! four tabs). Each face shows the live rendered terminal preview captured via
+//! offscreen scene passes. Dragging rotates the cube (yaw + pitch); clicking a
+//! face switches to it; `+` creates tabs and `×` closes them, all inside the
+//! cube page. A short transient cube rotation is also played when switching
+//! with Ctrl+Shift+Left/Right or when a tab is dropped in from another window.
 
 use std::time::Instant;
 
@@ -13,14 +14,13 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 
 use super::render::ui_text_width;
 use super::*;
-use crate::renderer::{lin_rgba, CursorInstance, Frame, UiInstance};
-use crate::term::cell::cell_width;
-use crate::theme::linear_rgb;
+use crate::renderer::{lin_rgba, CubeFaceDraw, Frame, UiInstance};
 
 const CUBE_CAM_D: f32 = 4.5;
 const CUBE_CAM_F: f32 = 3.4;
 const CUBE_HH: f32 = 0.62;
 const CUBE_VIEW_TILT: f32 = 0.35;
+const CUBE_VIEW_PITCH: f32 = 0.10;
 const CUBE_TAU: f32 = std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +34,7 @@ pub struct CubeDrag {
     pub start_x: f32,
     pub start_y: f32,
     pub last_x: f32,
+    pub last_y: f32,
     pub face: Option<usize>,
     pub moved: bool,
     pub dragging_tab: bool,
@@ -43,10 +44,13 @@ pub struct CubeState {
     pub open: bool,
     /// Open/close fade amount in [0, 1].
     pub anim: f32,
-    /// Current yaw angle and angular velocity in radians.
+    /// Current yaw/pitch angles and angular velocities in radians.
     pub angle: f32,
     pub angle_vel: f32,
     pub target_angle: f32,
+    pub pitch: f32,
+    pub pitch_vel: f32,
+    pub target_pitch: f32,
     /// Index into `App::tabs` currently facing the viewer in the cube.
     pub selected: usize,
     pub drag: Option<CubeDrag>,
@@ -59,8 +63,6 @@ pub struct CubeState {
     pub pending_switch: Option<usize>,
     pub transient_switch: bool,
     pub last_tick: Instant,
-    /// Dragged tab payload for cross-window / tear-off transfer (set while a
-    /// tab face is dragged outside the source window).
     pub drag_outside: bool,
 }
 
@@ -72,6 +74,9 @@ impl Default for CubeState {
             angle: CUBE_VIEW_TILT,
             angle_vel: 0.0,
             target_angle: CUBE_VIEW_TILT,
+            pitch: CUBE_VIEW_PITCH,
+            pitch_vel: 0.0,
+            target_pitch: CUBE_VIEW_PITCH,
             selected: 0,
             drag: None,
             hover_close: None,
@@ -96,6 +101,9 @@ impl CubeState {
         self.angle = cube_target_angle(self.selected, tabs_len);
         self.target_angle = self.angle;
         self.angle_vel = 0.0;
+        self.pitch = CUBE_VIEW_PITCH;
+        self.target_pitch = CUBE_VIEW_PITCH;
+        self.pitch_vel = 0.0;
         self.drag = None;
         self.pending_switch = None;
         self.transient_switch = false;
@@ -132,17 +140,35 @@ fn nearest_angle(target: f32, current: f32) -> f32 {
 }
 
 /// Project a point on a face plane (local x right, local y down, centered on
-/// the face) to screen pixels.
-fn cube_project(a: f32, lx: f32, ly: f32, cx: f32, cy: f32, unit: f32) -> ([f32; 2], f32) {
+/// the face) to screen pixels, applying yaw `a` then pitch around X.
+fn cube_project(
+    a: f32,
+    pitch: f32,
+    lx: f32,
+    ly: f32,
+    cx: f32,
+    cy: f32,
+    unit: f32,
+) -> ([f32; 2], f32) {
     let (sa, ca) = a.sin_cos();
-    let wx = sa + ca * lx;
-    let wz = -ca + sa * lx;
-    let depth = (wz + CUBE_CAM_D).max(0.1);
+    let (sp, cp) = pitch.sin_cos();
+    let x1 = sa + ca * lx;
+    let z1 = -ca + sa * lx;
+    let y2 = ly * cp - z1 * sp;
+    let z2 = ly * sp + z1 * cp;
+    let depth = (z2 + CUBE_CAM_D).max(0.1);
     let k = unit * CUBE_CAM_F / depth;
-    ([cx + k * wx, cy + k * ly], depth)
+    ([cx + k * x1, cy + k * y2], depth)
 }
 
-fn cube_face_corners(a: f32, hw: f32, cx: f32, cy: f32, unit: f32) -> ([[f32; 2]; 4], f32) {
+fn cube_face_corners(
+    a: f32,
+    pitch: f32,
+    hw: f32,
+    cx: f32,
+    cy: f32,
+    unit: f32,
+) -> ([[f32; 2]; 4], f32) {
     let pts = [
         (-hw, -CUBE_HH),
         (hw, -CUBE_HH),
@@ -151,28 +177,20 @@ fn cube_face_corners(a: f32, hw: f32, cx: f32, cy: f32, unit: f32) -> ([[f32; 2]
     ];
     let mut corners = [[0.0f32; 2]; 4];
     for (i, (lx, ly)) in pts.iter().enumerate() {
-        corners[i] = cube_project(a, *lx, *ly, cx, cy, unit).0;
+        corners[i] = cube_project(a, pitch, *lx, *ly, cx, cy, unit).0;
     }
-    let (_, depth) = cube_project(a, 0.0, 0.0, cx, cy, unit);
+    let (_, depth) = cube_project(a, pitch, 0.0, 0.0, cx, cy, unit);
     (corners, depth)
 }
 
-fn cube_local_quad(
-    a: f32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    cx: f32,
-    cy: f32,
-    unit: f32,
-) -> [[f32; 2]; 4] {
-    [
-        cube_project(a, x0, y0, cx, cy, unit).0,
-        cube_project(a, x1, y0, cx, cy, unit).0,
-        cube_project(a, x1, y1, cx, cy, unit).0,
-        cube_project(a, x0, y1, cx, cy, unit).0,
-    ]
+fn quad_visible(c: &[[f32; 2]; 4]) -> bool {
+    let mut area = 0.0f32;
+    for i in 0..4 {
+        let a = c[i];
+        let b = c[(i + 1) % 4];
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    area > 1.0
 }
 
 fn point_in_quad(p: [f32; 2], q: &[[f32; 2]; 4]) -> bool {
@@ -202,81 +220,11 @@ fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
         && y <= rect[1] + rect[3]
 }
 
-struct PreviewBar {
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
-    rgb: u32,
-}
-
 struct FaceData {
     title: String,
-    bg: u32,
     fg: u32,
     accent: u32,
     active: bool,
-    bars: Vec<PreviewBar>,
-}
-
-fn collect_preview(term: &Terminal) -> Vec<PreviewBar> {
-    let grid = term.active_grid();
-    let mut rows: Vec<&[crate::term::cell::Cell]> = Vec::new();
-    for row in grid {
-        let has_text = row
-            .cells
-            .iter()
-            .any(|c| c.ch != ' ' && c.ch != '\0' && !c.ch.is_control());
-        if has_text {
-            rows.push(row.cells.as_slice());
-            if rows.len() >= 5 {
-                break;
-            }
-        }
-    }
-    let mut bars = Vec::new();
-    for (slot, cells) in rows.iter().enumerate() {
-        let max_cols = cells.len().min(48).max(1);
-        let v0 = 0.39 + slot as f32 * 0.115;
-        let vh = 0.065;
-        let mut col = 0usize;
-        while col < max_cols {
-            let cell = cells[col];
-            if cell.ch == ' ' || cell.ch == '\0' || cell.ch.is_control() {
-                col += 1;
-                continue;
-            }
-            let start = col;
-            let mut fg = cell.fg;
-            while col < max_cols {
-                let c = cells[col];
-                if c.ch == ' ' || c.ch == '\0' || c.ch.is_control() {
-                    break;
-                }
-                let w = cell_width(&c).max(1) as usize;
-                fg = c.fg;
-                col = (col + w).min(max_cols);
-                if cell_width(&c) == 0 {
-                    col += 1;
-                }
-            }
-            if col <= start {
-                col = start + 1;
-                continue;
-            }
-            let rgb = term.theme.resolve_fg(fg, false, false);
-            let u0 = 0.09 + (start as f32 / max_cols as f32) * 0.82;
-            let u1 = 0.09 + (col as f32 / max_cols as f32) * 0.82;
-            bars.push(PreviewBar {
-                u0,
-                v0,
-                u1: u1.max(u0 + 0.015),
-                v1: v0 + vh,
-                rgb,
-            });
-        }
-    }
-    bars
 }
 
 impl App {
@@ -288,6 +236,8 @@ impl App {
         (self.cube.anim - target_anim).abs() > 0.002
             || (self.cube.angle - self.cube.target_angle).abs() > 0.0008
             || self.cube.angle_vel.abs() > 0.01
+            || (self.cube.pitch - self.cube.target_pitch).abs() > 0.0008
+            || self.cube.pitch_vel.abs() > 0.01
     }
 
     pub(super) fn update_cube(&mut self, now: Instant) {
@@ -315,6 +265,16 @@ impl App {
                 {
                     self.cube.angle = self.cube.target_angle;
                     self.cube.angle_vel = 0.0;
+                }
+                let pacc = -140.0 * (self.cube.pitch - self.cube.target_pitch)
+                    - 22.0 * self.cube.pitch_vel;
+                self.cube.pitch_vel = (self.cube.pitch_vel + pacc * dt).clamp(-30.0, 30.0);
+                self.cube.pitch = (self.cube.pitch + self.cube.pitch_vel * dt).clamp(-1.1, 1.1);
+                if (self.cube.pitch - self.cube.target_pitch).abs() < 0.0006
+                    && self.cube.pitch_vel.abs() < 0.01
+                {
+                    self.cube.pitch = self.cube.target_pitch;
+                    self.cube.pitch_vel = 0.0;
                 }
             }
         }
@@ -356,8 +316,6 @@ impl App {
     pub(super) fn open_cube(&mut self) {
         let n = self.tabs.len();
         let idx = self.tab_index(self.active_tab).unwrap_or(0);
-        let (step, _) = cube_step_halfwidth(n);
-        let _ = step;
         let target = cube_target_angle(idx, n);
         let was_open = self.cube.open;
         self.cube.open = true;
@@ -368,6 +326,9 @@ impl App {
             self.cube.anim = 0.0;
             self.cube.angle = target - 0.35;
             self.cube.angle_vel = 0.0;
+            self.cube.pitch = 0.02;
+            self.cube.target_pitch = CUBE_VIEW_PITCH;
+            self.cube.pitch_vel = 0.0;
         }
         self.cube.target_angle = target;
         self.cube.drag = None;
@@ -376,6 +337,7 @@ impl App {
         self.cube.hover_close = None;
         self.cube.hover_face = None;
         self.cube.hover_plus = false;
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -437,10 +399,12 @@ impl App {
         self.cube.angle = base;
         self.cube.angle_vel = 0.0;
         self.cube.target_angle = base - delta as f32 * step;
+        self.cube.pitch = CUBE_VIEW_PITCH;
+        self.cube.target_pitch = CUBE_VIEW_PITCH;
+        self.cube.pitch_vel = 0.0;
         self.cube.selected = next;
         self.cube.pending_switch = Some(next);
         self.cube.last_tick = Instant::now();
-        let _ = step;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -458,6 +422,7 @@ impl App {
         let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
         self.cube.target_angle = target;
         self.cube.pending_switch = None;
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -481,6 +446,7 @@ impl App {
         let target = nearest_angle(cube_target_angle(selected, n), self.cube.angle);
         self.cube.target_angle = target;
         self.cube.pending_switch = None;
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -536,10 +502,14 @@ impl App {
         if !self.cube.open {
             return;
         }
+        let invert_x = self.config.ui.cube_invert_x;
+        let invert_y = self.config.ui.cube_invert_y;
         let mut need_redraw = false;
         if let Some(drag) = self.cube.drag.as_mut() {
-            let dx = x - drag.last_x;
+            let mut dx = x - drag.last_x;
+            let mut dy = y - drag.last_y;
             drag.last_x = x;
+            drag.last_y = y;
             let moved = (x - drag.start_x).abs() > 4.0 || (y - drag.start_y).abs() > 4.0;
             if moved {
                 drag.moved = true;
@@ -557,9 +527,20 @@ impl App {
                 drag.dragging_tab = true;
             }
             if !drag.dragging_tab {
-                self.cube.angle += dx * -0.006;
-                self.cube.target_angle = self.cube.angle;
+                if invert_x {
+                    dx = -dx;
+                }
+                if invert_y {
+                    dy = -dy;
+                }
+                let angle = self.cube.angle + dx * -0.006;
+                self.cube.angle = angle;
+                self.cube.target_angle = angle;
                 self.cube.angle_vel = 0.0;
+                let pitch = (self.cube.pitch + dy * 0.005).clamp(-1.05, 1.05);
+                self.cube.pitch = pitch;
+                self.cube.target_pitch = pitch;
+                self.cube.pitch_vel = 0.0;
             }
             need_redraw = true;
         } else {
@@ -657,6 +638,7 @@ impl App {
                     start_x: x,
                     start_y: y,
                     last_x: x,
+                    last_y: y,
                     face,
                     moved: false,
                     dragging_tab: false,
@@ -672,7 +654,6 @@ impl App {
                 };
                 self.cube.drag_outside = false;
                 if drag.dragging_tab {
-                    // Dragged out of the window: tear off (or transfer) below.
                     let idx = drag.face.unwrap_or(self.cube.selected);
                     self.finish_tab_drag_out(idx);
                     return;
@@ -687,6 +668,7 @@ impl App {
                         self.cube.target_angle =
                             nearest_angle(cube_target_angle(idx, n), self.cube.angle);
                         self.cube.angle_vel = 0.0;
+                        self.cube.target_pitch = self.cube.pitch;
                     }
                     if let Some(w) = &self.window {
                         w.set_cursor(CursorIcon::Grab);
@@ -766,12 +748,17 @@ impl App {
         self.cube.angle = base;
         self.cube.angle_vel = 0.0;
         self.cube.selected = target_idx;
-        // Pick the equivalent target angle nearest to where the cube is now.
         self.cube.target_angle = nearest_angle(cube_target_angle(target_idx, n), base);
+        if !was_open {
+            self.cube.pitch = CUBE_VIEW_PITCH;
+            self.cube.target_pitch = CUBE_VIEW_PITCH;
+            self.cube.pitch_vel = 0.0;
+        }
         self.cube.pending_switch = Some(target_idx);
         self.cube.drag = None;
         self.cube.drag_outside = false;
         self.cube.last_tick = Instant::now();
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -788,7 +775,9 @@ impl App {
         if anim <= 0.001 || self.tabs.is_empty() {
             return;
         }
-        // Collect per-tab face data before mutably borrowing the renderer.
+        frame.cube_blur = anim;
+
+        // Collect per-tab metadata before mutably borrowing the renderer.
         let tab_ids = self.tabs.clone();
         let mut faces_data: Vec<FaceData> = Vec::with_capacity(tab_ids.len());
         {
@@ -809,27 +798,20 @@ impl App {
                 };
                 faces_data.push(FaceData {
                     title,
-                    bg: term.theme.background,
                     fg: term.theme.foreground,
                     accent: term.theme.accent,
                     active: id == self.active_tab,
-                    bars: collect_preview(term),
                 });
             }
         }
         let n = tab_ids.len();
-        if faces_data.len() < n {
-            // A tab without a session (should not happen); pad empty faces.
-            while faces_data.len() < n {
-                faces_data.push(FaceData {
-                    title: cfg.window.title.clone(),
-                    bg: 0x282c34,
-                    fg: 0xdcdfe4,
-                    accent: 0x61afef,
-                    active: false,
-                    bars: Vec::new(),
-                });
-            }
+        while faces_data.len() < n {
+            faces_data.push(FaceData {
+                title: cfg.window.title.clone(),
+                fg: 0xdcdfe4,
+                accent: 0x61afef,
+                active: false,
+            });
         }
 
         let Some(st) = self.state.as_mut() else {
@@ -844,86 +826,86 @@ impl App {
         let scale = st.scale_factor.clamp(0.75, 2.5);
         let cube = &mut self.cube;
         let angle = cube.angle;
+        let pitch = cube.pitch;
         let (step, hw) = cube_step_halfwidth(n);
-        let l = (w * 0.44).min(h * 0.56).max(140.0);
+        let l = (w * 0.42)
+            .min((h - 84.0 * scale).max(80.0) * 0.62)
+            .max(110.0);
         let unit = l * (CUBE_CAM_D - 1.0) / (2.0 * CUBE_CAM_F) * (0.86 + 0.14 * anim);
         let cx = w * 0.5;
-        let cy = h * 0.46;
+        let cy = (h * 0.45).max(40.0);
 
-        // Dim the terminal behind the cube.
-        frame.cursor.push(CursorInstance::new(
-            [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
-            lin_rgba(0x000000, 0.62 * anim),
+        // Soft drop shadow behind the cube.
+        frame.cube_ui_bg.push(UiInstance::glow(
+            cx - l * 0.50,
+            cy - l * 0.10 + 10.0 * scale,
+            l,
+            l * 0.48,
+            l * 0.18,
+            lin_rgba(0x000000, 0.36 * anim),
+            46.0 * scale,
         ));
 
-        let mut visible: Vec<(usize, f32, f32, [[f32; 2]; 4], f32)> = Vec::new();
+        let mut visible: Vec<(usize, f32, [[f32; 2]; 4], f32)> = Vec::new();
         for i in 0..n {
             let a = i as f32 * step + angle;
-            let facing = CUBE_CAM_D * a.cos() - 1.0;
-            if facing <= 0.02 {
+            let (corners, depth) = cube_face_corners(a, pitch, hw, cx, cy, unit);
+            if !quad_visible(&corners) {
                 continue;
             }
-            let (corners, depth) = cube_face_corners(a, hw, cx, cy, unit);
-            visible.push((i, a, facing, corners, depth));
+            visible.push((i, a, corners, depth));
         }
-        visible.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+        visible.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+
+        let light = {
+            let v = [-0.35f32, -0.55f32, -0.76f32];
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            [v[0] / len, v[1] / len, v[2] / len]
+        };
 
         let mut face_hits: Vec<CubeFaceHit> = Vec::new();
         let mut close_rects: Vec<(usize, [f32; 4])> = Vec::new();
-        for (i, a, facing, corners, depth) in &visible {
+        for (i, a, corners, depth) in &visible {
             let i = *i;
             let a = *a;
-            let facing = *facing;
             let corners = *corners;
             let depth = *depth;
+            let _ = depth;
             let data = &faces_data[i];
-            let frontness = (facing / (CUBE_CAM_D - 1.0)).clamp(0.0, 1.0);
-            let shade = 0.48 + 0.52 * frontness;
             let selected = i == cube.selected;
-            if selected {
-                let (outer, _) = cube_face_corners(a, hw + 0.035, cx, cy, unit);
-                let mut c = linear_rgb(data.accent);
-                for ch in &mut c {
-                    *ch = (*ch * 0.85).clamp(0.0, 1.0);
+            let (sa, ca) = a.sin_cos();
+            let (sp, cp) = pitch.sin_cos();
+            let normal = [sa, ca * sp, -ca * cp];
+            let ndl = (normal[0] * light[0] + normal[1] * light[1] + normal[2] * light[2]).max(0.0);
+            let base_shade = 0.44 + 0.62 * ndl;
+            let accent = lin_rgba(if selected { data.accent } else { data.accent }, 1.0);
+            let mut tint = [[0.0f32; 4]; 4];
+            for (ci, t) in tint.iter_mut().enumerate() {
+                let top = ci < 2;
+                let left = ci == 0 || ci == 3;
+                let mut s = base_shade
+                    + if top { 0.075 } else { -0.075 }
+                    + if left { 0.035 } else { -0.035 };
+                if selected {
+                    s += 0.04;
                 }
-                frame
-                    .cursor
-                    .push(CursorInstance::new(outer, [c[0], c[1], c[2], 0.95 * anim]));
+                s = s.clamp(0.28, 1.15);
+                *t = [s * 0.97, s * 0.99, s * 1.02, 1.0];
             }
-            let mut fill = linear_rgb(data.bg);
-            for ch in &mut fill {
-                *ch = (*ch * shade).clamp(0.0, 1.0);
-            }
-            frame.cursor.push(CursorInstance::new(
+            frame.cube_faces.push(CubeFaceDraw {
+                key: tab_ids[i],
                 corners,
-                [fill[0], fill[1], fill[2], 0.98 * anim],
-            ));
+                tint,
+                accent,
+                selected: if selected { 1.0 } else { 0.0 },
+                alpha: anim,
+                header_h: 0.15,
+            });
+            face_hits.push(CubeFaceHit { index: i, corners });
 
-            // Header strip.
-            let header_bottom = -CUBE_HH + CUBE_HH * 0.30;
-            let hdr = cube_local_quad(a, -hw, -CUBE_HH, hw, header_bottom, cx, cy, unit);
-            let mut hc = linear_rgb(data.accent);
-            for ch in &mut hc {
-                *ch = (*ch * (0.55 + 0.35 * frontness)).clamp(0.0, 1.0);
-            }
-            frame
-                .cursor
-                .push(CursorInstance::new(hdr, [hc[0], hc[1], hc[2], 0.90 * anim]));
-
-            // Terminal preview bars.
-            for bar in &data.bars {
-                let lx0 = -hw + bar.u0 * 2.0 * hw;
-                let lx1 = -hw + bar.u1 * 2.0 * hw;
-                let ly0 = -CUBE_HH + bar.v0 * 2.0 * CUBE_HH;
-                let ly1 = -CUBE_HH + bar.v1 * 2.0 * CUBE_HH;
-                let quad = cube_local_quad(a, lx0, ly0, lx1, ly1, cx, cy, unit);
-                frame
-                    .cursor
-                    .push(CursorInstance::new(quad, lin_rgba(bar.rgb, 0.88 * anim)));
-            }
-
-            // Close button (top-right of the header).
-            let btn_center = cube_project(a, hw * 0.82, header_bottom * 0.55, cx, cy, unit).0;
+            let header_y = -CUBE_HH + CUBE_HH * 0.15;
+            // Close button (top-right of header).
+            let btn_center = cube_project(a, pitch, hw * 0.82, header_y, cx, cy, unit).0;
             let bsz = (14.0 * scale).max(11.0);
             let hovered = cube.hover_close == Some(i);
             let bcol = if hovered {
@@ -931,32 +913,14 @@ impl App {
             } else {
                 lin_rgba(0x000000, 0.42 * anim)
             };
-            let b = bsz;
-            frame.cursor.push(CursorInstance::new(
-                [
-                    [btn_center[0] - b, btn_center[1] - b],
-                    [btn_center[0] + b, btn_center[1] - b],
-                    [btn_center[0] + b, btn_center[1] + b],
-                    [btn_center[0] - b, btn_center[1] + b],
-                ],
+            frame.cube_ui.push(UiInstance::rounded(
+                btn_center[0] - bsz,
+                btn_center[1] - bsz,
+                bsz * 2.0,
+                bsz * 2.0,
+                4.0 * scale,
                 bcol,
             ));
-            let mut xcol = lin_rgba(0xffffff, 0.95 * anim);
-            if xcol[3] <= 0.01 {
-                xcol[3] = 0.0;
-            }
-            let xw = ui_text_width(&st.font, "×");
-            let base_y = btn_center[1] + st.font.cell_h * 0.5 - st.font.descent * 0.5;
-            st.renderer.push_ui_text(
-                &mut st.font,
-                &mut frame.glyphs_ui,
-                btn_center[0] - xw * 0.5,
-                base_y,
-                "×",
-                xcol,
-                false,
-                false,
-            );
             close_rects.push((
                 i,
                 [
@@ -966,9 +930,25 @@ impl App {
                     bsz * 2.3,
                 ],
             ));
+            let xw = ui_text_width(&st.font, "×");
+            let xbase = btn_center[1] + st.font.cell_h * 0.5 - st.font.descent * 0.5;
+            st.renderer.push_ui_text(
+                &mut st.font,
+                &mut frame.cube_glyphs,
+                btn_center[0] - xw * 0.5,
+                xbase,
+                "×",
+                lin_rgba(0xffffff, 0.95 * anim),
+                false,
+                false,
+            );
 
-            // Face title in the header.
-            let face_w = (corners[1][0] - corners[0][0]).abs().max(1.0);
+            // Title in the face header.
+            let face_w = {
+                let dx = corners[1][0] - corners[0][0];
+                let dy = corners[1][1] - corners[0][1];
+                (dx * dx + dy * dy).sqrt().max(1.0)
+            };
             let max_chars = ((face_w * 0.72) / st.font.cell_w.max(1.0)).floor().max(4.0) as usize;
             let mut title = format!("{}{}", if data.active { "● " } else { "" }, data.title);
             if title.chars().count() > max_chars {
@@ -979,11 +959,11 @@ impl App {
                     + "…";
             }
             let text_w = ui_text_width(&st.font, &title);
-            let title_pos = cube_project(a, 0.0, header_bottom * 0.55, cx, cy, unit).0;
+            let title_pos = cube_project(a, pitch, 0.0, header_y, cx, cy, unit).0;
             let baseline = title_pos[1] + st.font.cell_h * 0.5 - st.font.descent * 0.5;
             st.renderer.push_ui_text(
                 &mut st.font,
-                &mut frame.glyphs_ui,
+                &mut frame.cube_glyphs,
                 title_pos[0] - text_w * 0.5,
                 baseline,
                 &title,
@@ -991,23 +971,22 @@ impl App {
                 selected,
                 false,
             );
-
-            let _ = depth;
-            face_hits.push(CubeFaceHit { index: i, corners });
         }
         cube.face_hits = face_hits;
         cube.close_rects = close_rects;
 
-        // Plus button + hints in 2D above the cube.
+        // Plus button + hints in 2D above the cube, clamped inside the window.
         let btn_label = format!("+ 新建标签页 ({})", n);
-        let btn_w = ui_text_width(&st.font, &btn_label) + 34.0 * scale;
+        let btn_w = (ui_text_width(&st.font, &btn_label) + 34.0 * scale).min(w - 16.0 * scale);
         let btn_h = 34.0 * scale;
         let btn_x = (w - btn_w) * 0.5;
-        let btn_y = (h - 58.0 * scale).max(cy + l * 0.45);
+        let max_btn_y = (h - btn_h - 12.0 * scale).max(12.0 * scale);
+        let desired_y = cy + l * 0.50;
+        let btn_y = desired_y.clamp(12.0 * scale, max_btn_y);
         let plus_rect = [btn_x, btn_y, btn_w, btn_h];
         cube.plus_rect = plus_rect;
         let hovered = cube.hover_plus;
-        frame.ui_fg.push(UiInstance::rounded(
+        frame.cube_ui.push(UiInstance::rounded(
             btn_x,
             btn_y,
             btn_w,
@@ -1015,7 +994,7 @@ impl App {
             btn_h * 0.5,
             lin_rgba(if hovered { 0x3b4354 } else { 0x323842 }, 0.96 * anim),
         ));
-        frame.ui_fg.push(UiInstance::border(
+        frame.cube_ui.push(UiInstance::border(
             btn_x,
             btn_y,
             btn_w,
@@ -1028,7 +1007,7 @@ impl App {
         let label_baseline = btn_y + (btn_h - st.font.cell_h) * 0.5 + st.font.baseline;
         st.renderer.push_ui_text(
             &mut st.font,
-            &mut frame.glyphs_ui,
+            &mut frame.cube_glyphs,
             btn_x + (btn_w - label_w) * 0.5,
             label_baseline,
             &btn_label,
@@ -1037,13 +1016,13 @@ impl App {
             false,
         );
 
-        let hint = "←/→ 或滚轮旋转 · Enter/点击切换 · × 删除标签 · 拖出窗口可撕下/移动到其他 rsko · Esc 关闭";
+        let hint = "←/→ 或滚轮旋转 · 上下拖动倾斜 · Enter/点击切换 · × 删除标签 · 拖出窗口可撕下/移动到其他 rsko · Esc 关闭";
         let hint_w = ui_text_width(&st.font, hint);
         let hint_y = 22.0 * scale;
         let hint_baseline = hint_y + st.font.baseline;
         st.renderer.push_ui_text(
             &mut st.font,
-            &mut frame.glyphs_ui,
+            &mut frame.cube_glyphs,
             (w - hint_w) * 0.5,
             hint_baseline,
             hint,

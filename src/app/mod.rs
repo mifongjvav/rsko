@@ -533,6 +533,7 @@ pub struct App {
     pub inactive_tabs: HashMap<u64, TabSession>,
     pub cube: cube::CubeState,
     pub quit_requested: bool,
+    pub last_preview_update: Instant,
     pub imported_tab: Option<ImportedTab>,
     #[cfg(unix)]
     pub pending_drop: Option<crate::tab_transfer::PendingDrop>,
@@ -569,6 +570,7 @@ impl App {
             inactive_tabs: HashMap::new(),
             cube: cube::CubeState::default(),
             quit_requested: false,
+            last_preview_update: Instant::now() - Duration::from_secs(10),
             imported_tab,
             #[cfg(unix)]
             pending_drop: None,
@@ -1789,6 +1791,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_pty_output(bytes);
                 } else {
                     self.handle_background_pty_output(tab_id, bytes);
+                    if self.cube.open {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
                 }
             }
             UserEvent::PtyEof(tab_id) => {

@@ -681,10 +681,20 @@ impl App {
             st.last_text_blink_slow = st.text_blink_phase(now, false);
             st.last_text_blink_fast = st.text_blink_phase(now, true);
         }
+        let cube_visible = self.cube.open || self.cube.anim > 0.001;
+        if cube_visible
+            && now
+                .saturating_duration_since(self.last_preview_update)
+                .as_millis()
+                >= 80
+        {
+            self.last_preview_update = now;
+            self.render_tab_previews(now);
+        }
         let Some(mut frame) = self.build_frame() else {
             return;
         };
-        if self.cube.open || self.cube.anim > 0.001 {
+        if cube_visible {
             let cfg = self.config.clone();
             self.draw_cube_overlay(&mut frame, &cfg, now);
         }
@@ -728,7 +738,52 @@ impl App {
         }
     }
 
-    fn build_frame(&mut self) -> Option<Frame> {
+    /// Build and render offscreen preview textures for every tab while the cube
+    /// switcher is open. Inactive tabs are swapped into `State` only for the
+    /// duration of building their frame.
+    pub(super) fn render_tab_previews(&mut self, now: Instant) {
+        let ids = self.tabs.clone();
+        let active = self.active_tab;
+        for id in ids {
+            let frame = if id == active {
+                if let Some(st) = self.state.as_mut() {
+                    st.now = now;
+                }
+                self.build_frame()
+            } else {
+                let Some(new_tab) = self.inactive_tabs.remove(&id) else {
+                    continue;
+                };
+                let old_id = self.active_tab;
+                let old = match self.state.as_mut() {
+                    Some(st) => {
+                        st.now = now;
+                        st.swap_session(old_id, new_tab)
+                    }
+                    None => return,
+                };
+                self.inactive_tabs.insert(old_id, old);
+                self.active_tab = id;
+                let frame = self.build_frame();
+                let old_tab = self.inactive_tabs.remove(&old_id);
+                if let (Some(st), Some(old_tab)) = (self.state.as_mut(), old_tab) {
+                    let current = st.swap_session(id, old_tab);
+                    self.inactive_tabs.insert(id, current);
+                }
+                self.active_tab = old_id;
+                frame
+            };
+            if let Some(frame) = frame {
+                if let Some(st) = self.state.as_mut() {
+                    if let Err(e) = st.renderer.render_preview(id, frame) {
+                        log::error!("render preview failed for tab {id}: {e:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn build_frame(&mut self) -> Option<Frame> {
         let cfg = self.config.clone();
         let st = self.state.as_mut()?;
         let now = st.now;

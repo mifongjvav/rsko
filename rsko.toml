@@ -106,6 +106,10 @@ text_fade = true
 text_fade_ms = 70
 # ANSI 闪烁文本（SGR 5/6）使用平滑淡入淡出，而不是硬开/硬关（默认关闭）
 text_blink_fade = false
+# 立方体标签页切换器：反转鼠标水平拖动旋转方向
+cube_invert_x = false
+# 立方体标签页切换器：反转鼠标垂直拖动（上下倾斜）方向
+cube_invert_y = false
 # 文本阴影：普通字符为深色阴影，粗体字符使用字符自身颜色
 text_shadow = true
 # 滚动时在右侧显示一条自动淡出的滚动条

@@ -234,6 +234,32 @@ const CURSOR_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
 ];
 
 /// One frame of GPU draw lists. All coordinates are physical pixels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct CubeVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub tint: [f32; 4],
+    pub accent: [f32; 4],
+    pub params: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct CubeFaceDraw {
+    /// Live preview texture key (tab id).
+    pub key: u64,
+    /// Screen-space quad corners: TL, TR, BR, BL.
+    pub corners: [[f32; 2]; 4],
+    /// Per-corner lighting tint (linear RGB multiplier; alpha = 1).
+    pub tint: [[f32; 4]; 4],
+    /// Accent (linear RGB + alpha).
+    pub accent: [f32; 4],
+    pub selected: f32,
+    pub alpha: f32,
+    /// Height of the title strip in face UV coordinates.
+    pub header_h: f32,
+}
+
 #[derive(Default)]
 pub struct Frame {
     /// Linear premultiplied RGBA used to clear the scene target.
@@ -262,6 +288,18 @@ pub struct Frame {
     pub ui_fg: Vec<UiInstance>,
     /// Overlay / UI text (find bar, menu, preedit).
     pub glyphs_ui: Vec<GlyphInstance>,
+    /// Cube switcher background blur/dim amount in [0, 1].
+    pub cube_blur: f32,
+    /// Cube face shadows drawn before textured faces.
+    pub cube_ui_bg: Vec<UiInstance>,
+    /// Live textured cube faces.
+    pub cube_faces: Vec<CubeFaceDraw>,
+    /// Projected quads (close button backgrounds etc.) drawn after faces.
+    pub cube_cursor: Vec<CursorInstance>,
+    /// Cube buttons/borders drawn above faces.
+    pub cube_ui: Vec<UiInstance>,
+    /// Cube labels/hints drawn above faces.
+    pub cube_glyphs: Vec<GlyphInstance>,
 }
 
 // -------------------------------------------------------------------------
@@ -347,6 +385,13 @@ struct GpuImage {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     bytes: usize,
+}
+
+struct PreviewTarget {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    size: (u32, u32),
 }
 
 struct ShaderTarget {
@@ -592,6 +637,12 @@ pub struct Renderer {
     cursor_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    cube_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    blur_layout: wgpu::BindGroupLayout,
+    blur_sampler: wgpu::Sampler,
+    blur_h_params: wgpu::Buffer,
+    blur_v_params: wgpu::Buffer,
 
     screen_buffer: wgpu::Buffer,
     screen_bind_group: wgpu::BindGroup,
@@ -602,6 +653,11 @@ pub struct Renderer {
     // Scene target (recreated on resize)
     scene_view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
+    blur_temp_texture: Option<wgpu::Texture>,
+    blur_temp_view: Option<wgpu::TextureView>,
+    blur_h_bind: Option<wgpu::BindGroup>,
+    blur_v_bind: Option<wgpu::BindGroup>,
+    preview_targets: HashMap<u64, PreviewTarget>,
 
     // Frame vertex buffers
     buf_ui_full: DynamicBuffer,
@@ -614,6 +670,11 @@ pub struct Renderer {
     buf_images_under: DynamicBuffer,
     buf_images: DynamicBuffer,
     buf_shader_comp: DynamicBuffer,
+    buf_cube: DynamicBuffer,
+    buf_cube_cursor: DynamicBuffer,
+    buf_cube_ui_bg: DynamicBuffer,
+    buf_cube_ui: DynamicBuffer,
+    buf_cube_glyphs: DynamicBuffer,
     image_sampler: wgpu::Sampler,
     image_cache: HashMap<u64, GpuImage>,
     image_cache_bytes: usize,
@@ -1069,6 +1130,140 @@ impl Renderer {
             cache: None,
         });
 
+        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsko blur shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/blur.wgsl").into()),
+        });
+        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rsko blur layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rsko blur pipeline layout"),
+            bind_group_layouts: &[&blur_layout],
+            push_constant_ranges: &[],
+        });
+        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rsko blur pipeline"),
+            layout: Some(&blur_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blur_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rsko blur sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let blur_h_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rsko blur h params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blur_v_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rsko blur v params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let cube_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsko cube shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cube.wgsl").into()),
+        });
+        let cube_attrs = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x4,
+            3 => Float32x4,
+            4 => Float32x4
+        ];
+        let cube_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rsko cube pipeline"),
+            layout: Some(&glyph_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &cube_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<CubeVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &cube_attrs,
+                }],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &cube_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(premul_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
         // ---- Uniforms ---------------------------------------------------
         let screen_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rsko screen uniform"),
@@ -1173,6 +1368,12 @@ impl Renderer {
             cursor_pipeline,
             image_pipeline,
             blit_pipeline,
+            cube_pipeline,
+            blur_pipeline,
+            blur_layout,
+            blur_sampler,
+            blur_h_params,
+            blur_v_params,
             screen_buffer,
             screen_bind_group,
             atlas_layout,
@@ -1180,6 +1381,11 @@ impl Renderer {
             blit_layout,
             scene_view: atlas_view.clone(), // replaced immediately below
             blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            blur_temp_texture: None,
+            blur_temp_view: None,
+            blur_h_bind: None,
+            blur_v_bind: None,
+            preview_targets: HashMap::new(),
             buf_ui_full: DynamicBuffer::new("rsko ui full"),
             buf_ui_bg: DynamicBuffer::new("rsko ui bg"),
             buf_ui_fg: DynamicBuffer::new("rsko ui fg"),
@@ -1190,6 +1396,11 @@ impl Renderer {
             buf_images_under: DynamicBuffer::new("rsko images under"),
             buf_images: DynamicBuffer::new("rsko images"),
             buf_shader_comp: DynamicBuffer::new("rsko shader comp"),
+            buf_cube: DynamicBuffer::new("rsko cube faces"),
+            buf_cube_cursor: DynamicBuffer::new("rsko cube cursor"),
+            buf_cube_ui_bg: DynamicBuffer::new("rsko cube ui bg"),
+            buf_cube_ui: DynamicBuffer::new("rsko cube ui"),
+            buf_cube_glyphs: DynamicBuffer::new("rsko cube glyphs"),
             image_sampler,
             image_cache: HashMap::new(),
             image_cache_bytes: 0,
@@ -1256,6 +1467,63 @@ impl Renderer {
                 },
             ],
         });
+
+        let temp = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rsko blur temp"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let temp_view = temp.create_view(&wgpu::TextureViewDescriptor::default());
+        let h_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko blur h bind"),
+            layout: &self.blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blur_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.blur_h_params.as_entire_binding(),
+                },
+            ],
+        });
+        let v_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko blur v bind"),
+            layout: &self.blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&temp_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blur_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.blur_v_params.as_entire_binding(),
+                },
+            ],
+        });
+        self.blur_temp_texture = Some(temp);
+        self.blur_temp_view = Some(temp_view);
+        self.blur_h_bind = Some(h_bind);
+        self.blur_v_bind = Some(v_bind);
+        self.preview_targets.clear();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -2152,7 +2420,77 @@ impl Renderer {
             Err(wgpu::SurfaceError::Timeout) => return Ok(false),
             Err(e) => return Err(anyhow!("surface error: {e}")),
         };
+        let surface_view = surface_frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_frame_to_view(frame, &surface_view)?;
+        surface_frame.present();
+        Ok(true)
+    }
 
+    /// Render a tab frame into a cached offscreen preview texture. Used by the
+    /// cube tab switcher to show each tab's actual rendered terminal content.
+    pub fn render_preview(&mut self, key: u64, frame: Frame) -> Result<()> {
+        if self.size.0 == 0 || self.size.1 == 0 {
+            return Ok(());
+        }
+        let need = self
+            .preview_targets
+            .get(&key)
+            .map(|p| p.size != self.size)
+            .unwrap_or(true);
+        if need {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rsko tab preview"),
+                size: wgpu::Extent3d {
+                    width: self.size.0,
+                    height: self.size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rsko tab preview bind"),
+                layout: &self.atlas_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                    },
+                ],
+            });
+            self.preview_targets.insert(
+                key,
+                PreviewTarget {
+                    _texture: texture,
+                    view,
+                    bind_group,
+                    size: self.size,
+                },
+            );
+        }
+        let target = self.preview_targets.remove(&key).unwrap();
+        let result = self.render_frame_to_view(frame, &target.view);
+        self.preview_targets.insert(key, target);
+        result
+    }
+
+    fn render_frame_to_view(
+        &mut self,
+        frame: Frame,
+        target_view: &wgpu::TextureView,
+    ) -> Result<()> {
         self.buf_ui_full
             .write(&self.device, &self.queue, &frame.ui_full);
         self.buf_ui_bg
@@ -2167,6 +2505,39 @@ impl Renderer {
             .write(&self.device, &self.queue, &frame.glyphs_ui);
         self.buf_cursor
             .write(&self.device, &self.queue, &frame.cursor);
+        self.buf_cube_cursor
+            .write(&self.device, &self.queue, &frame.cube_cursor);
+        self.buf_cube_ui_bg
+            .write(&self.device, &self.queue, &frame.cube_ui_bg);
+        self.buf_cube_ui
+            .write(&self.device, &self.queue, &frame.cube_ui);
+        self.buf_cube_glyphs
+            .write(&self.device, &self.queue, &frame.cube_glyphs);
+        let mut cube_verts: Vec<CubeVertex> = Vec::new();
+        let mut cube_ranges: Vec<(u64, u32, u32)> = Vec::new();
+        for face in &frame.cube_faces {
+            let start = cube_verts.len() as u32;
+            let accent = face.accent;
+            for idx in [0usize, 1, 2, 0, 2, 3] {
+                let uv = match idx {
+                    0 => [0.0, 0.0],
+                    1 => [1.0, 0.0],
+                    2 => [1.0, 1.0],
+                    _ => [0.0, 1.0],
+                };
+                let mut tint = face.tint[idx];
+                tint[3] = 1.0;
+                cube_verts.push(CubeVertex {
+                    pos: face.corners[idx],
+                    uv,
+                    tint,
+                    accent,
+                    params: [face.selected, face.alpha, face.header_h, 0.0],
+                });
+            }
+            cube_ranges.push((face.key, start, 6));
+        }
+        self.buf_cube.write(&self.device, &self.queue, &cube_verts);
 
         let (under_verts, under_groups) = self.build_image_batch(&frame.images_under);
         let (over_verts, over_groups) = self.build_image_batch(&frame.images);
@@ -2359,14 +2730,118 @@ impl Renderer {
             }
         }
 
+        // Cube background blur + dim: separable Gaussian pass over the scene.
+        if frame.cube_blur > 0.001 {
+            if let (Some(temp_view), Some(h_bind), Some(v_bind)) = (
+                self.blur_temp_view.as_ref(),
+                self.blur_h_bind.as_ref(),
+                self.blur_v_bind.as_ref(),
+            ) {
+                let blur = frame.cube_blur.clamp(0.0, 1.0);
+                let min_dim = self.size.0.min(self.size.1).max(1) as f32;
+                let radius_px = (min_dim * 0.005 * blur).max(1.0);
+                let step_x = radius_px / self.size.0.max(1) as f32;
+                let step_y = radius_px / self.size.1.max(1) as f32;
+                let dim = (1.0 - 0.55 * blur).clamp(0.0, 1.0);
+                self.queue.write_buffer(
+                    &self.blur_h_params,
+                    0,
+                    bytemuck::cast_slice(&[step_x, 0.0f32, dim, 0.0f32]),
+                );
+                self.queue.write_buffer(
+                    &self.blur_v_params,
+                    0,
+                    bytemuck::cast_slice(&[0.0f32, step_y, dim, 0.0f32]),
+                );
+                for (target, bind) in [(temp_view, h_bind), (&self.scene_view, v_bind)] {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rsko blur pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rp.set_pipeline(&self.blur_pipeline);
+                    rp.set_bind_group(0, bind, &[]);
+                    rp.draw(0..3, 0..1);
+                }
+            }
+        }
+
+        // Cube overlay pass: full-window (no terminal-grid scissor), drawn
+        // after the background blur so faces and controls stay sharp.
+        let has_cube_overlay = !frame.cube_faces.is_empty()
+            || !frame.cube_ui_bg.is_empty()
+            || !frame.cube_ui.is_empty()
+            || !frame.cube_cursor.is_empty()
+            || !frame.cube_glyphs.is_empty();
+        if has_cube_overlay {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rsko cube overlay pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if self.buf_cube_ui_bg.len > 0 {
+                rp.set_pipeline(&self.ui_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_ui_bg.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_ui_bg.len);
+            }
+            if !cube_ranges.is_empty() && self.buf_cube.len > 0 {
+                rp.set_pipeline(&self.cube_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube.buffer.as_ref().unwrap().slice(..));
+                for &(key, start, count) in &cube_ranges {
+                    if let Some(preview) = self.preview_targets.get(&key) {
+                        rp.set_bind_group(1, &preview.bind_group, &[]);
+                        rp.draw(start..start + count, 0..1);
+                    }
+                }
+            }
+            if self.buf_cube_cursor.len > 0 {
+                rp.set_pipeline(&self.cursor_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_cursor.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_cursor.len);
+            }
+            if self.buf_cube_ui.len > 0 {
+                rp.set_pipeline(&self.ui_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_ui.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_ui.len);
+            }
+            if self.buf_cube_glyphs.len > 0 {
+                rp.set_pipeline(&self.glyph_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_bind_group(1, &self.atlas_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_glyphs.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_glyphs.len);
+            }
+        }
+
         {
-            let surface_view = surface_frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rsko output pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &surface_view,
+                    view: target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2384,8 +2859,7 @@ impl Renderer {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        surface_frame.present();
-        Ok(true)
+        Ok(())
     }
 }
 
