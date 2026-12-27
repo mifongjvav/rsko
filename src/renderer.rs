@@ -2796,10 +2796,9 @@ impl Renderer {
             .map(|p| p.size != self.size)
             .unwrap_or(true);
         if need {
-            // Half resolution keeps many-tab preview memory/cost low; linear
-            // sampling in the cube shader smooths the upscale.
-            let pw = (self.size.0 / 2).max(1);
-            let ph = (self.size.1 / 2).max(1);
+            // Full-resolution sRGB previews keep cube-face terminal text crisp.
+            let pw = self.size.0.max(1);
+            let ph = self.size.1.max(1);
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("rsko tab preview"),
                 size: wgpu::Extent3d {
@@ -3152,14 +3151,15 @@ impl Renderer {
             }
         }
 
-        // Cube overlay pass: full-window (no terminal-grid scissor), drawn
-        // after the background blur so faces and controls stay sharp.
-        let has_cube_overlay = !frame.cube_faces.is_empty()
-            || !frame.cube_ui_bg.is_empty()
-            || !frame.cube_ui.is_empty()
+        // Cube art pass: full-window (no terminal-grid scissor), drawn after
+        // the background blur. Anti-aliasing operates only on this layer;
+        // UI text/buttons are drawn afterwards at native resolution so they
+        // are never blurred by FXAA/TAA.
+        let has_cube_art = !frame.cube_faces.is_empty() || !frame.cube_ui_bg.is_empty();
+        let has_cube_ui = !frame.cube_ui.is_empty()
             || !frame.cube_cursor.is_empty()
             || !frame.cube_glyphs.is_empty();
-        if has_cube_overlay {
+        if has_cube_art {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rsko cube overlay pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3191,25 +3191,6 @@ impl Renderer {
                         rp.draw(start..start + count, 0..1);
                     }
                 }
-            }
-            if self.buf_cube_cursor.len > 0 {
-                rp.set_pipeline(&self.cursor_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_cube_cursor.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_cube_cursor.len);
-            }
-            if self.buf_cube_ui.len > 0 {
-                rp.set_pipeline(&self.ui_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_cube_ui.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_cube_ui.len);
-            }
-            if self.buf_cube_glyphs.len > 0 {
-                rp.set_pipeline(&self.glyph_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_bind_group(1, &self.atlas_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_cube_glyphs.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_cube_glyphs.len);
             }
         }
 
@@ -3299,6 +3280,48 @@ impl Renderer {
             }
         } else if !preview {
             self.taa_history_valid = false;
+        }
+
+        if has_cube_ui {
+            let ui_target = if frame.anti_alias {
+                self.blur_temp_view.as_ref().unwrap_or(&self.scene_view)
+            } else {
+                &self.scene_view
+            };
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rsko cube ui pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ui_target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if self.buf_cube_cursor.len > 0 {
+                rp.set_pipeline(&self.cursor_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_cursor.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_cursor.len);
+            }
+            if self.buf_cube_ui.len > 0 {
+                rp.set_pipeline(&self.ui_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_ui.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_ui.len);
+            }
+            if self.buf_cube_glyphs.len > 0 {
+                rp.set_pipeline(&self.glyph_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_bind_group(1, &self.atlas_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_cube_glyphs.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_cube_glyphs.len);
+            }
         }
 
         {
