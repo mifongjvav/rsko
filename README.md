@@ -215,7 +215,7 @@ rsko --server [--config <FILE>] [--socket <PATH>]
 --config <FILE>              指定 TOML 配置文件
 -C, --working-directory DIR  指定 shell 的工作目录
 -e, --command CMD [ARGS...]  以指定命令代替默认 shell（其后的所有参数都会传给该命令）
---server                     以常驻服务端运行（Unix）：预加载配置/字体并为每个客户端请求 fork 新窗口
+--server                     以常驻服务端前台运行（Unix，通常由普通 rsko 自动在后台启动）
 --socket <PATH>              覆盖服务端/客户端使用的 Unix socket 路径
 -h, --help                   帮助
 -V, --version                版本
@@ -225,13 +225,13 @@ rsko --server [--config <FILE>] [--socket <PATH>]
 
 ### Client/Server 模式（Linux，加速启动）
 
-借鉴 foot 的 client/server 架构：
+借鉴 foot 的 client/server 架构，但服务端无需手动启动：
 
-- `rsko --server` 启动常驻服务端：加载配置，初始化并预扫描 FreeType 字体数据库，然后监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，可用 `--socket PATH` 覆盖，权限 0600）。
-- 之后普通 `rsko`（可带 `-C`、`-e`）启动时会先尝试连接服务端，把工作目录和命令发送过去后立即退出（通常只需几毫秒）；服务端 `fork` 一个继承了预加载配置与字体数据库的子进程来创建窗口，省掉每个窗口重复的系统字体扫描和配置解析，类似 foot 的 `foot --server` + `footclient`。没有运行服务端时自动回退到原来的单进程模式。
-- 配置以服务端 `--config` 为准：客户端未显式传 `--config` 时使用服务端配置；显式指定且与服务端不同的配置文件时会回退单进程，避免配置错乱。服务端会在每次收到请求前检查配置文件，有变化则重载并把新配置传给新窗口；已打开窗口仍照常独立热重载。
-- 服务端使用自己的环境变量（`WAYLAND_DISPLAY` 等）；窗口子进程和 shell 继承服务端环境。`-C` 工作目录和 `-e` 命令由客户端请求传入。
-- niri 用户可在 `~/.config/niri/config.kdl` 中加入 `spawn-at-startup "rsko" "--server"`（或用 systemd user service 启动 `rsko --server`），之后所有 `rsko` 启动都会走服务端。Windows 目前保持单进程模式。
+- 普通 `rsko`（可带 `-C`、`-e`）启动时先尝试连接 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，可用 `--socket PATH` 覆盖，权限 0600）。如果服务端还没运行，会在后台**同步启动**一个 `rsko --server`（通过 `setsid` 脱离当前会话，继承本次启动的环境变量，日志写到 socket 同名 `.log`，默认 `$XDG_RUNTIME_DIR/rsko.log`），等待 socket 就绪后再提交请求；首次启动自动拉起服务端，之后每次启动只做 socket 交接并立即退出（通常只需几毫秒）。
+- 服务端启动时加载配置，初始化并预扫描 FreeType 字体数据库；每个请求由服务端 `fork` 子进程，继承预加载的配置与字体数据库（通过 `FontEngine::reconfigure()` 复用），省掉每个窗口重复的系统字体扫描和配置解析。
+- 配置以服务端为准：客户端未显式传 `--config` 时使用服务端配置；显式指定且与服务端不同时会回退单进程运行以尊重客户端配置，不会干扰服务端。服务端每次收到请求前检查配置文件，有变化则重载并传给新窗口；已打开窗口仍照常独立热重载。
+- 服务端使用自己的环境变量（`WAYLAND_DISPLAY` 等；首次自动启动时继承当时客户端的环境）；窗口子进程和 shell 继承服务端环境。`-C` 工作目录和 `-e` 命令由客户端请求传入。
+- `rsko --server` 仍可手动前台运行（例如调试或交给 systemd），正常使用无需配置 autostart。Windows 目前保持单进程模式。
 
 ### 测试
 

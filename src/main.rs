@@ -53,8 +53,9 @@ struct Cli {
     )]
     command: Vec<String>,
 
-    /// Run as a persistent Unix server: preload config/fonts and open a window
-    /// in a forked process for each client invocation
+    /// Run as a persistent foreground Unix server: preload config/fonts and
+    /// open a window in a forked process for each client invocation (normally
+    /// auto-started in the background by a regular rsko launch)
     #[arg(long, conflicts_with_all = ["working_directory", "command"])]
     server: bool,
 

@@ -52,7 +52,7 @@
 - `src/app/cursor.rs` / `fade.rs` / `vfx.rs`：Neovide 风格光标弹簧/拖尾/粒子、新文本淡入。
 - `src/app/clipboard.rs`：Linux 用 wl-copy/wl-paste（xclip/xsel 回退）/OSC52，Windows 原生 Win32 剪贴板。
 - `src/pty.rs`：portable-pty PTY 启动、reader 线程、shell 解析；Windows 默认 shell `pwsh.exe` → `powershell.exe` → `COMSPEC`/`cmd.exe`；Unix `shutdown()` 发 SIGHUP。Wine ConPTY helper 位于 `mod conpty_helper`。
-- `src/server.rs`（Unix）：Client/Server 模式，`rsko --server` 预加载配置与 `FontEngine`（字体数据库 + FreeType 库）并监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，`--socket` 可覆盖）；普通 `rsko` 若有服务端则发送 cwd/config/command 后立即退出，服务端 `fork` 子进程并通过 `FontEngine::reconfigure()` 复用继承的字体数据库来启动窗口；无服务端时回退单进程。配置以服务端为准，客户端显式 `--config` 不同则回退单进程；服务端每次请求前检查配置变化。
+- `src/server.rs`（Unix）：Client/Server 模式。`rsko --server` 预加载配置与 `FontEngine`（字体数据库 + FreeType 库）并监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，`--socket` 可覆盖）；普通 `rsko` 若有服务端则发送 cwd/config/command 后立即退出，服务端 `fork` 子进程并通过 `FontEngine::reconfigure()` 复用继承的字体数据库来启动窗口。**服务端无需手动启动**：普通 `rsko` 发现没有服务端时会 `setsid` 后台同步启动 `rsko --server`（继承客户端环境，日志写 socket 同名 `.log`），等待 socket 就绪后提交请求；启动失败/超时才回退单进程。配置以服务端为准，客户端显式 `--config` 不同则回退单进程；服务端每次请求前检查配置变化。
 - `src/config.rs`：TOML 配置、校验、默认配置文本（`default_config_text()`：Linux 用 `rsko.toml` 模板；Windows 替换字体为 Consolas + Microsoft YaHei 回退、opacity 0.5、backdrop mica）、默认路径（XDG vs `%APPDATA%\rsko\rsko.toml`）。
 - `src/font.rs`：FreeType + fontdb 字体发现/回退、rustybuzz shaping 连字、合成粗斜体、Nerd Font 变体自动回退、Emoji 采样、程序化方块/制表符/圆角度量。
 - `src/renderer.rs`：wgpu 渲染器；Linux Vulkan→GLES，Windows DX12（默认，可切 Vulkan/GL）；Windows DirectComposition 透明交换链；自定义 GLSL shader 两遍渲染（离屏 Rgba8UnormSrgb → 合成）。

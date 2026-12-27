@@ -13,9 +13,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::time::Duration;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
@@ -194,24 +195,103 @@ pub fn socket_path(override_path: Option<&Path>) -> PathBuf {
     PathBuf::from(format!("/tmp/rsko-{uid}.sock"))
 }
 
-/// Try to hand this invocation over to a running server. Returns `None` when
-/// no server is reachable (caller then runs standalone).
+enum RequestOutcome {
+    Handled(ExitCode),
+    Declined(String),
+    Failed(anyhow::Error),
+}
+
+fn send_request(mut stream: UnixStream, req: &Request) -> RequestOutcome {
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if let Err(err) = stream
+        .write_all(&encode_request(req))
+        .and_then(|_| stream.flush())
+    {
+        return RequestOutcome::Failed(err.into());
+    }
+    match read_response(&mut stream) {
+        Ok(Response::Ok) => RequestOutcome::Handled(ExitCode::SUCCESS),
+        Ok(Response::Fallback(reason)) => RequestOutcome::Declined(reason),
+        Ok(Response::Error(msg)) => {
+            eprintln!("rsko: server error: {msg}");
+            RequestOutcome::Handled(ExitCode::from(1))
+        }
+        Err(err) => RequestOutcome::Failed(err),
+    }
+}
+
+fn finish_outcome(outcome: RequestOutcome, socket: &Path) -> Option<ExitCode> {
+    match outcome {
+        RequestOutcome::Handled(code) => Some(code),
+        RequestOutcome::Declined(reason) => {
+            log::debug!("rsko server declined request ({reason}); starting standalone");
+            None
+        }
+        RequestOutcome::Failed(err) => {
+            log::warn!(
+                "rsko server at {} did not respond correctly: {err:#}",
+                socket.display()
+            );
+            None
+        }
+    }
+}
+
+fn spawn_server(socket: &Path, config_path: Option<&Path>) -> Result<Child> {
+    let exe = std::env::current_exe().context("failed to locate rsko executable")?;
+    let mut command = Command::new(exe);
+    command.arg("--server").arg("--socket").arg(socket);
+    if let Some(path) = config_path {
+        command.arg("--config").arg(path);
+    }
+    command.stdin(Stdio::null());
+    let log_path = socket.with_extension("log");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(copy) => {
+                command.stdout(Stdio::from(file));
+                command.stderr(Stdio::from(copy));
+            }
+            Err(_) => {
+                command.stdout(Stdio::null());
+                command.stderr(Stdio::null());
+            }
+        },
+        Err(_) => {
+            command.stdout(Stdio::null());
+            command.stderr(Stdio::null());
+        }
+    }
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    command
+        .spawn()
+        .with_context(|| format!("failed to start rsko server at {}", socket.display()))
+}
+
+/// Try to hand this invocation over to a running server. If no server is
+/// listening, start one synchronously (detached, via `rsko --server`) and wait
+/// until it accepts our request. Returns `None` when the caller should run
+/// standalone instead.
 pub fn try_client(
     socket: &Path,
     explicit_config: Option<&Path>,
     cwd: Option<&Path>,
     command: &[String],
 ) -> Option<ExitCode> {
-    let mut stream = match UnixStream::connect(socket) {
-        Ok(stream) => stream,
-        Err(err) => {
-            log::debug!(
-                "no rsko server at {} ({err}); starting standalone",
-                socket.display()
-            );
-            return None;
-        }
-    };
     let req = Request {
         config_path: explicit_config.map(config_identity),
         cwd: cwd
@@ -219,36 +299,53 @@ pub fn try_client(
             .or_else(|| std::env::current_dir().ok()),
         command: command.to_vec(),
     };
-    let timeout = Some(Duration::from_secs(5));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-    if let Err(err) = stream
-        .write_all(&encode_request(&req))
-        .and_then(|_| stream.flush())
-    {
-        log::warn!(
-            "failed to send request to rsko server at {}: {err}",
-            socket.display()
-        );
-        return None;
+
+    if let Ok(stream) = UnixStream::connect(socket) {
+        return finish_outcome(send_request(stream, &req), socket);
     }
-    match read_response(&mut stream) {
-        Ok(Response::Ok) => Some(ExitCode::SUCCESS),
-        Ok(Response::Fallback(reason)) => {
-            log::debug!("rsko server declined request ({reason}); starting standalone");
-            None
-        }
-        Ok(Response::Error(msg)) => {
-            eprintln!("rsko: server error: {msg}");
-            Some(ExitCode::from(1))
-        }
+
+    // No server is running: start one in the background and wait for it to
+    // become ready, then submit the request. This makes the first launch pay
+    // server initialization once; later launches only do the socket handoff.
+    log::debug!(
+        "no rsko server at {}; starting one synchronously",
+        socket.display()
+    );
+    let mut child = match spawn_server(socket, req.config_path.as_deref()) {
+        Ok(child) => child,
         Err(err) => {
+            log::warn!("{err:#}; starting standalone");
+            return None;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Ok(stream) = UnixStream::connect(socket) {
+            return finish_outcome(send_request(stream, &req), socket);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                log::warn!(
+                    "rsko server exited during startup ({status}); see {}; starting standalone",
+                    socket.with_extension("log").display()
+                );
+                return None;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!("failed to poll rsko server startup: {err}");
+            }
+        }
+        if Instant::now() >= deadline {
             log::warn!(
-                "rsko server at {} did not respond correctly: {err:#}",
+                "timed out waiting for rsko server at {}; starting standalone",
                 socket.display()
             );
-            None
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -452,6 +549,7 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn getuid() -> u32;
+    fn setsid() -> i32;
 }
 
 const WNOHANG: i32 = 1;
