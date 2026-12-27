@@ -105,11 +105,10 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub(super) fn handle_keyboard(&mut self, event: KeyEvent, _event_loop: &ActiveEventLoop) {
-        let Some(st) = self.state.as_mut() else {
+        let Some(mods) = self.state.as_ref().map(|st| st.mods) else {
             return;
         };
         let now = Instant::now();
-        let mods = st.mods;
         let kind = match event.state {
             ElementState::Pressed => {
                 if event.repeat {
@@ -146,6 +145,42 @@ impl App {
         if is_modifier_key {
             return;
         }
+
+        // Cube / tab shortcuts (Ctrl+Shift+C opens the cube; Ctrl+Shift+Left/Right
+        // rotates tabs; Ctrl+Shift+Insert copies since C is now the cube key).
+        if active {
+            let ctrl_shift = mods.ctrl && mods.shift && !mods.alt && !mods.super_key;
+            if ctrl_shift {
+                if let Some(ch) = key_char_lower(&logical) {
+                    if ch == 'c' {
+                        self.toggle_cube(now);
+                        return;
+                    }
+                }
+                if is_named(&logical, NamedKey::ArrowLeft) {
+                    self.switch_tab_rotate(-1);
+                    return;
+                }
+                if is_named(&logical, NamedKey::ArrowRight) {
+                    self.switch_tab_rotate(1);
+                    return;
+                }
+                if is_named(&logical, NamedKey::Insert) {
+                    self.copy_selection();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+            }
+        }
+        if self.cube.open {
+            self.cube_handle_key(&logical, active, now);
+            return;
+        }
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
 
         // Context menu has priority for navigation keys.
         if let Some(menu) = st.menu.as_mut() {
@@ -203,13 +238,6 @@ impl App {
                     match ch {
                         'f' => {
                             self.toggle_find(now);
-                            return;
-                        }
-                        'c' => {
-                            self.copy_selection();
-                            if let Some(w) = &self.window {
-                                w.request_redraw();
-                            }
                             return;
                         }
                         'v' => {
@@ -794,10 +822,18 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub(super) fn handle_cursor_moved(&mut self, x: f32, y: f32) {
+        #[cfg(unix)]
+        if !self.cube.open {
+            self.maybe_claim_drop(Instant::now(), false);
+        }
         let Some(st) = self.state.as_mut() else {
             return;
         };
         st.last_mouse_pos = Some((x, y));
+        if self.cube.open {
+            self.cube_cursor_moved(x, y);
+            return;
+        }
 
         let mut need_redraw = false;
 
@@ -854,6 +890,10 @@ impl App {
     }
 
     pub(super) fn handle_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        if self.cube.open {
+            self.cube_mouse_button(state, button);
+            return;
+        }
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -1123,14 +1163,19 @@ impl App {
     }
 
     pub(super) fn handle_wheel(&mut self, delta: MouseScrollDelta) {
-        let Some(st) = self.state.as_mut() else {
-            return;
-        };
-        let now = Instant::now();
         let (dy_lines, from_pixels) = match delta {
             MouseScrollDelta::LineDelta(_x, y) => (y, false),
             MouseScrollDelta::PixelDelta(p) => (p.y as f32, true),
         };
+        if self.cube.open {
+            if self.cube_via_wheel(dy_lines) {
+                return;
+            }
+        }
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
         if dy_lines == 0.0 {
             return;
         }

@@ -675,14 +675,19 @@ impl App {
                 return;
             }
         }
+        self.update_cube(now);
         if let Some(st) = self.state.as_mut() {
             st.update_animations(&self.config, now);
             st.last_text_blink_slow = st.text_blink_phase(now, false);
             st.last_text_blink_fast = st.text_blink_phase(now, true);
         }
-        let Some(frame) = self.build_frame() else {
+        let Some(mut frame) = self.build_frame() else {
             return;
         };
+        if self.cube.open || self.cube.anim > 0.001 {
+            let cfg = self.config.clone();
+            self.draw_cube_overlay(&mut frame, &cfg, now);
+        }
         let mut continue_animating = false;
         if let Some(st) = self.state.as_mut() {
             if let Err(e) = st.renderer.render(frame) {
@@ -716,7 +721,7 @@ impl App {
         }
         // Schedule the next animation frame from within RedrawRequested (the
         // reliable place on Wayland; request_redraw() is throttled by vsync).
-        if continue_animating {
+        if continue_animating || self.cube_animating() {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1564,7 +1569,7 @@ fn resolve_cell_colors(
     (fg, bg)
 }
 
-fn ui_text_width(font: &FontEngine, text: &str) -> f32 {
+pub(super) fn ui_text_width(font: &FontEngine, text: &str) -> f32 {
     text.chars()
         .map(|c| crate::term::char_cell_width(c) as usize as f32 * font.cell_w)
         .sum()

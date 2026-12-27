@@ -3,17 +3,19 @@
 //! SPDX-License-Identifier: MPL-2.0
 
 mod clipboard;
+mod cube;
 mod cursor;
 mod fade;
 mod input;
 mod render;
 mod vfx;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{MouseButton, WindowEvent};
@@ -431,6 +433,87 @@ pub struct State {
     pub primary_cache: String,
 }
 
+/// State belonging to one terminal tab. The active tab's fields live directly
+/// in `State` (so the rendering/input code stays flat); inactive tabs store
+/// this snapshot and are swapped in/out on tab switches.
+pub struct TabSession {
+    pub id: u64,
+    pub term: Terminal,
+    pub parser: vte::Parser,
+    pub pty: PtySession,
+    pub scroll: ScrollAnim,
+    pub scrollbar_alpha: f32,
+    pub last_scroll_activity: Instant,
+    pub cursor: CursorAnim,
+    pub vfx: VfxSystem,
+    pub text_fade: TextFade,
+    pub blink_origin: Instant,
+    pub search_blink_origin: Instant,
+    pub last_cursor_phase: bool,
+    pub last_search_phase: bool,
+    pub selection: Option<Selection>,
+    pub drag: Option<DragSel>,
+    pub last_click: Option<(Instant, f32, f32, MouseButton, u8)>,
+    pub search: SearchState,
+    pub search_hits: SearchHits,
+    pub last_epoch: u64,
+    pub last_title: String,
+    pub clipboard_cache: String,
+    pub primary_cache: String,
+    pub sync_deadline: Option<Instant>,
+}
+
+impl State {
+    /// Replace the active tab's fields with `new`, returning the previous
+    /// active tab's session under `old_id`.
+    pub fn swap_session(&mut self, old_id: u64, new: TabSession) -> TabSession {
+        TabSession {
+            id: old_id,
+            term: std::mem::replace(&mut self.term, new.term),
+            parser: std::mem::replace(&mut self.parser, new.parser),
+            pty: std::mem::replace(&mut self.pty, new.pty),
+            scroll: std::mem::replace(&mut self.scroll, new.scroll),
+            scrollbar_alpha: std::mem::replace(&mut self.scrollbar_alpha, new.scrollbar_alpha),
+            last_scroll_activity: std::mem::replace(
+                &mut self.last_scroll_activity,
+                new.last_scroll_activity,
+            ),
+            cursor: std::mem::replace(&mut self.cursor, new.cursor),
+            vfx: std::mem::replace(&mut self.vfx, new.vfx),
+            text_fade: std::mem::replace(&mut self.text_fade, new.text_fade),
+            blink_origin: std::mem::replace(&mut self.blink_origin, new.blink_origin),
+            search_blink_origin: std::mem::replace(
+                &mut self.search_blink_origin,
+                new.search_blink_origin,
+            ),
+            last_cursor_phase: std::mem::replace(
+                &mut self.last_cursor_phase,
+                new.last_cursor_phase,
+            ),
+            last_search_phase: std::mem::replace(
+                &mut self.last_search_phase,
+                new.last_search_phase,
+            ),
+            selection: std::mem::replace(&mut self.selection, new.selection),
+            drag: std::mem::replace(&mut self.drag, new.drag),
+            last_click: std::mem::replace(&mut self.last_click, new.last_click),
+            search: std::mem::replace(&mut self.search, new.search),
+            search_hits: std::mem::replace(&mut self.search_hits, new.search_hits),
+            last_epoch: std::mem::replace(&mut self.last_epoch, new.last_epoch),
+            last_title: std::mem::replace(&mut self.last_title, new.last_title),
+            clipboard_cache: std::mem::replace(&mut self.clipboard_cache, new.clipboard_cache),
+            primary_cache: std::mem::replace(&mut self.primary_cache, new.primary_cache),
+            sync_deadline: std::mem::replace(&mut self.sync_deadline, new.sync_deadline),
+        }
+    }
+}
+
+pub struct ImportedTab {
+    pub terminal: Terminal,
+    pub fd: i32,
+    pub pid: Option<u32>,
+}
+
 pub struct App {
     pub config: Config,
     pub config_path: std::path::PathBuf,
@@ -443,6 +526,20 @@ pub struct App {
     pub gpu_power: String,
     /// Font engine preloaded (and inherited across fork) from `--server`.
     pub preloaded_font: Option<FontEngine>,
+    /// Tab order (IDs) shown in the cube switcher.
+    pub tabs: Vec<u64>,
+    pub active_tab: u64,
+    pub next_tab_id: u64,
+    pub inactive_tabs: HashMap<u64, TabSession>,
+    pub cube: cube::CubeState,
+    pub quit_requested: bool,
+    pub imported_tab: Option<ImportedTab>,
+    #[cfg(unix)]
+    pub pending_drop: Option<crate::tab_transfer::PendingDrop>,
+    #[cfg(unix)]
+    pub drop_seq: u64,
+    #[cfg(unix)]
+    pub last_drop_scan: Instant,
 }
 
 impl App {
@@ -452,6 +549,7 @@ impl App {
         launch: LaunchOptions,
         proxy: EventLoopProxy<UserEvent>,
         preloaded_font: Option<FontEngine>,
+        imported_tab: Option<ImportedTab>,
     ) -> Self {
         let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
         Self {
@@ -465,6 +563,467 @@ impl App {
             proxy,
             gpu_power: std::env::var("RSKO_GPU_POWER").unwrap_or_else(|_| "high".into()),
             preloaded_font,
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
+            inactive_tabs: HashMap::new(),
+            cube: cube::CubeState::default(),
+            quit_requested: false,
+            imported_tab,
+            #[cfg(unix)]
+            pending_drop: None,
+            #[cfg(unix)]
+            drop_seq: 0,
+            #[cfg(unix)]
+            last_drop_scan: Instant::now() - Duration::from_secs(5),
+        }
+    }
+
+    fn make_tab_session(&self, id: u64) -> Result<TabSession> {
+        let st = self
+            .state
+            .as_ref()
+            .context("terminal state not initialized")?;
+        let theme = Theme::from_config(&self.config.colors)?;
+        let cursor_shape = match self.config.cursor.style {
+            CursorShapeConfig::Block => CursorShape::Block,
+            CursorShapeConfig::Bar => CursorShape::Bar,
+            CursorShapeConfig::Underline => CursorShape::Underline,
+        };
+        let term = Terminal::new(
+            st.cols,
+            st.rows,
+            theme,
+            cursor_shape,
+            self.config.cursor.blink,
+        );
+        let px_w = (st.cols as f32 * st.font.cell_w).round() as usize;
+        let px_h = (st.rows as f32 * st.font.cell_h).round() as usize;
+        let cwd = st
+            .term
+            .cwd
+            .as_deref()
+            .and_then(parse_osc7_cwd)
+            .or_else(|| std::env::current_dir().ok());
+        let pty = PtySession::spawn(
+            st.cols,
+            st.rows,
+            px_w,
+            px_h,
+            &self.config.shell,
+            None,
+            cwd.as_deref(),
+            id,
+            self.proxy.clone(),
+        )?;
+        let now = Instant::now();
+        Ok(TabSession {
+            id,
+            term,
+            parser: vte::Parser::new(),
+            pty,
+            scroll: ScrollAnim::default(),
+            scrollbar_alpha: 0.0,
+            last_scroll_activity: now - Duration::from_secs(5),
+            cursor: CursorAnim::new(),
+            vfx: VfxSystem::new(),
+            text_fade: TextFade::new(),
+            blink_origin: now,
+            search_blink_origin: now,
+            last_cursor_phase: true,
+            last_search_phase: true,
+            selection: None,
+            drag: None,
+            last_click: None,
+            search: SearchState::new(),
+            search_hits: SearchHits::default(),
+            last_epoch: 0,
+            last_title: self.config.window.title.clone(),
+            clipboard_cache: String::new(),
+            primary_cache: String::new(),
+            sync_deadline: None,
+        })
+    }
+
+    pub fn create_tab(&mut self) -> Option<u64> {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1).max(1);
+        match self.make_tab_session(id) {
+            Ok(tab) => {
+                self.inactive_tabs.insert(id, tab);
+                self.tabs.push(id);
+                log::info!("created tab {id} ({} tabs total)", self.tabs.len());
+                Some(id)
+            }
+            Err(e) => {
+                log::error!("failed to create tab: {e:#}");
+                None
+            }
+        }
+    }
+
+    pub fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|&t| t == id)
+    }
+
+    pub fn activate_tab(&mut self, id: u64) {
+        if id == self.active_tab || !self.tabs.contains(&id) {
+            return;
+        }
+        let Some(new_tab) = self.inactive_tabs.remove(&id) else {
+            return;
+        };
+        log::debug!("activating tab {} ({})", new_tab.id, id);
+        let old_id = self.active_tab;
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let old = st.swap_session(old_id, new_tab);
+        self.inactive_tabs.insert(old_id, old);
+        self.active_tab = id;
+        if let Some(st) = self.state.as_mut() {
+            st.menu = None;
+            st.menu_anim = 0.0;
+            st.hover_url = None;
+            st.ime_preedit.clear();
+            st.search_anim = if st.search.open { 1.0 } else { 0.0 };
+            st.search_hover = SearchHover::None;
+            st.scroll_accum = 0.0;
+            st.zoom_accum = 0.0;
+            st.reported_buttons = 0;
+            st.last_motion_cell = None;
+            st.cursor_icon = CursorIcon::Text;
+            st.sync_epoch();
+        }
+        self.apply_active_title();
+        if let Some(w) = &self.window {
+            w.set_cursor(CursorIcon::Text);
+            w.request_redraw();
+        }
+    }
+
+    fn apply_active_title(&mut self) {
+        let default_title = self.config.window.title.clone();
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let clean: String = st.term.title.chars().filter(|c| !c.is_control()).collect();
+        let title = if clean.trim().is_empty() {
+            default_title
+        } else {
+            clean
+        };
+        if let Some(w) = &self.window {
+            w.set_title(&title);
+        }
+        st.last_title = title;
+    }
+
+    /// Close a tab by id. Closing the last remaining tab quits the window.
+    pub fn close_tab(&mut self, id: u64) {
+        let Some(idx) = self.tab_index(id) else {
+            return;
+        };
+        if id != self.active_tab {
+            self.tabs.remove(idx);
+            if let Some(mut tab) = self.inactive_tabs.remove(&id) {
+                tab.pty.shutdown();
+            }
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.quit_requested = true;
+            return;
+        }
+        let next_idx = if idx + 1 < self.tabs.len() {
+            idx + 1
+        } else {
+            0
+        };
+        let next_id = self.tabs[next_idx];
+        self.activate_tab(next_id);
+        self.tabs.retain(|&t| t != id);
+        if let Some(mut old) = self.inactive_tabs.remove(&id) {
+            old.pty.shutdown();
+        }
+    }
+
+    fn resize_inactive_tabs(&mut self) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let cols = st.cols;
+        let rows = st.rows;
+        let px_w = (cols as f32 * st.font.cell_w).round() as usize;
+        let px_h = (rows as f32 * st.font.cell_h).round() as usize;
+        for tab in self.inactive_tabs.values_mut() {
+            if tab.term.cols != cols || tab.term.rows != rows {
+                tab.term.resize(cols, rows);
+                tab.scroll.visual = 0.0;
+                tab.scroll.target = 0.0;
+                tab.selection = None;
+                tab.drag = None;
+            }
+            tab.term.set_pixel_size(px_w, px_h);
+            tab.pty.resize(cols, rows, px_w, px_h);
+        }
+    }
+
+    fn handle_background_pty_output(&mut self, tab_id: u64, bytes: Vec<u8>) {
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        crate::term::parser::feed(&mut tab.parser, &mut tab.term, &bytes);
+        if !tab.term.responses.is_empty() {
+            let resp = std::mem::take(&mut tab.term.responses);
+            let _ = tab.pty.write_all(&resp);
+        }
+        tab.term.clipboard_sets.clear();
+        tab.term.clipboard_queries.clear();
+        tab.term.bell = false;
+        tab.term.title_changed = false;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn start_tab_drop(&mut self, idx: usize) {
+        let Some(&id) = self.tabs.get(idx) else {
+            return;
+        };
+        let result: Result<(Vec<u8>, i32, Option<u32>)> = if id == self.active_tab {
+            if let Some(st) = self.state.as_mut() {
+                (|| {
+                    let snapshot = st.term.encode_state();
+                    let fd = st.pty.prepare_transfer()?;
+                    let dup = unsafe { libc::dup(fd) };
+                    if dup < 0 {
+                        return Err(std::io::Error::last_os_error()).context("dup PTY fd failed");
+                    }
+                    Ok((snapshot, dup, st.pty.pid))
+                })()
+            } else {
+                return;
+            }
+        } else if let Some(tab) = self.inactive_tabs.get_mut(&id) {
+            (|| {
+                let snapshot = tab.term.encode_state();
+                let fd = tab.pty.prepare_transfer()?;
+                let dup = unsafe { libc::dup(fd) };
+                if dup < 0 {
+                    return Err(std::io::Error::last_os_error()).context("dup PTY fd failed");
+                }
+                Ok((snapshot, dup, tab.pty.pid))
+            })()
+        } else {
+            return;
+        };
+        match result {
+            Ok((snapshot, dup, pid)) => {
+                let seq = self.drop_seq;
+                self.drop_seq = self.drop_seq.wrapping_add(1);
+                match crate::tab_transfer::PendingDrop::create(id, snapshot, dup, pid, seq) {
+                    Ok(pending) => {
+                        log::info!("tab {id} offered for transfer ({idx})");
+                        self.pending_drop = Some(pending);
+                        self.cube.open = false;
+                        self.cube.pending_switch = None;
+                        self.cube.transient_switch = false;
+                        self.cube.drag = None;
+                        self.cube.drag_outside = true;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    Err(e) => {
+                        crate::tab_transfer::close_fd(dup);
+                        log::error!("failed to publish tab drop offer: {e:#}");
+                    }
+                }
+            }
+            Err(e) => log::error!("failed to prepare tab transfer: {e:#}"),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn poll_tab_drop(&mut self, now: Instant) {
+        let Some(pending) = self.pending_drop.as_mut() else {
+            return;
+        };
+        let mut completed: Option<u64> = None;
+        let mut failed = false;
+        if let Some(mut stream) = pending.try_accept() {
+            match pending.send(&mut stream) {
+                Ok(()) => {
+                    completed = Some(pending.tab_id);
+                }
+                Err(e) => {
+                    log::error!("tab transfer send failed: {e:#}");
+                    failed = true;
+                    completed = Some(pending.tab_id);
+                }
+            }
+        }
+        if completed.is_none() {
+            if !pending.tearing_off && pending.offer_ready(now) {
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        let cfg_path = self.config_path.clone();
+                        if let Err(e) = pending.spawn_tearoff(&exe, &cfg_path) {
+                            log::error!("tear-off window failed to start: {e:#}");
+                            failed = true;
+                            completed = Some(pending.tab_id);
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("cannot locate rsko executable for tear-off: {e}");
+                        failed = true;
+                        completed = Some(pending.tab_id);
+                    }
+                }
+            } else if pending.tearing_off && pending.tearoff_expired(now) {
+                log::error!("tear-off window did not connect for tab transfer");
+                failed = true;
+                completed = Some(pending.tab_id);
+            }
+        }
+        if let Some(id) = completed {
+            if let Some(p) = self.pending_drop.take() {
+                p.cleanup_files();
+            }
+            self.cube.drag_outside = false;
+            if failed {
+                self.close_tab(id);
+            } else {
+                self.remove_tab_after_transfer(id);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn remove_tab_after_transfer(&mut self, id: u64) {
+        let Some(idx) = self.tab_index(id) else {
+            return;
+        };
+        if id != self.active_tab {
+            self.tabs.remove(idx);
+            if let Some(mut tab) = self.inactive_tabs.remove(&id) {
+                tab.pty.mark_transferred();
+            }
+            let active_idx = self.tab_index(self.active_tab).unwrap_or(0);
+            self.cube_tabs_changed(active_idx);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        if self.tabs.len() == 1 {
+            if let Some(st) = self.state.as_mut() {
+                st.pty.mark_transferred();
+            }
+            self.quit_requested = true;
+            return;
+        }
+        if let Some(st) = self.state.as_mut() {
+            st.pty.mark_transferred();
+        }
+        let next_idx = if idx + 1 < self.tabs.len() {
+            idx + 1
+        } else {
+            0
+        };
+        let next_id = self.tabs[next_idx];
+        self.activate_tab(next_id);
+        self.tabs.retain(|&t| t != id);
+        if let Some(tab) = self.inactive_tabs.remove(&id) {
+            drop(tab);
+        }
+        let active_idx = self.tab_index(self.active_tab).unwrap_or(0);
+        self.cube_tabs_changed(active_idx);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn import_received_tab(&mut self, data: Vec<u8>, fd: i32, pid: Option<u32>) {
+        let Some(st) = self.state.as_ref() else {
+            crate::tab_transfer::close_fd(fd);
+            return;
+        };
+        let cols = st.cols;
+        let rows = st.rows;
+        let px_w = (cols as f32 * st.font.cell_w).round() as usize;
+        let px_h = (rows as f32 * st.font.cell_h).round() as usize;
+        let mut term = match crate::term::Terminal::decode_state(&data) {
+            Ok(term) => term,
+            Err(e) => {
+                crate::tab_transfer::close_fd(fd);
+                log::error!("failed to decode transferred tab: {e:#}");
+                return;
+            }
+        };
+        if term.cols != cols || term.rows != rows {
+            term.resize(cols, rows);
+        }
+        term.set_pixel_size(px_w, px_h);
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1).max(1);
+        let pty = match PtySession::adopt(fd, pid, cols, rows, px_w, px_h, id, self.proxy.clone()) {
+            Ok(pty) => pty,
+            Err(e) => {
+                log::error!("failed to adopt transferred PTY: {e:#}");
+                return;
+            }
+        };
+        let now = Instant::now();
+        let tab = TabSession {
+            id,
+            term,
+            parser: vte::Parser::new(),
+            pty,
+            scroll: ScrollAnim::default(),
+            scrollbar_alpha: 0.0,
+            last_scroll_activity: now - Duration::from_secs(5),
+            cursor: CursorAnim::new(),
+            vfx: VfxSystem::new(),
+            text_fade: TextFade::new(),
+            blink_origin: now,
+            search_blink_origin: now,
+            last_cursor_phase: true,
+            last_search_phase: true,
+            selection: None,
+            drag: None,
+            last_click: None,
+            search: SearchState::new(),
+            search_hits: SearchHits::default(),
+            last_epoch: 0,
+            last_title: self.config.window.title.clone(),
+            clipboard_cache: String::new(),
+            primary_cache: String::new(),
+            sync_deadline: None,
+        };
+        self.inactive_tabs.insert(id, tab);
+        self.tabs.push(id);
+        let idx = self.tabs.len() - 1;
+        log::info!("imported transferred tab {id} as tab index {idx}");
+        self.cube_animate_to_tab(idx);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn handle_cursor_entered(&mut self) {
+        self.maybe_claim_drop(Instant::now(), true);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn maybe_claim_drop(&mut self, now: Instant, force: bool) {
+        if self.cube.drag.is_some() || self.pending_drop.is_some() {
+            return;
+        }
+        if !force && now.duration_since(self.last_drop_scan).as_millis() < 80 {
+            return;
+        }
+        self.last_drop_scan = now;
+        if let Some((data, fd, pid)) = crate::tab_transfer::claim_pending_offer() {
+            self.import_received_tab(data, fd, pid);
         }
     }
 
@@ -547,6 +1106,30 @@ impl App {
             }
             w.request_redraw();
         }
+        let theme = Theme::from_config(&cfg.colors).ok();
+        let shape = match cfg.cursor.style {
+            CursorShapeConfig::Block => CursorShape::Block,
+            CursorShapeConfig::Bar => CursorShape::Bar,
+            CursorShapeConfig::Underline => CursorShape::Underline,
+        };
+        for tab in self.inactive_tabs.values_mut() {
+            if let Some(theme) = &theme {
+                tab.term.theme = theme.clone();
+                tab.term.base_theme = theme.clone();
+            }
+            if tab.term.default_cursor_shape != shape
+                || tab.term.default_cursor_blink != cfg.cursor.blink
+            {
+                tab.term.default_cursor_shape = shape;
+                tab.term.default_cursor_blink = cfg.cursor.blink;
+                tab.term.cursor_shape = shape;
+                tab.term.cursor_blink = cfg.cursor.blink;
+            }
+            tab.text_fade.reset();
+            tab.blink_origin = now;
+            tab.search_blink_origin = now;
+        }
+        self.resize_inactive_tabs();
         log::info!("configuration reloaded from {}", self.config_path.display());
     }
 
@@ -599,7 +1182,50 @@ impl App {
             CursorShapeConfig::Bar => CursorShape::Bar,
             CursorShapeConfig::Underline => CursorShape::Underline,
         };
-        let term = Terminal::new(cols0, rows0, theme, cursor_shape, cfg.cursor.blink);
+        let px_w0 = (cols0 as f32 * font.cell_w).round() as usize;
+        let px_h0 = (rows0 as f32 * font.cell_h).round() as usize;
+        let (term, pty) = if let Some(imported) = self.imported_tab.take() {
+            let mut term = imported.terminal;
+            if term.cols != cols0 || term.rows != rows0 {
+                term.resize(cols0, rows0);
+            }
+            term.set_pixel_size(px_w0, px_h0);
+            let pty = PtySession::adopt(
+                imported.fd,
+                imported.pid,
+                cols0,
+                rows0,
+                px_w0,
+                px_h0,
+                1,
+                self.proxy.clone(),
+            )?;
+            (term, pty)
+        } else {
+            let term = Terminal::new(cols0, rows0, theme, cursor_shape, cfg.cursor.blink);
+            let cwd = self
+                .launch
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok());
+            let cmd_ref: Option<&[String]> = if self.launch.command.is_empty() {
+                None
+            } else {
+                Some(&self.launch.command)
+            };
+            let pty = PtySession::spawn(
+                cols0,
+                rows0,
+                px_w0,
+                px_h0,
+                &cfg.shell,
+                cmd_ref,
+                cwd.as_deref(),
+                1,
+                self.proxy.clone(),
+            )?;
+            (term, pty)
+        };
         let desired_w = cols0 as f32 * font.cell_w + 2.0 * pad_x;
         let desired_h = rows0 as f32 * font.cell_h + 2.0 * pad_y;
         let _ = window.request_inner_size(PhysicalSize::new(
@@ -609,27 +1235,6 @@ impl App {
         let inner = window.inner_size();
         let mut renderer = renderer;
         renderer.resize(inner.width.max(1), inner.height.max(1));
-
-        let cwd = self
-            .launch
-            .cwd
-            .clone()
-            .or_else(|| std::env::current_dir().ok());
-        let cmd_ref: Option<&[String]> = if self.launch.command.is_empty() {
-            None
-        } else {
-            Some(&self.launch.command)
-        };
-        let pty = PtySession::spawn(
-            cols0,
-            rows0,
-            (cols0 as f32 * font.cell_w).round() as usize,
-            (rows0 as f32 * font.cell_h).round() as usize,
-            &cfg.shell,
-            cmd_ref,
-            cwd.as_deref(),
-            self.proxy.clone(),
-        )?;
 
         let now = Instant::now();
         let mut st = State {
@@ -692,6 +1297,13 @@ impl App {
         st.last_frame = Instant::now();
         st.blink_origin = st.last_frame;
         st.search_blink_origin = st.last_frame;
+        self.tabs.clear();
+        self.tabs.push(1);
+        self.active_tab = 1;
+        self.next_tab_id = 2;
+        self.inactive_tabs.clear();
+        self.quit_requested = false;
+        self.cube.reset_for_open(self.tabs.len(), 0);
 
         log::info!(
             "rsko {} ready: {}x{} cells, font {} (cell {:.1}x{:.1}px @ {:.0}%), {}x{} window, gpu {} ({})",
@@ -1143,6 +1755,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_cursor_moved(position.x as f32, position.y as f32);
             }
+            WindowEvent::CursorEntered { .. } => {
+                #[cfg(unix)]
+                self.handle_cursor_entered();
+            }
             WindowEvent::CursorLeft { .. } => {
                 if let Some(st) = self.state.as_mut() {
                     st.last_mouse_pos = None;
@@ -1168,14 +1784,28 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::PtyOutput(bytes) => {
-                self.handle_pty_output(bytes);
-            }
-            UserEvent::PtyEof => {
-                if let Some(st) = self.state.as_mut() {
-                    st.pty.shutdown();
+            UserEvent::PtyOutput(tab_id, bytes) => {
+                if tab_id == self.active_tab {
+                    self.handle_pty_output(bytes);
+                } else {
+                    self.handle_background_pty_output(tab_id, bytes);
                 }
-                event_loop.exit();
+            }
+            UserEvent::PtyEof(tab_id) => {
+                if !self.tabs.contains(&tab_id) {
+                    return;
+                }
+                if self.tabs.len() == 1 && tab_id == self.active_tab {
+                    if let Some(st) = self.state.as_mut() {
+                        st.pty.shutdown();
+                    }
+                    event_loop.exit();
+                } else {
+                    self.close_tab(tab_id);
+                    if self.quit_requested {
+                        event_loop.exit();
+                    }
+                }
             }
         }
     }
@@ -1186,12 +1816,22 @@ impl ApplicationHandler<UserEvent> for App {
             self.next_config_poll = now + Duration::from_millis(400);
             self.reload_config_if_changed(now);
         }
+        if self.quit_requested {
+            event_loop.exit();
+            return;
+        }
+        #[cfg(unix)]
+        if self.pending_drop.is_some() {
+            self.poll_tab_drop(now);
+        }
         let poll_at = self.next_config_poll;
+        let cube_animating = self.cube_animating();
         let Some(st) = self.state.as_mut() else {
             event_loop.set_control_flow(ControlFlow::WaitUntil(poll_at));
             return;
         };
         st.now = now;
+        let _ = &self.cube;
         if let Some(deadline) = st.sync_deadline {
             if now >= deadline {
                 st.sync_deadline = None;
@@ -1221,7 +1861,7 @@ impl ApplicationHandler<UserEvent> for App {
                 !st.last_search_phase
             })
             || text_blink_due;
-        if st.has_frame_animations(&self.config, now) || blink_due {
+        if st.has_frame_animations(&self.config, now) || blink_due || cube_animating {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1231,11 +1871,18 @@ impl ApplicationHandler<UserEvent> for App {
         } else {
             event_loop.set_control_flow(ControlFlow::WaitUntil(poll_at));
         }
+        #[cfg(unix)]
+        if self.pending_drop.is_some() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(12)));
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(st) = self.state.as_mut() {
             st.pty.shutdown();
+        }
+        for (_, mut tab) in self.inactive_tabs.drain() {
+            tab.pty.shutdown();
         }
         self.state = None;
         self.window = None;
@@ -1265,6 +1912,33 @@ fn load_window_icon() -> Option<WinitIcon> {
     WinitIcon::from_rgba(rgba, info.width, info.height).ok()
 }
 
+fn parse_osc7_cwd(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let encoded = &rest[slash..];
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&out).into_owned());
+    if path.is_dir() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
 fn mods_from_state(m: ModifiersState) -> Mods {
     Mods {
         shift: m.shift_key(),
@@ -1282,9 +1956,10 @@ impl App {
         if let Some(st) = self.state.as_mut() {
             st.renderer.resize(width, height);
             st.recompute_layout(width, height, &self.config);
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
+        }
+        self.resize_inactive_tabs();
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -1336,6 +2011,7 @@ impl App {
                 log::error!("font zoom failed: {e:#}");
             }
         }
+        self.resize_inactive_tabs();
     }
 
     fn handle_scale_factor(&mut self, scale_factor: f64) {
@@ -1372,6 +2048,7 @@ impl App {
             }
             Err(e) => log::error!("failed to rebuild fonts for new scale factor: {e:#}"),
         }
+        self.resize_inactive_tabs();
     }
 
     fn handle_pty_output(&mut self, bytes: Vec<u8>) {

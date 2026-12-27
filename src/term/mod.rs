@@ -5,6 +5,8 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
+mod transfer;
+
 pub mod cell;
 pub mod images;
 pub mod input;

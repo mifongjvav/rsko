@@ -471,7 +471,7 @@ fn handle_client(
             cwd: req.cwd,
             command: req.command,
         };
-        let code = match crate::run_gui(config, config_path, launch, preloaded_font) {
+        let code = match crate::run_gui(config, config_path, launch, preloaded_font, None) {
             Ok(()) => 0,
             Err(err) => {
                 log::error!("rsko server child failed: {err:#}");

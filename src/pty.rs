@@ -12,11 +12,136 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::config::ShellConfig;
 
+#[cfg(unix)]
+use std::cell::Cell;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::io::AsFd;
+
 /// Events delivered to the winit event loop from background threads.
 #[derive(Debug, Clone)]
 pub enum UserEvent {
-    PtyOutput(Vec<u8>),
-    PtyEof,
+    PtyOutput(u64, Vec<u8>),
+    PtyEof(u64),
+}
+
+#[cfg(unix)]
+struct PtyReaderCtl {
+    wake_fd: RawFd,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl PtyReaderCtl {
+    fn stop(&mut self) {
+        if let Some(join) = self.join.take() {
+            let byte = [1u8];
+            unsafe {
+                libc::write(self.wake_fd, byte.as_ptr() as *const _, 1);
+            }
+            let _ = join.join();
+        }
+        if self.wake_fd >= 0 {
+            unsafe {
+                libc::close(self.wake_fd);
+            }
+            self.wake_fd = -1;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PtyReaderCtl {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(unix)]
+fn spawn_pty_reader(
+    master_fd: RawFd,
+    tab_id: u64,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<PtyReaderCtl> {
+    let read_fd = unsafe { libc::dup(master_fd) };
+    if read_fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("dup PTY master failed");
+    }
+    let mut pipe = [0i32; 2];
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(read_fd);
+        }
+        return Err(err).context("failed to create PTY reader wake pipe");
+    }
+    let (wake_r, wake_w) = (pipe[0], pipe[1]);
+    let join = std::thread::Builder::new()
+        .name("rsko-pty-reader".into())
+        .spawn(move || {
+            let mut buf = [0u8; 32768];
+            let mut stopped = false;
+            loop {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_r,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if fds[1].revents != 0 {
+                    stopped = true;
+                    break;
+                }
+                if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    let r = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+                    if r > 0 {
+                        if proxy
+                            .send_event(UserEvent::PtyOutput(tab_id, buf[..r as usize].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if r == 0 {
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.raw_os_error() == Some(libc::EIO) {
+                            break;
+                        }
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                libc::close(read_fd);
+                libc::close(wake_r);
+            }
+            if !stopped {
+                let _ = proxy.send_event(UserEvent::PtyEof(tab_id));
+            }
+        })
+        .context("failed to spawn PTY reader thread")?;
+    Ok(PtyReaderCtl {
+        wake_fd: wake_w,
+        join: Some(join),
+    })
 }
 
 pub struct PtySession {
@@ -25,6 +150,10 @@ pub struct PtySession {
     child: Box<dyn Child + Send + Sync>,
     #[cfg_attr(windows, allow(dead_code))]
     pub pid: Option<u32>,
+    #[cfg(unix)]
+    reader: Option<PtyReaderCtl>,
+    #[cfg(unix)]
+    transferred: bool,
 }
 
 impl PtySession {
@@ -36,6 +165,7 @@ impl PtySession {
         shell: &ShellConfig,
         cli_command: Option<&[String]>,
         cwd: Option<&Path>,
+        tab_id: u64,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self> {
         let (program, args) = resolve_command(shell, cli_command);
@@ -72,44 +202,127 @@ impl PtySession {
         drop(pair.slave);
         let pid = child.process_id();
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .context("failed to clone PTY reader")?;
         let writer = pair
             .master
             .take_writer()
             .context("failed to take PTY writer")?;
 
-        std::thread::Builder::new()
-            .name("rsko-pty-reader".into())
-            .spawn(move || {
-                let mut buf = [0u8; 32768];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if proxy
-                                .send_event(UserEvent::PtyOutput(buf[..n].to_vec()))
-                                .is_err()
-                            {
-                                break;
+        #[cfg(unix)]
+        let reader = Some(spawn_pty_reader(
+            pair.master.as_raw_fd().context("PTY master has no fd")?,
+            tab_id,
+            proxy,
+        )?);
+
+        #[cfg(not(unix))]
+        {
+            let mut reader = pair
+                .master
+                .try_clone_reader()
+                .context("failed to clone PTY reader")?;
+            std::thread::Builder::new()
+                .name("rsko-pty-reader".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 32768];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if proxy
+                                    .send_event(UserEvent::PtyOutput(tab_id, buf[..n].to_vec()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
                     }
-                }
-                let _ = proxy.send_event(UserEvent::PtyEof);
-            })
-            .context("failed to spawn PTY reader thread")?;
+                    let _ = proxy.send_event(UserEvent::PtyEof(tab_id));
+                })
+                .context("failed to spawn PTY reader thread")?;
+        }
 
         Ok(Self {
             master: pair.master,
             writer,
             child,
             pid,
+            #[cfg(unix)]
+            reader,
+            #[cfg(unix)]
+            transferred: false,
         })
+    }
+
+    /// Prepare a Unix PTY for transferring to another rsko window: stop the
+    /// reader thread so the target can take over reading, and return the
+    /// master fd to duplicate over SCM_RIGHTS.
+    #[cfg(unix)]
+    pub fn prepare_transfer(&mut self) -> Result<RawFd> {
+        if let Some(mut reader) = self.reader.take() {
+            reader.stop();
+        }
+        self.master.as_raw_fd().context("PTY master fd unavailable")
+    }
+
+    /// Mark the session as handed off: dropping it closes our copy of the
+    /// master fd without killing the shell (the target window keeps it alive).
+    #[cfg(unix)]
+    pub fn mark_transferred(&mut self) {
+        self.transferred = true;
+        if let Some(pid) = self.pid {
+            std::thread::spawn(move || {
+                let mut status = 0i32;
+                loop {
+                    let r = unsafe { libc::waitpid(pid as i32, &mut status, 0) };
+                    if r < 0
+                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                    if r == pid as i32 || r < 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Adopt a PTY master fd received from another rsko window.
+    #[cfg(unix)]
+    pub fn adopt(
+        fd: RawFd,
+        pid: Option<u32>,
+        cols: usize,
+        rows: usize,
+        pixel_width: usize,
+        pixel_height: usize,
+        tab_id: u64,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<Self> {
+        let master_fd = RawMaster::new(fd);
+        let raw = master_fd.as_raw_fd().context("invalid adopted PTY fd")?;
+        let master: Box<dyn MasterPty + Send> = Box::new(master_fd);
+        let writer = master
+            .take_writer()
+            .context("failed to take adopted PTY writer")?;
+        let reader = Some(spawn_pty_reader(raw, tab_id, proxy)?);
+        let child: Box<dyn Child + Send + Sync> = match pid {
+            Some(pid) => Box::new(DetachedChild { pid }),
+            None => Box::new(DetachedChild { pid: 0 }),
+        };
+        let mut session = Self {
+            master,
+            writer,
+            child,
+            pid,
+            reader,
+            transferred: false,
+        };
+        session.resize(cols, rows, pixel_width, pixel_height);
+        Ok(session)
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -128,6 +341,10 @@ impl PtySession {
 
     /// Politely hang up and reap the child for a short time. Called on exit.
     pub fn shutdown(&mut self) {
+        #[cfg(unix)]
+        if self.transferred {
+            return;
+        }
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             // SIGHUP to the child process group (the shell is a session leader
@@ -151,9 +368,196 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.transferred {
+            return;
+        }
         // Avoid leaving a runaway shell: closing the master normally sends
         // SIGHUP, but make sure the direct child is gone as well.
         let _ = self.child.kill();
+    }
+}
+
+#[cfg(unix)]
+use portable_pty::{ChildKiller, ExitStatus};
+
+#[cfg(unix)]
+struct RawMaster {
+    fd: OwnedFd,
+    took_writer: Cell<bool>,
+}
+
+#[cfg(unix)]
+impl RawMaster {
+    fn new(fd: RawFd) -> Self {
+        Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            took_writer: Cell::new(false),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[cfg(unix)]
+impl MasterPty for RawMaster {
+    fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+        let ws = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.pixel_width,
+            ws_ypixel: size.pixel_height,
+        };
+        let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCSWINSZ as _, &ws as *const _) };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error()).context("TIOCSWINSZ failed");
+        }
+        Ok(())
+    }
+
+    fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::ioctl(
+                self.fd.as_raw_fd(),
+                libc::TIOCGWINSZ as _,
+                &mut ws as *mut _,
+            )
+        };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error()).context("TIOCGWINSZ failed");
+        }
+        Ok(PtySize {
+            rows: ws.ws_row,
+            cols: ws.ws_col,
+            pixel_width: ws.ws_xpixel,
+            pixel_height: ws.ws_ypixel,
+        })
+    }
+
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+        let dup = unsafe { libc::dup(self.fd.as_raw_fd()) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error()).context("dup PTY failed");
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(dup) };
+        Ok(Box::new(std::fs::File::from(owned)))
+    }
+
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+        if self.took_writer.get() {
+            anyhow::bail!("cannot take writer more than once");
+        }
+        self.took_writer.set(true);
+        let dup = unsafe { libc::dup(self.fd.as_raw_fd()) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error()).context("dup PTY failed");
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(dup) };
+        Ok(Box::new(std::fs::File::from(owned)))
+    }
+
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        let pg = unsafe { libc::tcgetpgrp(self.fd.as_fd().as_raw_fd()) };
+        if pg > 0 {
+            Some(pg)
+        } else {
+            None
+        }
+    }
+
+    fn as_raw_fd(&self) -> Option<RawFd> {
+        Some(self.fd.as_raw_fd())
+    }
+
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct DetachedChild {
+    pid: u32,
+}
+
+#[cfg(unix)]
+#[cfg(unix)]
+#[derive(Debug)]
+struct DetachedKiller {
+    pid: u32,
+}
+
+#[cfg(unix)]
+#[cfg(unix)]
+impl ChildKiller for DetachedKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.pid == 0 {
+            return Ok(());
+        }
+        let r = unsafe { libc::kill(self.pid as i32, libc::SIGKILL) };
+        if r == 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(DetachedKiller { pid: self.pid })
+    }
+}
+
+#[cfg(unix)]
+impl ChildKiller for DetachedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        DetachedKiller { pid: self.pid }.kill()
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(DetachedKiller { pid: self.pid })
+    }
+}
+
+#[cfg(unix)]
+impl Child for DetachedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if self.pid == 0 {
+            return Ok(Some(ExitStatus::with_exit_code(0)));
+        }
+        let r = unsafe { libc::kill(self.pid as i32, 0) };
+        if r == 0 {
+            return Ok(None);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EPERM) {
+            Ok(None)
+        } else if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(Some(ExitStatus::with_exit_code(0)))
+        } else {
+            Err(err)
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        if self.pid == 0 {
+            None
+        } else {
+            Some(self.pid)
+        }
     }
 }
 
