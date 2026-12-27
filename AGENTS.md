@@ -12,36 +12,14 @@
 
 ## 构建与测试
 
+- 用户日常使用 Linux。**不要在本机交叉编译 Windows 版**（除非用户明确要求调试 Windows/Wine）；Windows EXE 由 GitHub Actions 在 push 到 `main` 或手动运行 Release workflow 时编译（`.github/workflows/build.yml` 使用 llvm-mingw 20261215 + `windres` 嵌图标）。
 - 单元测试：`cargo test`（当前 87 项全部通过）。
 - Linux release ELF：`cargo build --release` → `target/release/rsko`。
-- Windows 交叉编译（llvm-mingw；本机工具链在 `/tmp/opencode/llvm-mingw/bin`，不存在时按 README 准备）：
-
-  ```bash
-  export PATH=/tmp/opencode/llvm-mingw/bin:$PATH
-  export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-clang
-  export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
-  export RANLIB_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ranlib
-  export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-clang
-  cargo build --release --target x86_64-pc-windows-gnu
-  ```
-
-  - llvm-mingw 的 `x86_64-w64-mingw32/lib/` 下需要有 `libgcc.a`/`libgcc_eh.a` → `libunwind.a` 的符号链接（本机已配置）。
-  - `build.rs` 用 `windres`/`llvm-windres` 把 `assets/icon.ico` 编进 exe 资源；找不到工具时只警告并跳过。
-- **构建产物检查**：改完代码后 Linux ELF 和 Windows exe 都要重新构建，确保都比源码新。`cargo fmt` 会更新源文件时间戳；如果先构建后格式化，必须再构建一次。
-- 发布产物：
-  - Linux：`target/release/rsko`
-  - Windows：`target/x86_64-pc-windows-gnu/release/rsko.exe`（同目录放 `glslangValidator.exe` 可获得完整 GLSL 450 支持）
-- Wine 冒烟测试（Linux host；`~/.wine` 是现有前缀，装有 PowerShell 7.4.11 + `powershell.exe` wrapper）：
-
-  ```bash
-  WINEPREFIX=/home/argon/.wine WINEDEBUG=-all timeout 8 wine target/x86_64-pc-windows-gnu/release/rsko.exe
-  ```
-
-  超时退出码 124 表示进程一直运行、没有立即退出。Wine 不支持透明窗口会回退 opacity 1.0，属正常现象。
+- **构建产物检查**：改完代码后重新构建 Linux ELF（`target/release/rsko`），确保比源码新。`cargo fmt` 会更新源文件时间戳；如果先构建后格式化，必须再构建一次。
 - 其它调试：
   - `RUST_LOG=rsko=debug` 打开调试日志。
-  - 常用环境变量：`RSKO_GLSLANG`（指定 `glslangValidator` 路径）、`WGPU_BACKEND`（如 `dx12`/`vulkan`/`gl`）、`RSKO_GPU_POWER`（`high|low|auto`）。
-  - Wine 下的 PowerShell 需要 TTY；交互测试用 `script -qec "..." /dev/null`。Wine 前缀里的 `powershell.exe` 是 winetricks 的 wrapper（启动 PowerShell 7），真正的 Windows PowerShell 5.1 在 Wine 中不可用。
+  - 常用环境变量：`RSKO_GLSLANG`（指定 `glslangValidator` 路径）、`WGPU_BACKEND`（如 `vulkan`/`gl`）、`RSKO_GPU_POWER`（`high|low|auto`）。
+  - 仅在用户要求调试 Wine 时：`~/.wine` 是现有前缀（装有 PowerShell 7.4.11 + `powershell.exe` wrapper），可用 `WINEPREFIX=/home/argon/.wine WINEDEBUG=-all timeout 8 wine <rsko.exe>` 冒烟；Wine 不支持透明窗口会回退 opacity 1.0，属正常现象。Wine 下 PowerShell 需要 TTY（用 `script -qec "..." /dev/null`）。
 
 ## 目录与架构
 
