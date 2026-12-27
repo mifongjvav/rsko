@@ -378,6 +378,33 @@ impl Terminal {
         self.display_offset = 0;
     }
 
+    /// Whether any visible cell uses slow (SGR 5) / fast (SGR 6) text blink.
+    pub fn has_blinking_cells(&self) -> (bool, bool) {
+        let mut slow = false;
+        let mut fast = false;
+        let h = self.history.len();
+        let start = h.saturating_sub(self.display_offset);
+        let end = (start + self.rows).min(self.line_count());
+        for abs in start..end {
+            let Some(row) = self.row_abs(abs) else {
+                continue;
+            };
+            for cell in &row.cells {
+                if cell.meta & A_BLINK != 0 && cell.meta & A_HIDDEN == 0 {
+                    if cell.meta & A_BLINK_FAST != 0 {
+                        fast = true;
+                    } else {
+                        slow = true;
+                    }
+                    if slow && fast {
+                        return (slow, fast);
+                    }
+                }
+            }
+        }
+        (slow, fast)
+    }
+
     // ---------------------------------------------------------------------
     // Cursor & movement
     // ---------------------------------------------------------------------

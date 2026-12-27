@@ -396,6 +396,12 @@ pub struct State {
     /// notice when a scheduled blink boundary has been reached.
     pub last_cursor_phase: bool,
     pub last_search_phase: bool,
+    pub last_text_blink_slow: bool,
+    pub last_text_blink_fast: bool,
+    pub text_blink_origin: Instant,
+    /// Deadline for new-content rendering while synchronized output (mode
+    /// 2026) is active; `None` once disabled or after a timeout fallback.
+    pub sync_deadline: Option<Instant>,
 
     pub focused: bool,
     pub mods: Mods,
@@ -651,6 +657,10 @@ impl App {
             search_blink_origin: now,
             last_cursor_phase: true,
             last_search_phase: true,
+            last_text_blink_slow: true,
+            last_text_blink_fast: true,
+            text_blink_origin: now,
+            sync_deadline: None,
             focused: true,
             mods: Mods::default(),
             ime_preedit: String::new(),
@@ -798,6 +808,24 @@ impl State {
 
     pub fn cursor_visible_phase(&self, cfg: &Config, now: Instant) -> bool {
         self.cursor_blink_pulse(cfg, now) > 0.001
+    }
+
+    /// Visibility phase for SGR 5 (slow, 1s period) / SGR 6 (fast, 0.5s)
+    /// blinking text. The first half of each period is visible.
+    pub fn text_blink_phase(&self, now: Instant, fast: bool) -> bool {
+        let period_ms = if fast { 500u128 } else { 1000u128 };
+        let elapsed = now
+            .saturating_duration_since(self.text_blink_origin)
+            .as_millis()
+            % period_ms;
+        elapsed < period_ms / 2
+    }
+
+    /// Whether new terminal content should be held back by synchronized
+    /// output (DEC private mode 2026) until its deadline expires.
+    pub fn sync_output_blocking(&self, now: Instant) -> bool {
+        self.term.modes.synchronized_output
+            && self.sync_deadline.is_some_and(|deadline| now < deadline)
     }
 
     /// True while the cursor blink animation needs continuous frame updates
@@ -993,6 +1021,17 @@ impl State {
                 consider(start + Duration::from_millis(2));
             }
         }
+        let (slow_blink, fast_blink) = self.term.has_blinking_cells();
+        for (active, period_ms) in [(slow_blink, 1000u64), (fast_blink, 500u64)] {
+            if active {
+                let half = period_ms / 2;
+                let elapsed = now
+                    .saturating_duration_since(self.text_blink_origin)
+                    .as_millis() as u64;
+                let rem = half - (elapsed % half);
+                consider(now + Duration::from_millis(rem.max(1)));
+            }
+        }
         wake
     }
 }
@@ -1133,14 +1172,35 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         st.now = now;
+        if let Some(deadline) = st.sync_deadline {
+            if now >= deadline {
+                st.sync_deadline = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        }
+        if st.sync_output_blocking(now) {
+            let until = st
+                .sync_deadline
+                .map(|deadline| deadline.min(poll_at))
+                .unwrap_or(poll_at);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(until));
+            return;
+        }
         let cursor_phase = st.cursor_visible_phase(&self.config, now);
         let search_phase = st.search_caret_visible(&self.config, now);
+        let (slow_blink, fast_blink) = st.term.has_blinking_cells();
+        let text_blink_due = (slow_blink
+            && st.text_blink_phase(now, false) != st.last_text_blink_slow)
+            || (fast_blink && st.text_blink_phase(now, true) != st.last_text_blink_fast);
         let blink_due = cursor_phase != st.last_cursor_phase
             || (if st.search.open {
                 search_phase != st.last_search_phase
             } else {
                 !st.last_search_phase
-            });
+            })
+            || text_blink_due;
         if st.has_frame_animations(&self.config, now) || blink_due {
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -1304,7 +1364,17 @@ impl App {
         let now = Instant::now();
         let old_history = st.term.history.len();
         let was_following = st.term.display_offset == 0 && st.scroll.target <= 0.01;
+        let was_sync = st.term.modes.synchronized_output;
         crate::term::parser::feed(&mut st.parser, &mut st.term, &bytes);
+        let sync_active = st.term.modes.synchronized_output;
+        if sync_active && !was_sync {
+            // Hold rendered frames until mode 2026 is disabled, with a short
+            // safety timeout so an application forgetting `l` cannot freeze
+            // the window forever.
+            st.sync_deadline = Some(now + Duration::from_millis(150));
+        } else if !sync_active {
+            st.sync_deadline = None;
+        }
         let new_history = st.term.history.len();
 
         // Keep a scrolled-back view anchored when new lines enter scrollback.
@@ -1371,7 +1441,9 @@ impl App {
         // Output should make the cursor solid again.
         st.blink_origin = now;
         if let Some(w) = &window {
-            w.request_redraw();
+            if !st.sync_output_blocking(now) {
+                w.request_redraw();
+            }
         }
     }
 

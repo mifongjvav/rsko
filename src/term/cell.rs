@@ -5,8 +5,9 @@
 use crate::theme::{COLOR_DEFAULT_BG, COLOR_DEFAULT_FG};
 
 // Cell `meta` bit layout:
-//   bits 0..=11  attributes (flags + underline style)
+//   bits 0..=11  attributes (flags + underline style; bit 11 = fast blink)
 //   bits 12..=13 cell width: 0 = continuation of a wide char, 1 = normal, 2 = wide lead
+//   bits 14..=15 superscript / subscript (SGR 73/74)
 pub const A_BOLD: u32 = 1 << 0;
 pub const A_ITALIC: u32 = 1 << 1;
 pub const A_DIM: u32 = 1 << 2;
@@ -17,7 +18,10 @@ pub const A_STRIKE: u32 = 1 << 6;
 pub const A_OVERLINE: u32 = 1 << 7;
 pub const UNDERLINE_SHIFT: u32 = 8;
 pub const UNDERLINE_MASK: u32 = 0x7 << UNDERLINE_SHIFT;
-pub const ATTRS_MASK: u32 = 0x0FFF;
+pub const A_BLINK_FAST: u32 = 1 << 11;
+pub const A_SUPERSCRIPT: u32 = 1 << 14;
+pub const A_SUBSCRIPT: u32 = 1 << 15;
+pub const ATTRS_MASK: u32 = 0x0FFF | A_SUPERSCRIPT | A_SUBSCRIPT;
 pub const WIDTH_SHIFT: u32 = 12;
 pub const WIDTH_MASK: u32 = 0x3 << WIDTH_SHIFT;
 pub const WIDTH_SPACER: u32 = 0 << WIDTH_SHIFT;

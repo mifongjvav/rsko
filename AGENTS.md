@@ -13,7 +13,7 @@
 ## 构建与测试
 
 - 用户日常使用 Linux。**不要在本机交叉编译 Windows 版**（除非用户明确要求调试 Windows/Wine）；Windows EXE 由 GitHub Actions 在 push 到 `main` 或手动运行 Release workflow 时编译（`.github/workflows/build.yml` 使用 llvm-mingw 20261215 + `windres` 嵌图标）。
-- 单元测试：`cargo test`（当前 87 项全部通过）。
+- 单元测试：`cargo test`（当前 89 项全部通过）。
 - Linux release ELF：`cargo build --release` → `target/release/rsko`。
 - **构建产物检查**：改完代码后重新构建 Linux ELF（`target/release/rsko`），确保比源码新。`cargo fmt` 会更新源文件时间戳；如果先构建后格式化，必须再构建一次。
 - 其它调试：
@@ -48,7 +48,7 @@
 - **配置热重载**：修改配置后重算字体/布局/PTY、背景材质等，不要破坏窗口标题等热更新逻辑。
 - **Linux 透明**：依赖合成器窗口规则（niri app-id `^rsko$`）；不支持时回退 opacity 1.0。Windows 透明依赖 DX12 DirectComposition（`WGPU_BACKEND=vulkan/gl` 时不可用，仅警告回退）。
 - **许可证**：MPL-2.0；新 Rust 源文件沿用现有文件头风格（`//! ...` + `SPDX-License-Identifier: MPL-2.0`）。
-- **测试**：`cargo test`（当前 87 passed）。解析/配置/shader/服务端协议有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
+- **测试**：`cargo test`（当前 89 passed）。解析/配置/shader/服务端协议有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
 - **脚本兼容性**：`tools/rsko-shader.ps1` 需兼容 Windows PowerShell 5.1（不要用 `??`、三元运算符、`` `e `` 等新语法）。
 - `.gitignore` 忽略 `target/`、`*.log`、`*.exe`；根目录的 `glslangValidator.exe` 例外入库（静态 Windows 分发二进制，供 CI 打包 Release，许可证见 `glslangValidator.LICENSE.txt`）。
 - **CI 与 Release**：`.github/workflows/build.yml` 在 push 到 `main` 或手动触发时构建 Linux ELF / Windows EXE 并上传 `rsko-linux-x86_64`、`rsko-windows-x86_64` artifacts（也作为可复用 workflow 被 Release 调用）；`.github/workflows/release.yml` 只能手动 `workflow_dispatch`，输入 tag（和是否 prerelease），构建后通过 `gh release create` 创建 GitHub Release 并上传两个压缩包（已存在则用 `gh release upload --clobber` 更新）。`dev` 分支用于日常开发，开发完成后合并到 `main` 触发构建。

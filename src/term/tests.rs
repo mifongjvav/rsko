@@ -109,6 +109,49 @@ fn sgr_colors_and_underlines() {
 }
 
 #[test]
+fn sgr_blink_slow_fast_and_superscript_subscript() {
+    let (mut t, mut p) = new_term(20, 2);
+    feed_str(&mut t, &mut p, "\x1b[5;73mA\x1b[6;74mB\x1b[5mC\x1b[75;25mD");
+    let r = &t.main_screen[0];
+    let a = r.cells[0];
+    assert_eq!(a.ch, 'A');
+    assert_ne!(a.meta & A_BLINK, 0);
+    assert_eq!(a.meta & A_BLINK_FAST, 0);
+    assert_ne!(a.meta & A_SUPERSCRIPT, 0);
+    assert_eq!(a.meta & A_SUBSCRIPT, 0);
+    let b = r.cells[1];
+    assert_ne!(b.meta & A_BLINK, 0);
+    assert_ne!(b.meta & A_BLINK_FAST, 0);
+    assert_eq!(b.meta & A_SUPERSCRIPT, 0);
+    assert_ne!(b.meta & A_SUBSCRIPT, 0);
+    let c = r.cells[2];
+    assert_ne!(c.meta & A_BLINK, 0);
+    assert_eq!(c.meta & A_BLINK_FAST, 0);
+    assert_eq!(c.meta & A_SUPERSCRIPT, 0);
+    assert_ne!(c.meta & A_SUBSCRIPT, 0);
+    let d = r.cells[3];
+    assert_eq!(
+        d.meta & (A_BLINK | A_BLINK_FAST | A_SUPERSCRIPT | A_SUBSCRIPT),
+        0
+    );
+    assert_eq!(t.has_blinking_cells(), (true, true));
+}
+
+#[test]
+fn synchronized_output_mode_2026_and_blink_scan() {
+    let (mut t, mut p) = new_term(10, 2);
+    feed_str(&mut t, &mut p, "\x1b[5mX");
+    assert_eq!(t.has_blinking_cells(), (true, false));
+    assert_eq!(t.private_mode_status(2026), 2);
+    feed_str(&mut t, &mut p, "\x1b[?2026h");
+    assert!(t.modes.synchronized_output);
+    assert_eq!(t.private_mode_status(2026), 1);
+    feed_str(&mut t, &mut p, "\x1b[?2026l");
+    assert!(!t.modes.synchronized_output);
+    assert_eq!(t.private_mode_status(2026), 2);
+}
+
+#[test]
 fn erase_and_insert_delete() {
     let (mut t, mut p) = new_term(8, 3);
     feed_str(&mut t, &mut p, "abcdefgh\x1b[1;3H\x1b[2P");

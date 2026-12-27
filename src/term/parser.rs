@@ -146,7 +146,10 @@ impl Terminal {
                     };
                     self.pen.set_underline(style);
                 }
-                5 | 6 => self.pen.attrs |= A_BLINK,
+                5 => {
+                    self.pen.attrs = (self.pen.attrs & !A_BLINK_FAST) | A_BLINK;
+                }
+                6 => self.pen.attrs |= A_BLINK | A_BLINK_FAST,
                 7 => self.pen.attrs |= A_INVERSE,
                 8 => self.pen.attrs |= A_HIDDEN,
                 9 => self.pen.attrs |= A_STRIKE,
@@ -154,7 +157,7 @@ impl Terminal {
                 22 => self.pen.attrs &= !(A_BOLD | A_DIM),
                 23 => self.pen.attrs &= !A_ITALIC,
                 24 => self.pen.set_underline(UNDERLINE_NONE),
-                25 => self.pen.attrs &= !A_BLINK,
+                25 => self.pen.attrs &= !(A_BLINK | A_BLINK_FAST),
                 27 => self.pen.attrs &= !A_INVERSE,
                 28 => self.pen.attrs &= !A_HIDDEN,
                 29 => self.pen.attrs &= !A_STRIKE,
@@ -174,6 +177,13 @@ impl Terminal {
                 49 => self.pen.bg = COLOR_DEFAULT_BG,
                 53 => self.pen.attrs |= A_OVERLINE,
                 55 => self.pen.attrs &= !A_OVERLINE,
+                73 => {
+                    self.pen.attrs = (self.pen.attrs & !A_SUBSCRIPT) | A_SUPERSCRIPT;
+                }
+                74 => {
+                    self.pen.attrs = (self.pen.attrs & !A_SUPERSCRIPT) | A_SUBSCRIPT;
+                }
+                75 => self.pen.attrs &= !(A_SUPERSCRIPT | A_SUBSCRIPT),
                 58 => {
                     if let Some(c) = parse_extended_color(&items, &mut i, sub) {
                         self.pen.ul_color = Some(self.packed_ul_to_rgb(c));
@@ -824,7 +834,7 @@ impl Terminal {
                     parts.push(format!("4:{ul}"));
                 }
                 if attrs & A_BLINK != 0 {
-                    parts.push("5".into());
+                    parts.push(if attrs & A_BLINK_FAST != 0 { "6" } else { "5" }.into());
                 }
                 if attrs & A_INVERSE != 0 {
                     parts.push("7".into());
@@ -837,6 +847,12 @@ impl Terminal {
                 }
                 if attrs & A_OVERLINE != 0 {
                     parts.push("53".into());
+                }
+                if attrs & A_SUPERSCRIPT != 0 {
+                    parts.push("73".into());
+                }
+                if attrs & A_SUBSCRIPT != 0 {
+                    parts.push("74".into());
                 }
                 match self.pen.fg & 0xFF00_0000 {
                     crate::theme::COLOR_IDX_TAG => {

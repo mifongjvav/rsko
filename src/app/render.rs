@@ -30,6 +30,8 @@ struct PendingRun {
     color: [f32; 4],
     /// Shadow colour for this run, if text shadows are enabled.
     shadow: Option<[f32; 4]>,
+    /// Baseline including superscript/subscript shift.
+    baseline_y: f32,
 }
 
 /// Pick the shadow colour for a cell: dark for normal text, the glyph's own
@@ -71,7 +73,6 @@ fn flush_run(
     run: &mut Option<PendingRun>,
     pad_x: f32,
     cell_w: f32,
-    baseline_y: f32,
     shadow_off: (f32, f32),
 ) {
     if let Some(r) = run.take() {
@@ -81,7 +82,15 @@ fn flush_run(
                 .shadow
                 .map(|c| (shadow_glyphs, c, shadow_off.0, shadow_off.1));
             renderer.push_shaped_run_with_shadow(
-                font, glyphs, shadow, x, baseline_y, &r.text, r.cells, r.sel, r.color,
+                font,
+                glyphs,
+                shadow,
+                x,
+                r.baseline_y,
+                &r.text,
+                r.cells,
+                r.sel,
+                r.color,
             );
         }
     }
@@ -661,8 +670,15 @@ fn emit_box_drawing(
 impl App {
     pub(super) fn render(&mut self) {
         let now = Instant::now();
+        if let Some(st) = self.state.as_ref() {
+            if st.sync_output_blocking(now) {
+                return;
+            }
+        }
         if let Some(st) = self.state.as_mut() {
             st.update_animations(&self.config, now);
+            st.last_text_blink_slow = st.text_blink_phase(now, false);
+            st.last_text_blink_fast = st.text_blink_phase(now, true);
         }
         let Some(frame) = self.build_frame() else {
             return;
@@ -711,6 +727,8 @@ impl App {
         let cfg = self.config.clone();
         let st = self.state.as_mut()?;
         let now = st.now;
+        let text_blink_slow = st.text_blink_phase(now, false);
+        let text_blink_fast = st.text_blink_phase(now, true);
         let (win_w, win_h) = st.renderer.size();
         let theme = st.term.theme.clone();
         let base_theme = &st.term.base_theme;
@@ -1064,6 +1082,15 @@ impl App {
                 let dim = attrs & A_DIM != 0;
                 let inverse = attrs & A_INVERSE != 0;
                 let hidden = attrs & A_HIDDEN != 0;
+                let blink = attrs & A_BLINK != 0;
+                let blink_visible = !blink
+                    || if attrs & A_BLINK_FAST != 0 {
+                        text_blink_fast
+                    } else {
+                        text_blink_slow
+                    };
+                let superscript = attrs & A_SUPERSCRIPT != 0;
+                let subscript = attrs & A_SUBSCRIPT != 0;
                 let strike = attrs & A_STRIKE != 0;
                 let overline = attrs & A_OVERLINE != 0;
                 let ul_style = underline_style(cell.meta);
@@ -1135,7 +1162,7 @@ impl App {
                         .push(UiInstance::rect(x, y, width, ch, lin_rgba(bg, bg_a)));
                 }
 
-                if hidden {
+                if hidden || !blink_visible {
                     flush_run(
                         &mut st.renderer,
                         &mut st.font,
@@ -1144,11 +1171,19 @@ impl App {
                         &mut run,
                         pad_x,
                         cw,
-                        baseline_y,
                         shadow_off,
                     );
                     continue;
                 }
+
+                let script_shift = if superscript {
+                    -(st.font.px * 0.35).round()
+                } else if subscript {
+                    (st.font.px * 0.28).round()
+                } else {
+                    0.0
+                };
+                let cell_baseline = baseline_y + script_shift;
 
                 let fg_alpha = (if dim { 0.62 } else { 1.0 }) * fade_a;
                 let fg_lin = lin_rgba(fg, fg_alpha);
@@ -1172,7 +1207,6 @@ impl App {
                         &mut run,
                         pad_x,
                         cw,
-                        baseline_y,
                         shadow_off,
                     );
                     if let Some(sc) = shadow_color {
@@ -1208,7 +1242,6 @@ impl App {
                         &mut run,
                         pad_x,
                         cw,
-                        baseline_y,
                         shadow_off,
                     );
                     if let Some(sc) = shadow_color {
@@ -1298,7 +1331,12 @@ impl App {
 
                 let shadow = shadow_color;
                 let same_run = match &run {
-                    Some(r) => r.sel == sel && r.color == fg_lin && r.shadow == shadow,
+                    Some(r) => {
+                        r.sel == sel
+                            && r.color == fg_lin
+                            && r.shadow == shadow
+                            && r.baseline_y == cell_baseline
+                    }
                     None => false,
                 };
                 if !same_run {
@@ -1310,7 +1348,6 @@ impl App {
                         &mut run,
                         pad_x,
                         cw,
-                        baseline_y,
                         shadow_off,
                     );
                     run = Some(PendingRun {
@@ -1320,6 +1357,7 @@ impl App {
                         sel,
                         color: fg_lin,
                         shadow,
+                        baseline_y: cell_baseline,
                     });
                 }
                 if let Some(r) = run.as_mut() {
@@ -1335,7 +1373,6 @@ impl App {
                 &mut run,
                 pad_x,
                 cw,
-                baseline_y,
                 shadow_off,
             );
         }
