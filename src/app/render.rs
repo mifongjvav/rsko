@@ -676,25 +676,39 @@ impl App {
             }
         }
         self.update_cube(now);
+        self.update_tab_rotate(now);
         if let Some(st) = self.state.as_mut() {
             st.update_animations(&self.config, now);
             st.last_text_blink_slow = st.text_blink_phase(now, false);
             st.last_text_blink_fast = st.text_blink_phase(now, true);
         }
+        // Direct tab-content rotation paints only the rotating content faces.
+        if self.tab_rotate.is_some() {
+            self.render_tab_rotate_frame(now);
+            return;
+        }
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
+        let mut preview_redraw = false;
         if cube_visible {
-            let due = now
-                .saturating_duration_since(self.last_preview_update)
-                .as_millis()
-                >= 80;
-            let missing = self
-                .state
-                .as_ref()
-                .map(|st| !st.renderer.has_previews(&self.tabs))
-                .unwrap_or(false);
-            if due || missing {
-                self.last_preview_update = now;
-                self.render_tab_previews(now);
+            if self.inactive_resize_due.is_none() {
+                let due = now
+                    .saturating_duration_since(self.last_preview_update)
+                    .as_millis()
+                    >= 70;
+                let stale = self
+                    .state
+                    .as_ref()
+                    .map(|st| !st.renderer.has_fresh_previews(&self.tabs))
+                    .unwrap_or(false);
+                if due || stale {
+                    self.last_preview_update = now;
+                    self.render_tab_previews_batch(now, 2);
+                    preview_redraw = self
+                        .state
+                        .as_ref()
+                        .map(|st| !st.renderer.has_fresh_previews(&self.tabs))
+                        .unwrap_or(false);
+                }
             }
         } else if let Some(st) = self.state.as_mut() {
             // Preview textures are only needed while the cube is visible.
@@ -740,56 +754,79 @@ impl App {
         }
         // Schedule the next animation frame from within RedrawRequested (the
         // reliable place on Wayland; request_redraw() is throttled by vsync).
-        if continue_animating || self.cube_animating() {
+        if continue_animating || self.cube_animating() || preview_redraw {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
         }
     }
 
-    /// Build and render offscreen preview textures for every tab while the cube
-    /// switcher is open. Inactive tabs are swapped into `State` only for the
-    /// duration of building their frame.
-    pub(super) fn render_tab_previews(&mut self, now: Instant) {
+    /// Render a small budget of tab previews in round-robin order. Rendering
+    /// at most two previews per frame keeps many-tab cubes responsive instead
+    /// of rebuilding every tab synchronously (previously a 100+ ms stall).
+    pub(super) fn render_tab_previews_batch(&mut self, now: Instant, budget: usize) {
         let ids = self.tabs.clone();
         if let Some(st) = self.state.as_mut() {
             st.renderer.retain_previews(&ids);
         }
+        if ids.is_empty() {
+            return;
+        }
+        let mut cursor = self.preview_cursor % ids.len();
+        for _ in 0..budget.min(ids.len()) {
+            let id = ids[cursor];
+            cursor = (cursor + 1) % ids.len();
+            self.render_preview_for_tab(id, now);
+        }
+        self.preview_cursor = cursor;
+    }
+
+    /// Build and render one tab's offscreen preview texture. Inactive tabs are
+    /// swapped into `State` only for the duration of building their frame.
+    pub(super) fn render_preview_for_tab(&mut self, id: u64, now: Instant) {
         let active = self.active_tab;
-        for id in ids {
-            let frame = if id == active {
-                if let Some(st) = self.state.as_mut() {
-                    st.now = now;
-                }
-                self.build_frame()
-            } else {
-                let Some(new_tab) = self.inactive_tabs.remove(&id) else {
-                    continue;
-                };
-                let old_id = self.active_tab;
-                let old = match self.state.as_mut() {
-                    Some(st) => {
-                        st.now = now;
-                        st.swap_session(old_id, new_tab)
-                    }
-                    None => return,
-                };
-                self.inactive_tabs.insert(old_id, old);
-                self.active_tab = id;
-                let frame = self.build_frame();
-                let old_tab = self.inactive_tabs.remove(&old_id);
-                if let (Some(st), Some(old_tab)) = (self.state.as_mut(), old_tab) {
-                    let current = st.swap_session(id, old_tab);
-                    self.inactive_tabs.insert(id, current);
-                }
-                self.active_tab = old_id;
-                frame
+        let frame = if id == active {
+            if let Some(st) = self.state.as_mut() {
+                st.now = now;
+            }
+            self.build_frame()
+        } else {
+            let Some((cols, rows, px_w, px_h)) = self.state.as_ref().map(|st| {
+                let px_w = (st.cols as f32 * st.font.cell_w).round() as usize;
+                let px_h = (st.rows as f32 * st.font.cell_h).round() as usize;
+                (st.cols, st.rows, px_w, px_h)
+            }) else {
+                return;
             };
-            if let Some(frame) = frame {
-                if let Some(st) = self.state.as_mut() {
-                    if let Err(e) = st.renderer.render_preview(id, frame) {
-                        log::error!("render preview failed for tab {id}: {e:#}");
-                    }
+            let Some(tab) = self.inactive_tabs.get_mut(&id) else {
+                return;
+            };
+            Self::resize_inactive_tab(tab, cols, rows, px_w, px_h);
+            let Some(new_tab) = self.inactive_tabs.remove(&id) else {
+                return;
+            };
+            let old_id = self.active_tab;
+            let Some(st) = self.state.as_mut() else {
+                self.inactive_tabs.insert(id, new_tab);
+                return;
+            };
+            st.now = now;
+            let old = st.swap_session(old_id, new_tab);
+            self.inactive_tabs.insert(old_id, old);
+            self.active_tab = id;
+            let frame = self.build_frame();
+            let old_tab = self.inactive_tabs.remove(&old_id);
+            if let (Some(st), Some(old_tab)) = (self.state.as_mut(), old_tab) {
+                let current = st.swap_session(id, old_tab);
+                self.inactive_tabs.insert(id, current);
+            }
+            self.active_tab = old_id;
+            frame
+        };
+        if let Some(frame) = frame {
+            if let Some(st) = self.state.as_mut() {
+                if let Err(e) = st.renderer.render_preview(id, frame) {
+                    log::error!("render preview failed for tab {id}: {e:#}");
                 }
             }
         }

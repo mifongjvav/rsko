@@ -16,6 +16,9 @@ use crate::term::images::ImageData;
 use crate::term::shaders::{CompiledShader, ShaderResource, UniformField, UniformFieldKind};
 
 pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Offscreen tab preview format: sRGB so sampling in the cube shader yields
+/// linear light automatically, and 8-bit RGBA keeps many-tab memory small.
+pub const PREVIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const ATLAS_SIZE: u32 = 2048;
 
 // -------------------------------------------------------------------------
@@ -242,7 +245,7 @@ pub struct CubeVertex {
     pub clip: [f32; 4],
     pub uv: [f32; 2],
     pub tint: [f32; 4],
-    pub accent: [f32; 4],
+    /// x = selected, y = alpha, z = header height, w = chrome strength.
     pub params: [f32; 4],
 }
 
@@ -254,12 +257,12 @@ pub struct CubeFaceDraw {
     pub clip: [[f32; 4]; 4],
     /// Per-corner lighting tint (linear RGB multiplier; alpha = 1).
     pub tint: [[f32; 4]; 4],
-    /// Accent (linear RGB + alpha).
-    pub accent: [f32; 4],
     pub selected: f32,
     pub alpha: f32,
     /// Height of the title strip in face UV coordinates.
     pub header_h: f32,
+    /// 1.0 = cube face chrome (header, border, AO); 0.0 = plain tab content.
+    pub chrome: f32,
 }
 
 #[derive(Default)]
@@ -651,7 +654,7 @@ pub struct Renderer {
     screen_bind_group: wgpu::BindGroup,
     atlas_layout: wgpu::BindGroupLayout,
     blit_params_buffer: wgpu::Buffer,
-    preview_blit_params_buffer: wgpu::Buffer,
+    preview_blit_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
 
     // Scene target (recreated on resize)
@@ -1135,12 +1138,44 @@ impl Renderer {
             cache: None,
         });
 
+        let preview_blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsko preview blit shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/preview_blit.wgsl").into()),
+        });
+        let preview_blit_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rsko preview blit layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let preview_blit_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rsko preview blit pipeline layout"),
+                bind_group_layouts: &[&preview_blit_layout],
+                push_constant_ranges: &[],
+            });
         let preview_blit_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("rsko preview blit pipeline"),
-                layout: Some(&blit_pipeline_layout),
+                layout: Some(&preview_blit_pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &blit_shader,
+                    module: &preview_blit_shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[],
@@ -1152,11 +1187,11 @@ impl Renderer {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &blit_shader,
+                    module: &preview_blit_shader,
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_FORMAT,
+                        format: PREVIEW_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1263,8 +1298,7 @@ impl Renderer {
             0 => Float32x4,
             1 => Float32x2,
             2 => Float32x4,
-            3 => Float32x4,
-            4 => Float32x4
+            3 => Float32x4
         ];
         let cube_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rsko cube pipeline"),
@@ -1338,14 +1372,6 @@ impl Renderer {
             ]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        // Linear straight-alpha blit parameters for offscreen tab previews.
-        let preview_blit_params_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rsko preview blit params"),
-                contents: bytemuck::cast_slice(&[width as f32, height as f32, 0.0f32, 0.0f32]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
         // ---- Glyph atlas ------------------------------------------------
         let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rsko glyph atlas"),
@@ -1421,7 +1447,7 @@ impl Renderer {
             screen_bind_group,
             atlas_layout,
             blit_params_buffer,
-            preview_blit_params_buffer,
+            preview_blit_layout,
             blit_layout,
             scene_view: atlas_view.clone(), // replaced immediately below
             blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
@@ -1514,7 +1540,7 @@ impl Renderer {
         });
         self.preview_blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rsko preview blit bind group"),
-            layout: &self.blit_layout,
+            layout: &self.preview_blit_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1522,7 +1548,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.preview_blit_params_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
                 },
             ],
         });
@@ -1582,7 +1608,8 @@ impl Renderer {
         self.blur_temp_view = Some(temp_view);
         self.blur_h_bind = Some(h_bind);
         self.blur_v_bind = Some(v_bind);
-        self.preview_targets.clear();
+        // Keep old previews around; render_preview recreates each texture at
+        // the new size lazily so resizing never stalls rendering every tab.
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1621,11 +1648,6 @@ impl Renderer {
                 if self.encode_srgb { 1.0f32 } else { 0.0 },
                 if self.transparent { 1.0f32 } else { 0.0 },
             ]),
-        );
-        self.queue.write_buffer(
-            &self.preview_blit_params_buffer,
-            0,
-            bytemuck::cast_slice(&[width as f32, height as f32, 0.0f32, 0.0f32]),
         );
         self.recreate_scene_target();
     }
@@ -2504,17 +2526,21 @@ impl Renderer {
             .map(|p| p.size != self.size)
             .unwrap_or(true);
         if need {
+            // Half resolution keeps many-tab preview memory/cost low; linear
+            // sampling in the cube shader smooths the upscale.
+            let pw = (self.size.0 / 2).max(1);
+            let ph = (self.size.1 / 2).max(1);
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("rsko tab preview"),
                 size: wgpu::Extent3d {
-                    width: self.size.0,
-                    height: self.size.1,
+                    width: pw,
+                    height: ph,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_FORMAT,
+                format: PREVIEW_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -2559,8 +2585,12 @@ impl Renderer {
         self.preview_targets.clear();
     }
 
-    pub fn has_previews(&self, keys: &[u64]) -> bool {
-        keys.iter().all(|k| self.preview_targets.contains_key(k))
+    pub fn has_fresh_previews(&self, keys: &[u64]) -> bool {
+        keys.iter().all(|k| {
+            self.preview_targets
+                .get(k)
+                .is_some_and(|p| p.size == self.size)
+        })
     }
 
     fn render_frame_to_view(
@@ -2595,7 +2625,6 @@ impl Renderer {
         let mut cube_ranges: Vec<(u64, u32, u32)> = Vec::new();
         for face in &frame.cube_faces {
             let start = cube_verts.len() as u32;
-            let accent = face.accent;
             for idx in [0usize, 1, 2, 0, 2, 3] {
                 let uv = match idx {
                     0 => [0.0, 0.0],
@@ -2609,8 +2638,7 @@ impl Renderer {
                     clip: face.clip[idx],
                     uv,
                     tint,
-                    accent,
-                    params: [face.selected, face.alpha, face.header_h, 0.0],
+                    params: [face.selected, face.alpha, face.header_h, face.chrome],
                 });
             }
             cube_ranges.push((face.key, start, 6));
@@ -2965,6 +2993,10 @@ mod tests {
     fn builtin_wgsl_shaders_validate() {
         for (name, src) in [
             ("blit.wgsl", include_str!("../shaders/blit.wgsl")),
+            (
+                "preview_blit.wgsl",
+                include_str!("../shaders/preview_blit.wgsl"),
+            ),
             ("blur.wgsl", include_str!("../shaders/blur.wgsl")),
             ("cube.wgsl", include_str!("../shaders/cube.wgsl")),
             ("ui.wgsl", include_str!("../shaders/ui.wgsl")),

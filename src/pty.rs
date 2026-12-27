@@ -202,6 +202,26 @@ impl PtySession {
         drop(pair.slave);
         let pid = child.process_id();
 
+        // On Unix avoid portable-pty's UnixMasterWriter: its Drop sends an
+        // EOT (newline + VEOF) to the shell, which kills the running shell
+        // when a transferred tab hands the PTY off to another rsko window.
+        // A plain duplicated fd closes quietly instead.
+        #[cfg(unix)]
+        let writer: Box<dyn Write + Send> = {
+            let raw = pair.master.as_raw_fd().context("PTY master has no fd")?;
+            let dup = unsafe { libc::dup(raw) };
+            if dup < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to dup PTY master for writer")
+                    .map_err(Into::into);
+            }
+            unsafe {
+                libc::fcntl(dup, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(dup) };
+            Box::new(std::fs::File::from(owned))
+        };
+        #[cfg(not(unix))]
         let writer = pair
             .master
             .take_writer()

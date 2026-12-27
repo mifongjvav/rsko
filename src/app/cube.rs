@@ -14,7 +14,7 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 
 use super::render::ui_text_width;
 use super::*;
-use crate::renderer::{lin_rgba, CubeFaceDraw, Frame, UiInstance};
+use crate::renderer::{lin_rgba, premul, CubeFaceDraw, Frame, UiInstance};
 
 const CUBE_FOV_DEG: f32 = 45.0;
 const CUBE_VIEW_TILT: f32 = 0.35;
@@ -188,6 +188,27 @@ impl CubeView {
         }
     }
 
+    /// Fullscreen variant used by the direct tab-content rotation: at yaw 0
+    /// the front face exactly covers the whole window (like KDE's cube "close"
+    /// camera state), with adjacent faces 90 degrees around the axis.
+    fn fullscreen(w: f32, h: f32) -> Self {
+        let d = 1.0 + CUBE_FACE_GAP;
+        let tan_half = (CUBE_FOV_DEG * 0.5).to_radians().tan();
+        let focal = (h * 0.5) / tan_half;
+        let hh = h / w.max(1.0);
+        let t_over = hh / tan_half;
+        Self {
+            w,
+            h,
+            cx: w * 0.5,
+            cy: h * 0.5,
+            focal,
+            cam_d: d + t_over,
+            hh,
+            d,
+        }
+    }
+
     /// Project a local face point (x right, y down, both centered) after yaw
     /// around Y then pitch around X. Returns screen pixels and view depth.
     fn project(&self, a: f32, pitch: f32, lx: f32, ly: f32) -> ([f32; 2], f32) {
@@ -210,6 +231,15 @@ impl CubeView {
         let ndc_x = 2.0 * p[0] / self.w.max(1.0) - 1.0;
         let ndc_y = 1.0 - 2.0 * p[1] / self.h.max(1.0);
         [ndc_x * depth, ndc_y * depth, 0.0, depth]
+    }
+}
+
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
     }
 }
 
@@ -259,9 +289,19 @@ fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
 struct FaceData {
     title: String,
     fg: u32,
-    accent: u32,
     active: bool,
 }
+
+/// Direct in-place tab content rotation triggered by Ctrl+Shift+Left/Right.
+#[derive(Debug, Clone)]
+pub struct TabRotate {
+    pub from: u64,
+    pub to: u64,
+    pub delta: isize,
+    pub start: Instant,
+}
+
+const TAB_ROTATE_SECS: f32 = 0.26;
 
 impl App {
     pub(super) fn cube_animating(&self) -> bool {
@@ -336,6 +376,9 @@ impl App {
     }
 
     pub(super) fn toggle_cube(&mut self, _now: Instant) {
+        if self.tab_rotate.is_some() {
+            self.finish_tab_rotate();
+        }
         if self.cube.open {
             self.cube.open = false;
             self.cube.pending_switch = None;
@@ -375,6 +418,7 @@ impl App {
         self.cube.hover_face = None;
         self.cube.hover_plus = false;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_cursor = idx.min(self.tabs.len().saturating_sub(1));
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -416,7 +460,8 @@ impl App {
         self.cube_set_selected(next);
     }
 
-    /// Ctrl+Shift+Left/Right: rotate the cube one tab and activate it.
+    /// Ctrl+Shift+Left/Right: rotate the terminal content directly to the
+    /// neighbouring tab (no cube chrome), then activate that tab.
     pub(super) fn switch_tab_rotate(&mut self, delta: isize) {
         let n = self.tabs.len();
         if n < 2 {
@@ -426,22 +471,121 @@ impl App {
             self.cube_select_step(delta);
             return;
         }
+        if self.tab_rotate.is_some() {
+            self.finish_tab_rotate();
+        }
         let cur = self.tab_index(self.active_tab).unwrap_or(0);
         let next = ((cur as isize + delta).rem_euclid(n as isize)) as usize;
-        let (step, _) = cube_prism(n);
-        let base = cube_target_angle(cur, n);
-        self.cube.open = true;
-        self.cube.transient_switch = true;
-        self.cube.anim = 0.92;
-        self.cube.angle = base;
-        self.cube.angle_vel = 0.0;
-        self.cube.target_angle = base - delta as f32 * step;
-        self.cube.pitch = CUBE_VIEW_PITCH;
-        self.cube.target_pitch = CUBE_VIEW_PITCH;
-        self.cube.pitch_vel = 0.0;
-        self.cube.selected = next;
-        self.cube.pending_switch = Some(next);
-        self.cube.last_tick = Instant::now();
+        let from = self.active_tab;
+        let to = self.tabs[next];
+        if from == to {
+            return;
+        }
+        let now = Instant::now();
+        // Make sure both faces have fresh live previews before the rotation
+        // starts (the animation itself only samples those two textures).
+        self.render_preview_for_tab(from, now);
+        self.render_preview_for_tab(to, now);
+        self.tab_rotate = Some(TabRotate {
+            from,
+            to,
+            delta,
+            start: Instant::now(),
+        });
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn update_tab_rotate(&mut self, now: Instant) {
+        let done = self.tab_rotate.as_ref().is_some_and(|rot| {
+            now.saturating_duration_since(rot.start).as_secs_f32() >= TAB_ROTATE_SECS
+        });
+        if done {
+            self.finish_tab_rotate();
+        }
+    }
+
+    pub(super) fn finish_tab_rotate(&mut self) {
+        let Some(rot) = self.tab_rotate.take() else {
+            return;
+        };
+        if self.active_tab == rot.from
+            && self.tabs.contains(&rot.from)
+            && self.tabs.contains(&rot.to)
+        {
+            self.activate_tab(rot.to);
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Render one animation frame of the direct tab-content rotation: two
+    /// fullscreen-sized adjacent faces rotating around a vertical axis.
+    pub(super) fn render_tab_rotate_frame(&mut self, now: Instant) {
+        let Some(rot) = self.tab_rotate.as_ref() else {
+            return;
+        };
+        let from = rot.from;
+        let to = rot.to;
+        let delta = rot.delta;
+        let start = rot.start;
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let (win_w, win_h) = st.renderer.size();
+        if win_w == 0 || win_h == 0 {
+            return;
+        }
+        let w = win_w as f32;
+        let h = win_h as f32;
+        let t =
+            (now.saturating_duration_since(start).as_secs_f32() / TAB_ROTATE_SECS).clamp(0.0, 1.0);
+        let e = ease_in_out_cubic(t);
+        let view = CubeView::fullscreen(w, h);
+        let hh = view.hh;
+        // Current face rotates out in the opposite direction; target rotates in.
+        let a_cur = -delta as f32 * e * std::f32::consts::FRAC_PI_2;
+        let a_tgt = delta as f32 * (1.0 - e) * std::f32::consts::FRAC_PI_2;
+        let pts = [(-1.0f32, -hh), (1.0, -hh), (1.0, hh), (-1.0, hh)];
+
+        let mut faces: Vec<(u64, f32, f32, [[f32; 4]; 4], [[f32; 4]; 4])> = Vec::new();
+        for (key, a) in [(from, a_cur), (to, a_tgt)] {
+            let (_, depth) = view.project(a, 0.0, 0.0, 0.0);
+            let mut clip = [[0.0f32; 4]; 4];
+            for (ci, (lx, ly)) in pts.iter().enumerate() {
+                clip[ci] = view.clip(a, 0.0, *lx, *ly);
+            }
+            // Neutral direction shading; content stays crisp and borderless.
+            let shade = (0.72 + 0.28 * a.cos().max(0.0)).clamp(0.55, 1.0);
+            let mut tint = [[0.0f32; 4]; 4];
+            for (ci, t) in tint.iter_mut().enumerate() {
+                let top = ci < 2;
+                let s = (shade + if top { 0.025 } else { -0.025 }).clamp(0.45, 1.0);
+                *t = [s * 1.01, s, s * 0.985, 1.0];
+            }
+            faces.push((key, a, depth, clip, tint));
+        }
+        faces.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+        let bg = lin_rgba(st.term.theme.background, 1.0);
+        let mut frame = Frame::default();
+        frame.clear = premul(bg);
+        for (key, _a, _depth, clip, tint) in faces {
+            frame.cube_faces.push(CubeFaceDraw {
+                key,
+                clip,
+                tint,
+                selected: 0.0,
+                alpha: 1.0,
+                header_h: 0.0,
+                chrome: 0.0,
+            });
+        }
+        if let Err(e) = st.renderer.render(frame) {
+            log::error!("render error: {e:#}");
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -460,6 +604,7 @@ impl App {
         self.cube.target_angle = target;
         self.cube.pending_switch = None;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_cursor = idx;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -484,6 +629,7 @@ impl App {
         self.cube.target_angle = target;
         self.cube.pending_switch = None;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_cursor = selected;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -570,7 +716,9 @@ impl App {
                 if invert_y {
                     dy = -dy;
                 }
-                let angle = self.cube.angle + dx * -0.006;
+                // Dragging left rotates clockwise, dragging right
+                // counter-clockwise (invert via cube_invert_x).
+                let angle = self.cube.angle + dx * 0.006;
                 self.cube.angle = angle;
                 self.cube.target_angle = angle;
                 self.cube.angle_vel = 0.0;
@@ -837,7 +985,6 @@ impl App {
                 faces_data.push(FaceData {
                     title,
                     fg: term.theme.foreground,
-                    accent: term.theme.accent,
                     active: id == self.active_tab,
                 });
             }
@@ -847,7 +994,6 @@ impl App {
             faces_data.push(FaceData {
                 title: cfg.window.title.clone(),
                 fg: 0xdcdfe4,
-                accent: 0x61afef,
                 active: false,
             });
         }
@@ -981,6 +1127,10 @@ impl App {
             let data = &faces_data[f.idx];
             let selected = f.idx == cube.selected;
             let front_side = f.facing > 0.0;
+            let dragged = cube
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.dragging_tab && d.face == Some(f.idx));
             let (sa, ca) = f.a.sin_cos();
             let normal = [sa, ca * sp, -ca * cp];
             let lit_n = if front_side {
@@ -989,43 +1139,51 @@ impl App {
                 [-normal[0], -normal[1], -normal[2]]
             };
             let ndl = (lit_n[0] * light[0] + lit_n[1] * light[1] + lit_n[2] * light[2]).max(0.0);
-            let base = if front_side {
-                0.40 + 0.70 * ndl
+            // Game-like neutral global illumination: sky hemisphere ambient +
+            // key light, with deeper/occluded back faces much darker. No
+            // coloured accent light.
+            let sky = (0.5 - 0.5 * lit_n[1]).clamp(0.0, 1.0);
+            let mut base = if front_side {
+                0.34 + 0.16 * sky + 0.62 * ndl
             } else {
-                0.30 + 0.46 * ndl
+                0.24 + 0.08 * sky + 0.36 * ndl
             };
+            if selected {
+                base += 0.03;
+            }
+            if dragged {
+                // Dragged tab dims while being torn out / moved.
+                base *= 0.40;
+            }
             let mut tint = [[0.0f32; 4]; 4];
             for (ci, t) in tint.iter_mut().enumerate() {
                 let top = ci < 2;
                 let left = ci == 0 || ci == 3;
                 let mut s =
-                    base + if top { 0.07 } else { -0.06 } + if left { 0.035 } else { -0.03 };
-                if selected {
-                    s += 0.04;
-                }
-                s = s.clamp(0.22, 1.14);
-                *t = [s * 0.97, s * 0.99, s * 1.03, 1.0];
+                    base + if top { 0.04 } else { -0.045 } + if left { 0.02 } else { -0.02 };
+                s = s.clamp(0.12, 1.08);
+                *t = [s * 1.01, s, s * 0.985, 1.0];
             }
             let header_px = (30.0 * scale).min(f.face_h_px * 0.22).max(14.0 * scale);
             let header_h = (header_px / f.face_h_px).clamp(0.02, 0.30);
-            let accent = lin_rgba(data.accent, 1.0);
+            let alpha = if dragged { anim * 0.72 } else { anim };
             frame.cube_faces.push(CubeFaceDraw {
                 key: tab_ids[f.idx],
                 clip: f.clip,
                 tint,
-                accent,
                 selected: if selected { 1.0 } else { 0.0 },
-                alpha: anim,
+                alpha,
                 header_h,
+                chrome: 1.0,
             });
             face_hits.push(CubeFaceHit {
                 index: f.idx,
                 corners: f.corners,
             });
 
-            // Header text / close button only on outward-facing faces. Back
-            // sides (seen through the gaps) show just the mirrored preview.
-            if !front_side || f.face_w_px < 24.0 * scale {
+            // Header text / close button only on outward-facing, non-dragged
+            // faces. Back sides show just the mirrored preview.
+            if !front_side || dragged || f.face_w_px < 24.0 * scale {
                 continue;
             }
 
@@ -1131,7 +1289,7 @@ impl App {
             btn_h,
             btn_h * 0.5,
             1.2 * scale,
-            lin_rgba(if hovered { 0x61afef } else { 0x5d677a }, 0.95 * anim),
+            lin_rgba(if hovered { 0xcfd3da } else { 0x767d8b }, 0.95 * anim),
         ));
         let label_w = ui_text_width(&st.font, &btn_label);
         let label_baseline = btn_y + (btn_h - st.font.cell_h) * 0.5 + st.font.baseline;

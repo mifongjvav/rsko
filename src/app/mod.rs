@@ -534,6 +534,14 @@ pub struct App {
     pub cube: cube::CubeState,
     pub quit_requested: bool,
     pub last_preview_update: Instant,
+    /// Round-robin cursor for incremental cube preview rendering.
+    pub preview_cursor: usize,
+    /// Deferred resize of inactive tabs while the window is being resized.
+    pub inactive_resize_due: Option<Instant>,
+    /// Remaining inactive tab ids to resize incrementally after a resize.
+    pub inactive_resize_queue: Vec<u64>,
+    /// Direct in-place tab-content rotation (Ctrl+Shift+Left/Right).
+    pub tab_rotate: Option<cube::TabRotate>,
     pub imported_tab: Option<ImportedTab>,
     #[cfg(unix)]
     pub pending_drop: Option<crate::tab_transfer::PendingDrop>,
@@ -571,6 +579,10 @@ impl App {
             cube: cube::CubeState::default(),
             quit_requested: false,
             last_preview_update: Instant::now() - Duration::from_secs(10),
+            preview_cursor: 0,
+            inactive_resize_due: None,
+            inactive_resize_queue: Vec::new(),
+            tab_rotate: None,
             imported_tab,
             #[cfg(unix)]
             pending_drop: None,
@@ -672,14 +684,18 @@ impl App {
         if id == self.active_tab || !self.tabs.contains(&id) {
             return;
         }
-        let Some(new_tab) = self.inactive_tabs.remove(&id) else {
+        let Some(mut new_tab) = self.inactive_tabs.remove(&id) else {
             return;
         };
         log::debug!("activating tab {} ({})", new_tab.id, id);
+        self.tab_rotate = None;
         let old_id = self.active_tab;
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        let px_w = (st.cols as f32 * st.font.cell_w).round() as usize;
+        let px_h = (st.rows as f32 * st.font.cell_h).round() as usize;
+        Self::resize_inactive_tab(&mut new_tab, st.cols, st.rows, px_w, px_h);
         let old = st.swap_session(old_id, new_tab);
         self.inactive_tabs.insert(old_id, old);
         self.active_tab = id;
@@ -750,24 +766,84 @@ impl App {
         }
     }
 
-    fn resize_inactive_tabs(&mut self) {
-        let Some(st) = self.state.as_ref() else {
+    /// Resize one inactive tab to the active layout. Returns whether the grid
+    /// dimensions changed (which is when the PTY needs a TIOCSWINSZ ioctl too).
+    fn resize_inactive_tab(
+        tab: &mut TabSession,
+        cols: usize,
+        rows: usize,
+        px_w: usize,
+        px_h: usize,
+    ) -> bool {
+        let mut changed = false;
+        if tab.term.cols != cols || tab.term.rows != rows {
+            tab.term.resize(cols, rows);
+            tab.scroll.visual = 0.0;
+            tab.scroll.target = 0.0;
+            tab.scroll.skip_decay = false;
+            tab.selection = None;
+            tab.drag = None;
+            changed = true;
+        }
+        tab.term.set_pixel_size(px_w, px_h);
+        if changed {
+            tab.pty.resize(cols, rows, px_w, px_h);
+        }
+        changed
+    }
+
+    /// Debounce inactive-tab resizes: while the user drags the window border
+    /// only the active tab reflows, avoiding N-tab reflow + N PTY ioctls on
+    /// every resize event.
+    fn schedule_inactive_resize(&mut self) {
+        self.inactive_resize_due = Some(Instant::now() + Duration::from_millis(120));
+        self.inactive_resize_queue.clear();
+    }
+
+    /// Process a few deferred inactive-tab resizes per event-loop turn so
+    /// large scrollbacks are reflowed incrementally instead of one long stall.
+    fn process_inactive_resize(&mut self, now: Instant) {
+        let Some(due) = self.inactive_resize_due else {
             return;
         };
-        let cols = st.cols;
-        let rows = st.rows;
-        let px_w = (cols as f32 * st.font.cell_w).round() as usize;
-        let px_h = (rows as f32 * st.font.cell_h).round() as usize;
-        for tab in self.inactive_tabs.values_mut() {
-            if tab.term.cols != cols || tab.term.rows != rows {
-                tab.term.resize(cols, rows);
-                tab.scroll.visual = 0.0;
-                tab.scroll.target = 0.0;
-                tab.selection = None;
-                tab.drag = None;
+        if now < due {
+            return;
+        }
+        if self.inactive_resize_queue.is_empty() {
+            self.inactive_resize_queue = self.inactive_tabs.keys().copied().collect();
+        }
+        let Some((cols, rows, px_w, px_h)) = self.state.as_ref().map(|st| {
+            let px_w = (st.cols as f32 * st.font.cell_w).round() as usize;
+            let px_h = (st.rows as f32 * st.font.cell_h).round() as usize;
+            (st.cols, st.rows, px_w, px_h)
+        }) else {
+            self.inactive_resize_due = None;
+            self.inactive_resize_queue.clear();
+            return;
+        };
+        let mut processed = 0;
+        while processed < 3 {
+            let Some(id) = self.inactive_resize_queue.pop() else {
+                break;
+            };
+            if let Some(tab) = self.inactive_tabs.get_mut(&id) {
+                let changed = Self::resize_inactive_tab(tab, cols, rows, px_w, px_h);
+                if !changed {
+                    tab.pty.resize(cols, rows, px_w, px_h);
+                }
             }
-            tab.term.set_pixel_size(px_w, px_h);
-            tab.pty.resize(cols, rows, px_w, px_h);
+            processed += 1;
+        }
+        if self.inactive_resize_queue.is_empty() {
+            self.inactive_resize_due = None;
+            // Force stale previews to re-render incrementally at the new size.
+            self.last_preview_update = now - Duration::from_secs(5);
+            self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        } else {
+            self.inactive_resize_due = Some(now + Duration::from_millis(4));
         }
     }
 
@@ -1131,7 +1207,8 @@ impl App {
             tab.blink_origin = now;
             tab.search_blink_origin = now;
         }
-        self.resize_inactive_tabs();
+        self.schedule_inactive_resize();
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
         log::info!("configuration reloaded from {}", self.config_path.display());
     }
 
@@ -1831,10 +1908,31 @@ impl ApplicationHandler<UserEvent> for App {
         if self.pending_drop.is_some() {
             self.poll_tab_drop(now);
         }
+        if self.inactive_resize_due.is_some() {
+            self.process_inactive_resize(now);
+        }
         let poll_at = self.next_config_poll;
         let cube_animating = self.cube_animating();
+        let rotate_animating = self.tab_rotate.is_some();
+        let cube_visible = self.cube.open || self.cube.anim > 0.001;
+        let preview_active =
+            cube_visible && !rotate_animating && self.inactive_resize_due.is_none();
+        let preview_due = self.last_preview_update + Duration::from_millis(70);
+        let mut wake_cap = poll_at;
+        if preview_active {
+            if now >= preview_due {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            } else {
+                wake_cap = wake_cap.min(preview_due);
+            }
+        }
+        if let Some(due) = self.inactive_resize_due {
+            wake_cap = wake_cap.min(due);
+        }
         let Some(st) = self.state.as_mut() else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(poll_at));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake_cap));
             return;
         };
         st.now = now;
@@ -1868,15 +1966,19 @@ impl ApplicationHandler<UserEvent> for App {
                 !st.last_search_phase
             })
             || text_blink_due;
-        if st.has_frame_animations(&self.config, now) || blink_due || cube_animating {
+        if st.has_frame_animations(&self.config, now)
+            || blink_due
+            || cube_animating
+            || rotate_animating
+        {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::Wait);
         } else if let Some(t) = st.next_wake_time(&self.config, now) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(t.min(poll_at)));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t.min(wake_cap)));
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(poll_at));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake_cap));
         }
         #[cfg(unix)]
         if self.pending_drop.is_some() {
@@ -1964,7 +2066,9 @@ impl App {
             st.renderer.resize(width, height);
             st.recompute_layout(width, height, &self.config);
         }
-        self.resize_inactive_tabs();
+        self.schedule_inactive_resize();
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -2018,7 +2122,9 @@ impl App {
                 log::error!("font zoom failed: {e:#}");
             }
         }
-        self.resize_inactive_tabs();
+        self.schedule_inactive_resize();
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
     }
 
     fn handle_scale_factor(&mut self, scale_factor: f64) {
@@ -2055,7 +2161,9 @@ impl App {
             }
             Err(e) => log::error!("failed to rebuild fonts for new scale factor: {e:#}"),
         }
-        self.resize_inactive_tabs();
+        self.schedule_inactive_resize();
+        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
     }
 
     fn handle_pty_output(&mut self, bytes: Vec<u8>) {
