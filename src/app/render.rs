@@ -9,7 +9,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::cursor::CursorAnim;
 use super::*;
-use crate::config::CursorBlinkStyle;
+use crate::config::{CursorBlinkStyle, OverviewStyle};
 use crate::font::FontSelection;
 use crate::renderer::{
     lin_rgba, premul, CursorInstance, Frame, GlyphInstance, ImageDraw, ShaderDraw, UiInstance,
@@ -725,7 +725,8 @@ impl App {
         let mut taa_active = false;
         let mut taa_reset_now = false;
         let mut cube_jitter = [0.0f32; 2];
-        if cube_visible {
+        let cube_style = self.overview_style == OverviewStyle::Cube;
+        if cube_visible && cube_style {
             if self.cube_motion_animating() {
                 if !self.taa_was_moving {
                     self.taa_frame = 0;
@@ -762,7 +763,7 @@ impl App {
             return;
         };
         if cube_visible {
-            frame.anti_alias = true;
+            frame.anti_alias = cube_style;
             frame.taa = taa_active;
             frame.taa_reset = taa_reset_now;
             let cfg = self.config.clone();

@@ -247,6 +247,7 @@ pub struct CubeVertex {
     pub tint: [f32; 4],
     /// x = selected, y = alpha, z = header height, w = chrome strength.
     pub params: [f32; 4],
+    pub shape: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +264,9 @@ pub struct CubeFaceDraw {
     pub header_h: f32,
     /// 1.0 = cube face chrome (header, border, AO); 0.0 = plain tab content.
     pub chrome: f32,
+    /// Rounded-card shape: x = corner radius px (0 = regular cube face),
+    /// y/z = card width/height px, w = border scale.
+    pub shape: [f32; 4],
 }
 
 #[derive(Default)]
@@ -1479,7 +1483,8 @@ impl Renderer {
             0 => Float32x4,
             1 => Float32x2,
             2 => Float32x4,
-            3 => Float32x4
+            3 => Float32x4,
+            4 => Float32x4
         ];
         let cube_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rsko cube pipeline"),
@@ -2908,6 +2913,7 @@ impl Renderer {
                     uv,
                     tint,
                     params: [face.selected, face.alpha, face.header_h, face.chrome],
+                    shape: face.shape,
                 });
             }
             cube_ranges.push((face.key, start, 6));

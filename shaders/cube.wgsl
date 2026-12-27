@@ -19,6 +19,9 @@ struct CubeVertex {
     @location(2) tint: vec4<f32>,
     // x = selected, y = alpha, z = header height (UV), w = chrome strength
     @location(3) params: vec4<f32>,
+    // Rounded card shape: x = radius px (0 = flat cube face), y/z = card px
+    // size, w = border scale.
+    @location(4) shape: vec4<f32>,
 };
 
 struct VsOut {
@@ -26,6 +29,7 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) tint: vec4<f32>,
     @location(2) params: vec4<f32>,
+    @location(3) shape: vec4<f32>,
 };
 
 @vertex
@@ -35,6 +39,7 @@ fn vs_main(v: CubeVertex) -> VsOut {
     out.uv = v.uv;
     out.tint = v.tint;
     out.params = v.params;
+    out.shape = v.shape;
     return out;
 }
 
@@ -46,6 +51,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let aspect = screen.size.x / max(screen.size.y, 1.0);
     let aa = 1.4 / max(screen.size.y * 0.45, 1.0);
+
+    // Rounded 2D card (iOS-style overview stack): analytic AA corners/border.
+    if (in.shape.x > 0.0) {
+        let half_size = max(in.shape.yz * 0.5, vec2<f32>(1.0));
+        let rad = min(in.shape.x, min(half_size.x, half_size.y));
+        let p = (in.uv - vec2<f32>(0.5)) * in.shape.yz;
+        let b = half_size - vec2<f32>(rad);
+        let q = abs(p) - b;
+        let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rad;
+        let mask = 1.0 - smoothstep(-0.75, 0.75, dist);
+        if (mask <= 0.001) {
+            discard;
+        }
+        let sel = clamp(in.params.x, 0.0, 1.0);
+        let border_w = mix(1.0, 2.0, sel) * max(in.shape.w, 0.5);
+        let border = smoothstep(-border_w - 0.75, -border_w + 0.75, dist)
+            * (1.0 - smoothstep(-0.75, 0.75, dist));
+        let border_rgb = mix(vec3<f32>(0.72, 0.72, 0.74), vec3<f32>(0.98, 0.98, 1.0), sel);
+        rgb = mix(rgb, border_rgb, border * mix(0.24, 0.78, sel));
+        let alpha = clamp(in.params.y * sample.a, 0.0, 1.0) * mask;
+        rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.5));
+        return vec4<f32>(rgb * alpha, alpha);
+    }
 
     let chrome = clamp(in.params.w, 0.0, 1.0);
     if (chrome > 0.0) {

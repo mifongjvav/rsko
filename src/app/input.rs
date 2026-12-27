@@ -695,6 +695,9 @@ impl App {
             MenuAction::Find => {
                 self.open_find(now);
             }
+            MenuAction::Overview => {
+                self.toggle_cube(now);
+            }
             MenuAction::ClearScrollback => {
                 if let Some(st) = self.state.as_mut() {
                     st.term.clear_scrollback();

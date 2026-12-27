@@ -27,7 +27,7 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{CursorIcon, Icon as WinitIcon, Theme as WinitTheme, Window};
 
-use crate::config::{Config, CursorBlinkStyle, CursorShapeConfig, WindowBackdrop};
+use crate::config::{Config, CursorBlinkStyle, CursorShapeConfig, OverviewStyle, WindowBackdrop};
 use crate::font::FontEngine;
 use crate::pty::{PtySession, UserEvent};
 use crate::renderer::Renderer;
@@ -131,6 +131,7 @@ pub enum MenuAction {
     Paste,
     SelectAll,
     Find,
+    Overview,
     ClearScrollback,
 }
 
@@ -146,7 +147,7 @@ pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
     vec![
         MenuEntry {
             label: "复制",
-            shortcut: "Ctrl+Shift+C",
+            shortcut: "Ctrl+Shift+Insert",
             action: Some(MenuAction::Copy),
             enabled: has_selection,
         },
@@ -166,6 +167,12 @@ pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
             label: "查找…",
             shortcut: "Ctrl+Shift+F",
             action: Some(MenuAction::Find),
+            enabled: true,
+        },
+        MenuEntry {
+            label: "概览…",
+            shortcut: "Ctrl+Shift+C",
+            action: Some(MenuAction::Overview),
             enabled: true,
         },
         MenuEntry {
@@ -607,6 +614,8 @@ pub struct App {
     pub next_tab_id: u64,
     pub inactive_tabs: HashMap<u64, TabSession>,
     pub cube: cube::CubeState,
+    /// Visual style of the tab overview (stack cards or 3D cube).
+    pub overview_style: OverviewStyle,
     /// Client-side custom titlebar active (Windows 10 Acrylic fallback).
     pub custom_titlebar: bool,
     pub last_titlebar_click: Option<Instant>,
@@ -646,6 +655,7 @@ impl App {
         imported_tab: Option<ImportedTab>,
     ) -> Self {
         let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let overview_style = config.ui.overview_style;
         Self {
             config,
             config_path,
@@ -662,6 +672,7 @@ impl App {
             next_tab_id: 1,
             inactive_tabs: HashMap::new(),
             cube: cube::CubeState::default(),
+            overview_style,
             custom_titlebar: false,
             last_titlebar_click: None,
             quit_requested: false,
@@ -1224,6 +1235,10 @@ impl App {
         let old_cfg = std::mem::replace(&mut self.config, new_cfg);
         let cfg = self.config.clone();
         let window = self.window.clone();
+        if self.overview_style != cfg.ui.overview_style {
+            self.overview_style = cfg.ui.overview_style;
+            self.reset_overview_style_motion();
+        }
         let new_custom_titlebar = custom_titlebar_for(&cfg);
         let new_frameless = frameless_for(&cfg);
         if new_custom_titlebar != self.custom_titlebar

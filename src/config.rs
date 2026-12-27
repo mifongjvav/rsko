@@ -180,9 +180,20 @@ pub struct ScrollingConfig {
     pub wheel_lines: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverviewStyle {
+    /// iOS-style horizontal stack of live tab cards (default).
+    Stack,
+    /// Classic KDE-style 3D cube/prism.
+    Cube,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
+    /// Visual style of the tab overview (`stack` or `cube`).
+    pub overview_style: OverviewStyle,
     pub animations: bool,
     pub fade_ms: u64,
     /// Enable fade-in for newly displayed output text in the active screen.
@@ -195,9 +206,9 @@ pub struct UiConfig {
     /// Animate ANSI blinking text (SGR 5/6) with a smooth fade in/out instead
     /// of a hard on/off toggle.
     pub text_blink_fade: bool,
-    /// Invert horizontal mouse drag while rotating the cube tab switcher.
+    /// Invert horizontal mouse drag in the overview (cube rotation / stack scroll).
     pub cube_invert_x: bool,
-    /// Invert vertical mouse drag (pitch tilt) while rotating the cube.
+    /// Invert vertical mouse drag (pitch tilt) in the cube overview style.
     pub cube_invert_y: bool,
     /// Text shadow behind terminal glyphs (dark normally; glyph colour for bold).
     pub text_shadow: bool,
@@ -334,6 +345,7 @@ impl Default for ScrollingConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            overview_style: OverviewStyle::Stack,
             animations: true,
             fade_ms: 120,
             text_fade: true,
@@ -555,6 +567,21 @@ mod tests {
         }
         let borderless = Config::parse_text("[window]\ndecorations = false\n").unwrap();
         assert!(!borderless.window.decorations);
+        assert_eq!(
+            Config::parse_text("[ui]\noverview_style = \"cube\"\n")
+                .unwrap()
+                .ui
+                .overview_style,
+            OverviewStyle::Cube
+        );
+        assert!(Config::parse_text("[ui]\noverview_style = \"bogus\"\n").is_err());
+        assert_eq!(
+            Config::parse_text(DEFAULT_CONFIG)
+                .unwrap()
+                .ui
+                .overview_style,
+            OverviewStyle::Stack
+        );
         assert!(Config::parse_text("[window]\nbackdrop = \"bogus\"\n").is_err());
     }
 

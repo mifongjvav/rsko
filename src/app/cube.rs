@@ -1,11 +1,10 @@
-//! KDE-style 3D cube tab switcher.
+//! Tab overview (previously called the cube): iOS-style stacked cards
+//! (default) or the original KDE-style 3D cube/prism as a switchable style.
 //!
-//! Tabs are arranged on the side faces of a rotating prism (a real cube for
-//! four tabs). Each face shows the live rendered terminal preview captured via
-//! offscreen scene passes. Dragging rotates the cube (yaw + pitch); clicking a
-//! face switches to it; `+` creates tabs and `×` closes them, all inside the
-//! cube page. A short transient cube rotation is also played when switching
-//! with Ctrl+Shift+Left/Right or when a tab is dropped in from another window.
+//! Tabs show live rendered terminal previews captured via offscreen scene
+//! passes. Dragging scrolls the stack / rotates the cube; clicking a card or
+//! face switches to it; `+` creates tabs and `×` closes them inside the
+//! overview. `Ctrl+Shift+Left/Right` plays a direct content rotation in place.
 
 use std::time::Instant;
 
@@ -14,6 +13,7 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 
 use super::render::ui_text_width;
 use super::*;
+use crate::config::OverviewStyle;
 use crate::renderer::{lin_rgba, premul, CubeFaceDraw, Frame, UiInstance};
 
 const CUBE_FOV_DEG: f32 = 45.0;
@@ -57,7 +57,10 @@ pub struct CubeState {
     /// Smooth wheel zoom factor for the cube camera.
     pub zoom: f32,
     pub zoom_target: f32,
-    /// Index into `App::tabs` currently facing the viewer in the cube.
+    /// Horizontal scroll position (in card indices) for the stack style.
+    pub stack_scroll: f32,
+    pub stack_scroll_vel: f32,
+    /// Index into `App::tabs` currently selected/facing the viewer.
     pub selected: usize,
     pub drag: Option<CubeDrag>,
     pub hover_close: Option<usize>,
@@ -66,6 +69,9 @@ pub struct CubeState {
     pub face_hits: Vec<CubeFaceHit>,
     pub close_rects: Vec<(usize, [f32; 4])>,
     pub plus_rect: [f32; 4],
+    /// Top-right overview style toggle hit rect + hover flag.
+    pub style_rect: [f32; 4],
+    pub hover_style: bool,
     pub pending_switch: Option<usize>,
     pub transient_switch: bool,
     pub last_tick: Instant,
@@ -85,6 +91,8 @@ impl Default for CubeState {
             target_pitch: CUBE_VIEW_PITCH,
             zoom: 1.0,
             zoom_target: 1.0,
+            stack_scroll: 0.0,
+            stack_scroll_vel: 0.0,
             selected: 0,
             drag: None,
             hover_close: None,
@@ -93,6 +101,8 @@ impl Default for CubeState {
             face_hits: Vec::new(),
             close_rects: Vec::new(),
             plus_rect: [0.0; 4],
+            style_rect: [0.0; 4],
+            hover_style: false,
             pending_switch: None,
             transient_switch: false,
             last_tick: Instant::now(),
@@ -114,6 +124,8 @@ impl CubeState {
         self.pitch_vel = 0.0;
         self.zoom = 1.0;
         self.zoom_target = 1.0;
+        self.stack_scroll = self.selected as f32;
+        self.stack_scroll_vel = 0.0;
         self.drag = None;
         self.pending_switch = None;
         self.transient_switch = false;
@@ -121,6 +133,8 @@ impl CubeState {
         self.hover_close = None;
         self.hover_face = None;
         self.hover_plus = false;
+        self.hover_style = false;
+        self.style_rect = [0.0; 4];
         self.last_tick = Instant::now();
     }
 }
@@ -347,16 +361,23 @@ const TAB_ROTATE_SECS: f32 = 0.26;
 
 impl App {
     pub(super) fn cube_motion_animating(&self) -> bool {
-        if self.cube.drag.is_some() || self.cube.pending_switch.is_some() {
+        if self.cube.drag.is_some()
+            || (self.overview_style == OverviewStyle::Cube && self.cube.pending_switch.is_some())
+        {
             return true;
         }
         let target_anim = if self.cube.open { 1.0 } else { 0.0 };
-        (self.cube.anim - target_anim).abs() > 0.002
-            || (self.cube.angle - self.cube.target_angle).abs() > 0.0008
-            || self.cube.angle_vel.abs() > 0.01
-            || (self.cube.pitch - self.cube.target_pitch).abs() > 0.0008
-            || self.cube.pitch_vel.abs() > 0.01
-            || (self.cube.zoom - self.cube.zoom_target).abs() > 0.0008
+        let anim = (self.cube.anim - target_anim).abs() > 0.002;
+        if self.overview_style == OverviewStyle::Stack {
+            anim || (self.cube.stack_scroll - self.cube.selected as f32).abs() > 0.0008
+                || self.cube.stack_scroll_vel.abs() > 0.01
+        } else {
+            anim || (self.cube.angle - self.cube.target_angle).abs() > 0.0008
+                || self.cube.angle_vel.abs() > 0.01
+                || (self.cube.pitch - self.cube.target_pitch).abs() > 0.0008
+                || self.cube.pitch_vel.abs() > 0.01
+                || (self.cube.zoom - self.cube.zoom_target).abs() > 0.0008
+        }
     }
 
     pub(super) fn cube_animating(&self) -> bool {
@@ -382,32 +403,48 @@ impl App {
                 self.cube.zoom = self.cube.zoom_target;
             }
             if self.cube.drag.is_none() {
-                let stiffness = 190.0f32;
-                let damping = 26.0f32;
-                let acc = -stiffness * (self.cube.angle - self.cube.target_angle)
-                    - damping * self.cube.angle_vel;
-                self.cube.angle_vel = (self.cube.angle_vel + acc * dt).clamp(-40.0, 40.0);
-                self.cube.angle += self.cube.angle_vel * dt;
-                if (self.cube.angle - self.cube.target_angle).abs() < 0.0006
-                    && self.cube.angle_vel.abs() < 0.01
-                {
-                    self.cube.angle = self.cube.target_angle;
-                    self.cube.angle_vel = 0.0;
-                }
-                let pacc = -140.0 * (self.cube.pitch - self.cube.target_pitch)
-                    - 22.0 * self.cube.pitch_vel;
-                self.cube.pitch_vel = (self.cube.pitch_vel + pacc * dt).clamp(-30.0, 30.0);
-                self.cube.pitch = (self.cube.pitch + self.cube.pitch_vel * dt)
-                    .clamp(-CUBE_PITCH_LIMIT, CUBE_PITCH_LIMIT);
-                if (self.cube.pitch - self.cube.target_pitch).abs() < 0.0006
-                    && self.cube.pitch_vel.abs() < 0.01
-                {
-                    self.cube.pitch = self.cube.target_pitch;
-                    self.cube.pitch_vel = 0.0;
+                if self.overview_style == OverviewStyle::Stack {
+                    let target = self.cube.selected as f32;
+                    let acc = -200.0 * (self.cube.stack_scroll - target)
+                        - 26.0 * self.cube.stack_scroll_vel;
+                    self.cube.stack_scroll_vel =
+                        (self.cube.stack_scroll_vel + acc * dt).clamp(-40.0, 40.0);
+                    self.cube.stack_scroll += self.cube.stack_scroll_vel * dt;
+                    if (self.cube.stack_scroll - target).abs() < 0.0008
+                        && self.cube.stack_scroll_vel.abs() < 0.01
+                    {
+                        self.cube.stack_scroll = target;
+                        self.cube.stack_scroll_vel = 0.0;
+                    }
+                } else {
+                    let stiffness = 190.0f32;
+                    let damping = 26.0f32;
+                    let acc = -stiffness * (self.cube.angle - self.cube.target_angle)
+                        - damping * self.cube.angle_vel;
+                    self.cube.angle_vel = (self.cube.angle_vel + acc * dt).clamp(-40.0, 40.0);
+                    self.cube.angle += self.cube.angle_vel * dt;
+                    if (self.cube.angle - self.cube.target_angle).abs() < 0.0006
+                        && self.cube.angle_vel.abs() < 0.01
+                    {
+                        self.cube.angle = self.cube.target_angle;
+                        self.cube.angle_vel = 0.0;
+                    }
+                    let pacc = -140.0 * (self.cube.pitch - self.cube.target_pitch)
+                        - 22.0 * self.cube.pitch_vel;
+                    self.cube.pitch_vel = (self.cube.pitch_vel + pacc * dt).clamp(-30.0, 30.0);
+                    self.cube.pitch = (self.cube.pitch + self.cube.pitch_vel * dt)
+                        .clamp(-CUBE_PITCH_LIMIT, CUBE_PITCH_LIMIT);
+                    if (self.cube.pitch - self.cube.target_pitch).abs() < 0.0006
+                        && self.cube.pitch_vel.abs() < 0.01
+                    {
+                        self.cube.pitch = self.cube.target_pitch;
+                        self.cube.pitch_vel = 0.0;
+                    }
                 }
             }
         }
-        if self.cube.open && self.cube.drag.is_none() {
+        if self.cube.open && self.cube.drag.is_none() && self.overview_style == OverviewStyle::Cube
+        {
             if let Some(idx) = self.cube.pending_switch {
                 let settled = (self.cube.angle - self.cube.target_angle).abs() < 0.012
                     && self.cube.angle_vel.abs() < 0.08;
@@ -437,6 +474,8 @@ impl App {
             self.cube.transient_switch = false;
             self.cube.drag = None;
             self.cube.drag_outside = false;
+            self.cube.stack_scroll_vel = 0.0;
+            self.cube.hover_style = false;
         } else {
             self.open_cube();
         }
@@ -450,17 +489,28 @@ impl App {
         let idx = self.tab_index(self.active_tab).unwrap_or(0);
         let target = cube_target_angle(idx, n);
         let was_open = self.cube.open;
+        let style = self.overview_style;
         self.cube.open = true;
         self.cube.selected = idx.min(n.saturating_sub(1));
         self.cube.pending_switch = None;
         self.cube.transient_switch = false;
         if !was_open {
             self.cube.anim = 0.0;
-            self.cube.angle = target - 0.35;
-            self.cube.angle_vel = 0.0;
-            self.cube.pitch = 0.02;
-            self.cube.target_pitch = CUBE_VIEW_PITCH;
-            self.cube.pitch_vel = 0.0;
+            self.cube.stack_scroll = idx as f32;
+            self.cube.stack_scroll_vel = 0.0;
+            if style == OverviewStyle::Cube {
+                self.cube.angle = target - 0.35;
+                self.cube.angle_vel = 0.0;
+                self.cube.pitch = 0.02;
+                self.cube.target_pitch = CUBE_VIEW_PITCH;
+                self.cube.pitch_vel = 0.0;
+            } else {
+                self.cube.angle = target;
+                self.cube.angle_vel = 0.0;
+                self.cube.pitch = CUBE_VIEW_PITCH;
+                self.cube.target_pitch = CUBE_VIEW_PITCH;
+                self.cube.pitch_vel = 0.0;
+            }
             self.cube.zoom = 1.0;
             self.cube.zoom_target = 1.0;
         }
@@ -471,6 +521,7 @@ impl App {
         self.cube.hover_close = None;
         self.cube.hover_face = None;
         self.cube.hover_plus = false;
+        self.cube.hover_style = false;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = idx.min(self.tabs.len().saturating_sub(1));
         self.preview_dirty.clear();
@@ -479,12 +530,60 @@ impl App {
         }
     }
 
+    /// Reset spring/scroll/camera state when the overview style is toggled or
+    /// reloaded from config.
+    pub(super) fn reset_overview_style_motion(&mut self) {
+        let n = self.tabs.len().max(1);
+        let selected = self.cube.selected.min(n.saturating_sub(1));
+        let target = cube_target_angle(selected, n);
+        self.cube.selected = selected;
+        self.cube.stack_scroll = selected as f32;
+        self.cube.stack_scroll_vel = 0.0;
+        self.cube.angle = target;
+        self.cube.target_angle = target;
+        self.cube.angle_vel = 0.0;
+        self.cube.pitch = if self.overview_style == OverviewStyle::Cube {
+            0.02
+        } else {
+            CUBE_VIEW_PITCH
+        };
+        self.cube.target_pitch = if self.overview_style == OverviewStyle::Cube {
+            0.02
+        } else {
+            CUBE_VIEW_PITCH
+        };
+        self.cube.pitch_vel = 0.0;
+        self.cube.zoom = 1.0;
+        self.cube.zoom_target = 1.0;
+        self.cube.drag = None;
+        self.cube.pending_switch = None;
+        self.cube.transient_switch = false;
+        self.cube.drag_outside = false;
+        self.taa_frames_left = 0;
+        self.taa_was_moving = false;
+        self.taa_frame = 0;
+        self.taa_reset_pending = false;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn toggle_overview_style(&mut self) {
+        self.overview_style = match self.overview_style {
+            OverviewStyle::Stack => OverviewStyle::Cube,
+            OverviewStyle::Cube => OverviewStyle::Stack,
+        };
+        self.reset_overview_style_motion();
+    }
+
     fn cube_close(&mut self) {
         self.cube.open = false;
         self.cube.pending_switch = None;
         self.cube.transient_switch = false;
         self.cube.drag = None;
         self.cube.drag_outside = false;
+        self.cube.stack_scroll_vel = 0.0;
+        self.cube.hover_style = false;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -497,8 +596,10 @@ impl App {
         }
         let idx = idx % n;
         self.cube.selected = idx;
-        let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
-        self.cube.target_angle = target;
+        if self.overview_style == OverviewStyle::Cube {
+            let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
+            self.cube.target_angle = target;
+        }
         self.cube.pending_switch = None;
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -511,7 +612,11 @@ impl App {
             return;
         }
         let cur = self.cube.selected.min(n - 1);
-        let next = ((cur as isize + delta).rem_euclid(n as isize)) as usize;
+        let next = if self.overview_style == OverviewStyle::Stack {
+            (cur as isize + delta).clamp(0, (n - 1) as isize) as usize
+        } else {
+            (cur as isize + delta).rem_euclid(n as isize) as usize
+        };
         self.cube_set_selected(next);
     }
 
@@ -654,6 +759,7 @@ impl App {
                 alpha: 1.0,
                 header_h: 0.0,
                 chrome: 0.0,
+                shape: [0.0; 4],
             });
         }
         let scale = st.scale_factor.clamp(0.75, 2.5);
@@ -685,8 +791,10 @@ impl App {
         self.cube.open = true;
         self.cube.transient_switch = false;
         self.cube.selected = idx;
-        let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
-        self.cube.target_angle = target;
+        if self.overview_style == OverviewStyle::Cube {
+            let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
+            self.cube.target_angle = target;
+        }
         self.cube.pending_switch = None;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = idx;
@@ -710,8 +818,15 @@ impl App {
             idx.min(n - 1)
         };
         self.cube.selected = selected;
-        let target = nearest_angle(cube_target_angle(selected, n), self.cube.angle);
-        self.cube.target_angle = target;
+        if self.overview_style == OverviewStyle::Cube {
+            let target = nearest_angle(cube_target_angle(selected, n), self.cube.angle);
+            self.cube.target_angle = target;
+        } else {
+            self.cube.stack_scroll = self
+                .cube
+                .stack_scroll
+                .clamp(-0.3, (n.saturating_sub(1)) as f32 + 0.3);
+        }
         self.cube.pending_switch = None;
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_cursor = selected;
@@ -759,6 +874,7 @@ impl App {
                     let idx = self.cube.selected;
                     self.cube_close_tab(idx);
                 }
+                "s" | "S" => self.toggle_overview_style(),
                 _ => {}
             },
             _ => {}
@@ -798,20 +914,31 @@ impl App {
                 if invert_x {
                     dx = -dx;
                 }
-                if invert_y {
-                    dy = -dy;
+                if self.overview_style == OverviewStyle::Stack {
+                    let w = win_size.0.max(1.0);
+                    let step = (w * 0.62 * 0.64).max(80.0);
+                    let max_scroll = self.tabs.len().saturating_sub(1) as f32;
+                    self.cube.stack_scroll =
+                        (self.cube.stack_scroll - dx / step).clamp(-0.30, max_scroll + 0.30);
+                    self.cube.stack_scroll_vel = 0.0;
+                    self.cube.selected =
+                        self.cube.stack_scroll.round().clamp(0.0, max_scroll) as usize;
+                } else {
+                    if invert_y {
+                        dy = -dy;
+                    }
+                    // Dragging left rotates clockwise, dragging right
+                    // counter-clockwise (invert via cube_invert_x).
+                    let angle = self.cube.angle + dx * 0.006;
+                    self.cube.angle = angle;
+                    self.cube.target_angle = angle;
+                    self.cube.angle_vel = 0.0;
+                    let pitch =
+                        (self.cube.pitch + dy * 0.005).clamp(-CUBE_PITCH_LIMIT, CUBE_PITCH_LIMIT);
+                    self.cube.pitch = pitch;
+                    self.cube.target_pitch = pitch;
+                    self.cube.pitch_vel = 0.0;
                 }
-                // Dragging left rotates clockwise, dragging right
-                // counter-clockwise (invert via cube_invert_x).
-                let angle = self.cube.angle + dx * 0.006;
-                self.cube.angle = angle;
-                self.cube.target_angle = angle;
-                self.cube.angle_vel = 0.0;
-                let pitch =
-                    (self.cube.pitch + dy * 0.005).clamp(-CUBE_PITCH_LIMIT, CUBE_PITCH_LIMIT);
-                self.cube.pitch = pitch;
-                self.cube.target_pitch = pitch;
-                self.cube.pitch_vel = 0.0;
             }
             need_redraw = true;
         } else {
@@ -819,16 +946,20 @@ impl App {
                 self.cube.hover_close,
                 self.cube.hover_face,
                 self.cube.hover_plus,
+                self.cube.hover_style,
             );
+            let hover_style = rect_contains(self.cube.style_rect, x, y);
             let mut hover_close = None;
-            for &(idx, rect) in &self.cube.close_rects {
-                if rect_contains(rect, x, y) {
-                    hover_close = Some(idx);
-                    break;
+            if !hover_style {
+                for &(idx, rect) in &self.cube.close_rects {
+                    if rect_contains(rect, x, y) {
+                        hover_close = Some(idx);
+                        break;
+                    }
                 }
             }
             let mut hover_face = None;
-            if hover_close.is_none() && !rect_contains(self.cube.plus_rect, x, y) {
+            if !hover_style && hover_close.is_none() && !rect_contains(self.cube.plus_rect, x, y) {
                 for hit in self.cube.face_hits.iter().rev() {
                     if point_in_quad([x, y], &hit.corners) {
                         hover_face = Some(hit.index);
@@ -840,17 +971,19 @@ impl App {
             self.cube.hover_close = hover_close;
             self.cube.hover_face = hover_face;
             self.cube.hover_plus = hover_plus;
+            self.cube.hover_style = hover_style;
             if prev
                 != (
                     self.cube.hover_close,
                     self.cube.hover_face,
                     self.cube.hover_plus,
+                    self.cube.hover_style,
                 )
             {
                 need_redraw = true;
             }
             if let Some(w) = &self.window {
-                let icon = if hover_close.is_some() || hover_plus {
+                let icon = if hover_close.is_some() || hover_plus || hover_style {
                     CursorIcon::Pointer
                 } else if hover_face.is_some() {
                     CursorIcon::Grab
@@ -885,6 +1018,10 @@ impl App {
         };
         match state {
             ElementState::Pressed => {
+                if rect_contains(self.cube.style_rect, x, y) {
+                    self.toggle_overview_style();
+                    return;
+                }
                 if let Some(&(idx, _)) = self
                     .cube
                     .close_rects
@@ -932,14 +1069,22 @@ impl App {
                 if drag.moved {
                     let n = self.tabs.len();
                     if n > 0 {
-                        let (step, _) = cube_prism(n);
-                        let raw = (CUBE_VIEW_TILT - self.cube.angle) / step;
-                        let idx = (raw.round() as isize).rem_euclid(n as isize) as usize;
-                        self.cube.selected = idx;
-                        self.cube.target_angle =
-                            nearest_angle(cube_target_angle(idx, n), self.cube.angle);
-                        self.cube.angle_vel = 0.0;
-                        self.cube.target_pitch = self.cube.pitch;
+                        if self.overview_style == OverviewStyle::Stack {
+                            let max_scroll = n.saturating_sub(1) as f32;
+                            let idx =
+                                self.cube.stack_scroll.round().clamp(0.0, max_scroll) as usize;
+                            self.cube.selected = idx;
+                            self.cube.stack_scroll_vel = 0.0;
+                        } else {
+                            let (step, _) = cube_prism(n);
+                            let raw = (CUBE_VIEW_TILT - self.cube.angle) / step;
+                            let idx = (raw.round() as isize).rem_euclid(n as isize) as usize;
+                            self.cube.selected = idx;
+                            self.cube.target_angle =
+                                nearest_angle(cube_target_angle(idx, n), self.cube.angle);
+                            self.cube.angle_vel = 0.0;
+                            self.cube.target_pitch = self.cube.pitch;
+                        }
                     }
                     if let Some(w) = &self.window {
                         w.set_cursor(CursorIcon::Grab);
@@ -963,11 +1108,16 @@ impl App {
             return false;
         }
         if delta_y.abs() > 0.001 {
-            let factor = (delta_y * 0.12).exp();
-            let z = (self.cube.zoom_target * factor).clamp(CUBE_ZOOM_MIN, CUBE_ZOOM_MAX);
-            self.cube.zoom_target = z;
-            if let Some(w) = &self.window {
-                w.request_redraw();
+            if self.overview_style == OverviewStyle::Stack {
+                let delta = if delta_y > 0.0 { -1 } else { 1 };
+                self.cube_select_step(delta);
+            } else {
+                let factor = (delta_y * 0.12).exp();
+                let z = (self.cube.zoom_target * factor).clamp(CUBE_ZOOM_MIN, CUBE_ZOOM_MAX);
+                self.cube.zoom_target = z;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
         }
         true
@@ -993,8 +1143,15 @@ impl App {
         let n = self.tabs.len();
         let idx = preferred.min(n - 1);
         self.cube.selected = idx;
-        let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
-        self.cube.target_angle = target;
+        if self.overview_style == OverviewStyle::Cube {
+            let target = nearest_angle(cube_target_angle(idx, n), self.cube.angle);
+            self.cube.target_angle = target;
+        } else {
+            self.cube.stack_scroll = self
+                .cube
+                .stack_scroll
+                .clamp(-0.3, (n.saturating_sub(1)) as f32 + 0.3);
+        }
         self.cube.pending_switch = None;
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -1009,6 +1166,20 @@ impl App {
             return;
         }
         let target_idx = target_idx.min(n - 1);
+        if self.overview_style == OverviewStyle::Stack {
+            let was_open = self.cube.open;
+            let id = self.tabs[target_idx];
+            self.activate_tab(id);
+            self.cube.selected = target_idx;
+            if was_open {
+                self.cube.pending_switch = None;
+                self.cube.last_tick = Instant::now();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         let cur = self.tab_index(self.active_tab).unwrap_or(0).min(n - 1);
         let was_open = self.cube.open;
         let base = if was_open {
@@ -1051,6 +1222,7 @@ impl App {
             self.cube.face_hits.clear();
             self.cube.close_rects.clear();
             self.cube.plus_rect = [0.0; 4];
+            self.cube.style_rect = [0.0; 4];
             return;
         }
         let anim = self.cube.anim.clamp(0.0, 1.0);
@@ -1058,6 +1230,7 @@ impl App {
             return;
         }
         frame.cube_blur = anim;
+        let style = self.overview_style;
 
         // Collect per-tab metadata before mutably borrowing the renderer.
         let tab_ids = self.tabs.clone();
@@ -1104,6 +1277,12 @@ impl App {
             return;
         }
         let scale = st.scale_factor.clamp(0.75, 2.5);
+
+        if style == OverviewStyle::Stack {
+            let cube = &mut self.cube;
+            draw_stack_overview(frame, cube, st, &tab_ids, &faces_data, anim, scale);
+            return;
+        }
 
         // Layout: hint line at the top, new-tab pill anchored near the bottom,
         // and the cube fitted inside the space in between.
@@ -1272,6 +1451,7 @@ impl App {
                 alpha,
                 header_h,
                 chrome: 1.0,
+                shape: [0.0; 4],
             });
             face_hits.push(CubeFaceHit {
                 index: f.idx,
@@ -1411,12 +1591,14 @@ impl App {
         let osd_y = (btn_y - 34.0 * scale).max(st.titlebar_h + 44.0 * scale);
         draw_workspace_badge(st, frame, &osd, w * 0.5, osd_y, scale, anim);
 
-        let hint_full = "←/→ 旋转 · 滚轮缩放 · 上下拖动倾斜 · Enter/点击切换 · × 删除标签 · 拖出窗口可撕下/移动到其他 rsko · Esc 关闭";
-        let hint_short = "←/→ 旋转 · 滚轮缩放 · 拖动倾斜 · Enter 切换 · × 删除 · Esc 关闭";
+        let style_reserved = draw_style_toggle(frame, st, cube, style, scale, anim);
+        let hint_limit = (w - 2.0 * (style_reserved + 6.0 * scale)).max(120.0 * scale);
+        let hint_full = "概览 · ←/→ 旋转 · 滚轮缩放 · 拖动倾斜 · Enter/点击切换 · × 删除 · 拖出撕下/移动 · S 样式 · Esc 关闭";
+        let hint_short = "概览 · ←/→ · 滚轮缩放 · 拖动 · Enter 切换 · × 删除 · S 样式 · Esc";
         let hint_candidates = [hint_full, hint_short];
         let mut hint = hint_full;
         for candidate in hint_candidates {
-            if ui_text_width(&st.font, candidate) <= w - 24.0 * scale {
+            if ui_text_width(&st.font, candidate) <= hint_limit {
                 hint = candidate;
                 break;
             }
@@ -1435,6 +1617,318 @@ impl App {
         );
         let _ = now;
     }
+}
+
+/// Top-right overview style toggle pill. Returns the reserved horizontal
+/// width so the top hint line can avoid overlapping it.
+fn draw_style_toggle(
+    frame: &mut Frame,
+    st: &mut State,
+    cube: &mut CubeState,
+    style: OverviewStyle,
+    scale: f32,
+    anim: f32,
+) -> f32 {
+    let (win_w, _) = st.renderer.size();
+    let w = win_w as f32;
+    let label = match style {
+        OverviewStyle::Stack => "概览样式：堆叠",
+        OverviewStyle::Cube => "概览样式：立方体",
+    };
+    let text_w = ui_text_width(&st.font, label);
+    let h = 24.0 * scale;
+    let bw = text_w + 20.0 * scale;
+    let x = (w - bw - 12.0 * scale).max(4.0 * scale);
+    let y = st.titlebar_h + 10.0 * scale;
+    cube.style_rect = [x, y, bw, h];
+    let hovered = cube.hover_style;
+    let theme = st.term.theme.clone();
+    frame.cube_ui.push(UiInstance::rounded(
+        x,
+        y,
+        bw,
+        h,
+        h * 0.5,
+        lin_rgba(if hovered { 0x3b4354 } else { 0x20242c }, 0.88 * anim),
+    ));
+    frame.cube_ui.push(UiInstance::border(
+        x,
+        y,
+        bw,
+        h,
+        h * 0.5,
+        1.0 * scale,
+        lin_rgba(if hovered { 0xcfd3da } else { 0x5d6675 }, 0.85 * anim),
+    ));
+    let baseline = y + (h - st.font.cell_h) * 0.5 + st.font.baseline;
+    st.renderer.push_ui_text(
+        &mut st.font,
+        &mut frame.cube_glyphs,
+        x + (bw - text_w) * 0.5,
+        baseline,
+        label,
+        lin_rgba(theme.foreground, 0.90 * anim),
+        false,
+        false,
+    );
+    bw + 16.0 * scale
+}
+
+/// iOS-style stacked tab overview: live rounded preview cards in a
+/// horizontal overlapping carousel with perspective scaling.
+fn draw_stack_overview(
+    frame: &mut Frame,
+    cube: &mut CubeState,
+    st: &mut State,
+    tab_ids: &[u64],
+    faces_data: &[FaceData],
+    anim: f32,
+    scale: f32,
+) {
+    let n = tab_ids.len();
+    if n == 0 {
+        return;
+    }
+    let (win_w, win_h) = st.renderer.size();
+    let w = win_w as f32;
+    let h = win_h as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    let hint_y = st.titlebar_h + 16.0 * scale;
+    let top_margin = hint_y + st.font.cell_h + 10.0 * scale;
+    let btn_label = format!("+ 新建标签页 ({})", n);
+    let btn_h = (34.0 * scale).min((h - 8.0 * scale).max(18.0));
+    let btn_margin_y = (10.0 * scale).min(h * 0.03).max(4.0);
+    let btn_y = (h - btn_h - btn_margin_y).max(btn_margin_y);
+    let osd_y = (btn_y - 26.0 * scale - 8.0 * scale).max(top_margin + 40.0 * scale);
+    let card_top = top_margin + 30.0 * scale;
+    let card_bottom = (osd_y - 10.0 * scale).max(card_top + 40.0 * scale);
+    let avail_h = (card_bottom - card_top).max(40.0);
+    let card_frac = ((avail_h * 0.94) / h).clamp(0.18, 0.62);
+    let card_w = card_frac * w;
+    let card_h = card_frac * h;
+    let cx = w * 0.5;
+    let cy = card_top + avail_h * 0.5;
+
+    let scroll = cube.stack_scroll;
+    let mut items: Vec<(usize, f32, f32, f32, f32, f32, f32)> = Vec::new();
+    for i in 0..n {
+        let d = i as f32 - scroll;
+        let ad = d.abs();
+        if ad > 3.4 {
+            continue;
+        }
+        let depth_scale = 1.0 / (1.0 + 0.18 * ad);
+        let spread = if ad <= 1.0 {
+            0.64 * ad
+        } else {
+            0.64 * ad - 0.08 * ad * (ad - 1.0).min(2.0)
+        };
+        let offset = spread * card_w * d.signum();
+        let pop = 0.88 + 0.12 * anim;
+        let sc = depth_scale * pop;
+        let cw = card_w * sc;
+        let ch = card_h * sc;
+        let x = cx + offset;
+        let y = cy + ad.min(2.0) * 7.0 * scale;
+        items.push((i, d, x, y, cw, ch, sc));
+    }
+    items.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Soft card shadows underneath the whole stack.
+    for &(i, d, x, y, cw, ch, sc) in &items {
+        let ad = d.abs();
+        let depth_alpha = (1.0 - 0.12 * ad.min(2.0)).clamp(0.6, 1.0);
+        let dragged = cube
+            .drag
+            .as_ref()
+            .is_some_and(|dr| dr.dragging_tab && dr.face == Some(i));
+        let a = if dragged {
+            0.18 * anim
+        } else {
+            0.46 * anim * depth_alpha
+        };
+        let radius = 16.0 * scale * sc;
+        frame.cube_ui_bg.push(UiInstance::glow(
+            x - cw * 0.5,
+            y - ch * 0.5 + 10.0 * scale * sc,
+            cw,
+            ch,
+            radius,
+            lin_rgba(0x000000, a),
+            (24.0 * scale * sc).max(6.0),
+        ));
+    }
+
+    let mut face_hits: Vec<CubeFaceHit> = Vec::new();
+    let mut close_rects: Vec<(usize, [f32; 4])> = Vec::new();
+    for &(i, d, x, y, cw, ch, sc) in &items {
+        let ad = d.abs();
+        let data = &faces_data[i];
+        let selected = i == cube.selected;
+        let dragged = cube
+            .drag
+            .as_ref()
+            .is_some_and(|dr| dr.dragging_tab && dr.face == Some(i));
+        let shade = if dragged {
+            0.40
+        } else if selected {
+            1.0
+        } else {
+            1.0 - 0.08 * (ad.min(2.0) / 2.0)
+        };
+        let tint = [[shade, shade * 0.998, shade * 0.99, 1.0]; 4];
+        let depth_alpha = (1.0 - 0.10 * ad.min(2.0)).clamp(0.65, 1.0);
+        let alpha = anim * depth_alpha * if dragged { 0.72 } else { 1.0 };
+        let x0 = x - cw * 0.5;
+        let y0 = y - ch * 0.5;
+        let x1 = x + cw * 0.5;
+        let y1 = y + ch * 0.5;
+        let ndc = |sx: f32, sy: f32| [2.0 * sx / w - 1.0, 1.0 - 2.0 * sy / h, 0.0, 1.0];
+        let clip = [ndc(x0, y0), ndc(x1, y0), ndc(x1, y1), ndc(x0, y1)];
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let radius_px = (16.0 * scale * sc).max(3.0);
+        frame.cube_faces.push(CubeFaceDraw {
+            key: tab_ids[i],
+            clip,
+            tint,
+            selected: if selected { 1.0 } else { 0.0 },
+            alpha,
+            header_h: 0.0,
+            chrome: 0.0,
+            shape: [radius_px, cw.max(1.0), ch.max(1.0), scale * sc],
+        });
+        face_hits.push(CubeFaceHit { index: i, corners });
+
+        // Card title pill above the card (truncated to card width).
+        if !dragged && ad < 2.7 {
+            let pill_y = y0 - 30.0 * scale;
+            let max_cells = ((cw * 0.84) / st.font.cell_w.max(1.0)).floor() as usize;
+            if max_cells >= 4 && pill_y > st.titlebar_h + 8.0 * scale {
+                let prefix = if data.active { "● " } else { "" };
+                let title = truncate_cells(&format!("{prefix}{}", data.title), max_cells);
+                if !title.is_empty() {
+                    draw_workspace_badge(
+                        st,
+                        frame,
+                        &title,
+                        x,
+                        pill_y,
+                        scale,
+                        anim * depth_alpha * 0.95,
+                    );
+                }
+            }
+        }
+
+        // Close button only on the selected card (avoids side-card buttons
+        // floating over the centre card in the shared UI pass).
+        if selected && !dragged && cw > 64.0 * scale && ch > 48.0 * scale {
+            let bsz = (10.5 * scale * sc.sqrt()).max(7.0);
+            let pad = (13.0 * scale * sc).max(8.0);
+            let bx = x1 - pad - bsz;
+            let by = y0 + pad + bsz;
+            let hovered = cube.hover_close == Some(i);
+            let bcol = if hovered {
+                lin_rgba(0xe06c75, 0.98 * anim)
+            } else {
+                lin_rgba(0x000000, 0.44 * anim)
+            };
+            frame.cube_ui.push(UiInstance::rounded(
+                bx - bsz,
+                by - bsz,
+                bsz * 2.0,
+                bsz * 2.0,
+                bsz * 0.5,
+                bcol,
+            ));
+            close_rects.push((i, [bx - bsz * 1.2, by - bsz * 1.2, bsz * 2.4, bsz * 2.4]));
+            let xw = ui_text_width(&st.font, "×");
+            let xbase = by - st.font.cell_h * 0.5 + st.font.baseline;
+            st.renderer.push_ui_text(
+                &mut st.font,
+                &mut frame.cube_glyphs,
+                bx - xw * 0.5,
+                xbase,
+                "×",
+                lin_rgba(0xffffff, 0.95 * anim),
+                false,
+                false,
+            );
+        }
+    }
+    cube.face_hits = face_hits;
+    cube.close_rects = close_rects;
+
+    // Plus button, workspace OSD, hint, style toggle.
+    let btn_w =
+        (ui_text_width(&st.font, &btn_label) + 34.0 * scale).min((w - 16.0 * scale).max(40.0));
+    let btn_x = (w - btn_w) * 0.5;
+    cube.plus_rect = [btn_x, btn_y, btn_w, btn_h];
+    let hovered = cube.hover_plus;
+    frame.cube_ui.push(UiInstance::rounded(
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        btn_h * 0.5,
+        lin_rgba(if hovered { 0x3b4354 } else { 0x323842 }, 0.96 * anim),
+    ));
+    frame.cube_ui.push(UiInstance::border(
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        btn_h * 0.5,
+        1.2 * scale,
+        lin_rgba(if hovered { 0xcfd3da } else { 0x767d8b }, 0.95 * anim),
+    ));
+    let label_w = ui_text_width(&st.font, &btn_label);
+    let label_baseline = btn_y + (btn_h - st.font.cell_h) * 0.5 + st.font.baseline;
+    st.renderer.push_ui_text(
+        &mut st.font,
+        &mut frame.cube_glyphs,
+        btn_x + (btn_w - label_w) * 0.5,
+        label_baseline,
+        &btn_label,
+        lin_rgba(0xdcdfe4, 0.98 * anim),
+        false,
+        false,
+    );
+
+    let shown_idx = cube.selected.min(n.saturating_sub(1));
+    let osd = format!("工作区 {} / {}", shown_idx + 1, n);
+    draw_workspace_badge(st, frame, &osd, w * 0.5, osd_y, scale, anim);
+
+    let style_reserved = draw_style_toggle(frame, st, cube, OverviewStyle::Stack, scale, anim);
+    let hint_limit = (w - 2.0 * (style_reserved + 6.0 * scale)).max(120.0 * scale);
+    let hint_full = "概览 · ←/→/滚轮切换 · 拖动浏览 · Enter/点击切换 · × 删除 · 拖出撕下/移动 · S 样式 · Esc 关闭";
+    let hint_short = "概览 · ←/→ 切换 · 拖动浏览 · Enter 打开 · × 删除 · S 样式 · Esc";
+    let mut hint = hint_full;
+    for candidate in [hint_full, hint_short] {
+        if ui_text_width(&st.font, candidate) <= hint_limit {
+            hint = candidate;
+            break;
+        }
+    }
+    let hint_w = ui_text_width(&st.font, hint);
+    let hint_baseline = hint_y + st.font.baseline;
+    st.renderer.push_ui_text(
+        &mut st.font,
+        &mut frame.cube_glyphs,
+        (w - hint_w) * 0.5,
+        hint_baseline,
+        hint,
+        lin_rgba(0xdcdfe4, 0.72 * anim),
+        false,
+        false,
+    );
 }
 
 /// Draw a compact centered workspace-number OSD pill on top of the cube /
