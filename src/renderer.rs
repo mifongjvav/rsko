@@ -305,8 +305,12 @@ pub struct Frame {
     pub cube_ui: Vec<UiInstance>,
     /// Cube labels/hints drawn above faces.
     pub cube_glyphs: Vec<GlyphInstance>,
-    /// Apply FXAA to the final scene target (cube / tab-content rotation).
+    /// Apply anti-aliasing to the final scene target (cube / tab-content rotation).
     pub anti_alias: bool,
+    /// Use temporal accumulation (TAA) instead of FXAA (settled cube frames).
+    pub taa: bool,
+    /// Discard previous TAA history before resolving this frame.
+    pub taa_reset: bool,
 }
 
 // -------------------------------------------------------------------------
@@ -647,6 +651,9 @@ pub struct Renderer {
     preview_blit_pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
     fxaa_layout: wgpu::BindGroupLayout,
+    taa_pipeline: wgpu::RenderPipeline,
+    taa_layout: wgpu::BindGroupLayout,
+    taa_params_buffer: wgpu::Buffer,
     cube_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     blur_layout: wgpu::BindGroupLayout,
@@ -667,6 +674,10 @@ pub struct Renderer {
     blit_aa_bind_group: wgpu::BindGroup,
     preview_blit_bind_group: wgpu::BindGroup,
     fxaa_bind_group: wgpu::BindGroup,
+    taa_bind_group: wgpu::BindGroup,
+    taa_history_texture: Option<wgpu::Texture>,
+    taa_history_view: Option<wgpu::TextureView>,
+    taa_history_valid: bool,
     blur_temp_texture: Option<wgpu::Texture>,
     blur_temp_view: Option<wgpu::TextureView>,
     blur_h_bind: Option<wgpu::BindGroup>,
@@ -1275,6 +1286,101 @@ impl Renderer {
             cache: None,
         });
 
+        let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsko taa shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/taa.wgsl").into()),
+        });
+        let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rsko taa layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let taa_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rsko taa pipeline layout"),
+            bind_group_layouts: &[&taa_layout],
+            push_constant_ranges: &[],
+        });
+        let taa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rsko taa pipeline"),
+            layout: Some(&taa_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &taa_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &taa_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let taa_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rsko taa params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rsko blur shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/blur.wgsl").into()),
@@ -1514,6 +1620,9 @@ impl Renderer {
             preview_blit_pipeline,
             fxaa_pipeline,
             fxaa_layout,
+            taa_pipeline,
+            taa_layout,
+            taa_params_buffer,
             cube_pipeline,
             blur_pipeline,
             blur_layout,
@@ -1531,6 +1640,10 @@ impl Renderer {
             blit_aa_bind_group: atlas_bind_group.clone(), // replaced immediately below
             preview_blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
             fxaa_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            taa_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            taa_history_texture: None,
+            taa_history_view: None,
+            taa_history_valid: false,
             blur_temp_texture: None,
             blur_temp_view: None,
             blur_h_bind: None,
@@ -1643,7 +1756,9 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SCENE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let temp_view = temp.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1715,6 +1830,50 @@ impl Renderer {
                 },
             ],
         });
+        let taa_history = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rsko taa history"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let taa_history_view = taa_history.create_view(&wgpu::TextureViewDescriptor::default());
+        self.taa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko taa bind group"),
+            layout: &self.taa_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&taa_history_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.screen_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.taa_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.taa_history_texture = Some(taa_history);
+        self.taa_history_view = Some(taa_history_view);
+        self.taa_history_valid = false;
         self.blur_temp_texture = Some(temp);
         self.blur_temp_view = Some(temp_view);
         self.blur_h_bind = Some(h_bind);
@@ -3055,26 +3214,91 @@ impl Renderer {
         }
 
         if frame.anti_alias {
-            if let Some(temp_view) = self.blur_temp_view.as_ref() {
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("rsko fxaa pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: temp_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rp.set_pipeline(&self.fxaa_pipeline);
-                rp.set_bind_group(0, &self.fxaa_bind_group, &[]);
-                rp.draw(0..3, 0..1);
+            if frame.taa {
+                if let Some(temp_view) = self.blur_temp_view.as_ref() {
+                    let valid = self.taa_history_valid && !frame.taa_reset;
+                    let blend = if valid { 0.16f32 } else { 1.0f32 };
+                    self.queue.write_buffer(
+                        &self.taa_params_buffer,
+                        0,
+                        bytemuck::cast_slice(&[
+                            blend,
+                            if valid { 1.0f32 } else { 0.0f32 },
+                            0.0,
+                            0.0,
+                        ]),
+                    );
+                    {
+                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("rsko taa pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: temp_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rp.set_pipeline(&self.taa_pipeline);
+                        rp.set_bind_group(0, &self.taa_bind_group, &[]);
+                        rp.draw(0..3, 0..1);
+                    }
+                    if let (Some(history), Some(temp_tex)) = (
+                        self.taa_history_texture.as_ref(),
+                        self.blur_temp_texture.as_ref(),
+                    ) {
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: temp_tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: history,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: self.size.0,
+                                height: self.size.1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                    self.taa_history_valid = true;
+                }
+            } else {
+                if let Some(temp_view) = self.blur_temp_view.as_ref() {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rsko fxaa pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: temp_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rp.set_pipeline(&self.fxaa_pipeline);
+                    rp.set_bind_group(0, &self.fxaa_bind_group, &[]);
+                    rp.draw(0..3, 0..1);
+                }
+                self.taa_history_valid = false;
             }
+        } else if !preview {
+            self.taa_history_valid = false;
         }
 
         {
@@ -3137,6 +3361,7 @@ mod tests {
             ("blur.wgsl", include_str!("../shaders/blur.wgsl")),
             ("cube.wgsl", include_str!("../shaders/cube.wgsl")),
             ("fxaa.wgsl", include_str!("../shaders/fxaa.wgsl")),
+            ("taa.wgsl", include_str!("../shaders/taa.wgsl")),
             ("ui.wgsl", include_str!("../shaders/ui.wgsl")),
             ("glyph.wgsl", include_str!("../shaders/glyph.wgsl")),
             ("cursor.wgsl", include_str!("../shaders/cursor.wgsl")),

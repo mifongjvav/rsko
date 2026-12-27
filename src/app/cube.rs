@@ -170,10 +170,22 @@ struct CubeView {
     cam_d: f32,
     hh: f32,
     d: f32,
+    /// Subpixel projection jitter for TAA (pixels, applied only to face clip
+    /// positions so 2D UI/buttons and hit testing stay perfectly stable).
+    jitter: [f32; 2],
 }
 
 impl CubeView {
-    fn new(w: f32, h: f32, cx: f32, cy: f32, fit_scale: f32, zoom: f32, count: usize) -> Self {
+    fn new(
+        w: f32,
+        h: f32,
+        cx: f32,
+        cy: f32,
+        fit_scale: f32,
+        zoom: f32,
+        count: usize,
+        jitter: [f32; 2],
+    ) -> Self {
         let (_, apothem) = cube_prism(count);
         let tan_half = (CUBE_FOV_DEG * 0.5).to_radians().tan();
         let focal = (h * 0.5) / tan_half;
@@ -194,6 +206,7 @@ impl CubeView {
             cam_d,
             hh,
             d: apothem,
+            jitter,
         }
     }
 
@@ -215,6 +228,7 @@ impl CubeView {
             cam_d: d + t_over,
             hh,
             d,
+            jitter: [0.0, 0.0],
         }
     }
 
@@ -239,8 +253,27 @@ impl CubeView {
         let (p, depth) = self.project(a, pitch, lx, ly);
         let ndc_x = 2.0 * p[0] / self.w.max(1.0) - 1.0;
         let ndc_y = 1.0 - 2.0 * p[1] / self.h.max(1.0);
-        [ndc_x * depth, ndc_y * depth, 0.0, depth]
+        let jx = 2.0 * self.jitter[0] / self.w.max(1.0);
+        let jy = -2.0 * self.jitter[1] / self.h.max(1.0);
+        [(ndc_x + jx) * depth, (ndc_y + jy) * depth, 0.0, depth]
     }
+}
+
+fn halton(mut index: u32, base: u32) -> f32 {
+    let mut f = 1.0f32;
+    let mut r = 0.0f32;
+    while index > 0 {
+        f /= base as f32;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
+}
+
+/// Halton (2,3) subpixel jitter in pixels centered around zero.
+pub(super) fn taa_jitter(index: u32) -> [f32; 2] {
+    let i = index + 1;
+    [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
 }
 
 fn ease_in_out_cubic(t: f32) -> f32 {
@@ -313,7 +346,7 @@ pub struct TabRotate {
 const TAB_ROTATE_SECS: f32 = 0.26;
 
 impl App {
-    pub(super) fn cube_animating(&self) -> bool {
+    pub(super) fn cube_motion_animating(&self) -> bool {
         if self.cube.drag.is_some() || self.cube.pending_switch.is_some() {
             return true;
         }
@@ -324,6 +357,10 @@ impl App {
             || (self.cube.pitch - self.cube.target_pitch).abs() > 0.0008
             || self.cube.pitch_vel.abs() > 0.01
             || (self.cube.zoom - self.cube.zoom_target).abs() > 0.0008
+    }
+
+    pub(super) fn cube_animating(&self) -> bool {
+        self.cube_motion_animating() || self.taa_frames_left > 0
     }
 
     pub(super) fn update_cube(&mut self, now: Instant) {
@@ -552,6 +589,7 @@ impl App {
         let workspace_no = self.tab_index(to).map(|i| i + 1).unwrap_or(1);
         let workspace_total = self.tabs.len();
         let cfg = self.config.clone();
+        self.taa_reset_pending = false;
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -1002,7 +1040,13 @@ impl App {
         }
     }
 
-    pub(super) fn draw_cube_overlay(&mut self, frame: &mut Frame, cfg: &Config, now: Instant) {
+    pub(super) fn draw_cube_overlay(
+        &mut self,
+        frame: &mut Frame,
+        cfg: &Config,
+        now: Instant,
+        jitter: [f32; 2],
+    ) {
         if self.cube.anim <= 0.001 && !self.cube.open {
             self.cube.face_hits.clear();
             self.cube.close_rects.clear();
@@ -1075,7 +1119,7 @@ impl App {
         let cx = w * 0.5;
         let cy = top_margin + avail_h * 0.5;
         let zoom = self.cube.zoom;
-        let view = CubeView::new(w, h, cx, cy, fit_scale, zoom, n);
+        let view = CubeView::new(w, h, cx, cy, fit_scale, zoom, n, jitter);
         let hh = view.hh;
         let d = view.d;
         // Front-face size fraction (at yaw 0) used for shadow sizing.
@@ -1476,7 +1520,7 @@ mod tests {
         // Front face projected without yaw/pitch must have the same width and
         // height proportions as the terminal window (no vertical squashing).
         let (w, h) = (954.0f32, 1030.0f32);
-        let view = CubeView::new(w, h, w * 0.5, h * 0.5, 0.8, 1.0, 4);
+        let view = CubeView::new(w, h, w * 0.5, h * 0.5, 0.8, 1.0, 4, [0.0, 0.0]);
         let p = |lx, ly| view.project(0.0, 0.0, lx, ly).0;
         let tl = p(-1.0, -view.hh);
         let tr = p(1.0, -view.hh);
@@ -1499,7 +1543,7 @@ mod tests {
     #[test]
     fn cube_clip_matches_projection() {
         let (w, h) = (800.0f32, 600.0f32);
-        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 1.0, 5);
+        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 1.0, 5, [0.0, 0.0]);
         for (lx, ly) in [(-1.0, -view.hh), (1.0, view.hh)] {
             let (p, depth) = view.project(0.8, 0.2, lx, ly);
             let clip = view.clip(0.8, 0.2, lx, ly);
@@ -1515,7 +1559,7 @@ mod tests {
     fn cube_back_faces_are_facing_away() {
         let (w, h) = (800.0f32, 600.0f32);
         let (step, _) = cube_prism(4);
-        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 1.0, 4);
+        let view = CubeView::new(w, h, 400.0, 300.0, 0.7, 1.0, 4, [0.0, 0.0]);
         let (_, cp) = 0.26f32.sin_cos();
         let facing = |i: usize| {
             let a = i as f32 * step;

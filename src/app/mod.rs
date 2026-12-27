@@ -616,6 +616,11 @@ pub struct App {
     pub preview_cursor: usize,
     /// Tabs whose preview content changed since the last preview render.
     pub preview_dirty: HashSet<u64>,
+    /// Remaining jittered TAA frames to render after cube motion settles.
+    pub taa_frames_left: u32,
+    pub taa_frame: u32,
+    pub taa_was_moving: bool,
+    pub taa_reset_pending: bool,
     /// Deferred resize of inactive tabs while the window is being resized.
     pub inactive_resize_due: Option<Instant>,
     /// Remaining inactive tab ids to resize incrementally after a resize.
@@ -663,6 +668,10 @@ impl App {
             last_preview_update: Instant::now() - Duration::from_secs(10),
             preview_cursor: 0,
             preview_dirty: HashSet::new(),
+            taa_frames_left: 0,
+            taa_frame: 0,
+            taa_was_moving: false,
+            taa_reset_pending: false,
             inactive_resize_due: None,
             inactive_resize_queue: Vec::new(),
             tab_rotate: None,

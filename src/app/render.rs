@@ -722,13 +722,51 @@ impl App {
             }
             self.preview_dirty.clear();
         }
+        let mut taa_active = false;
+        let mut taa_reset_now = false;
+        let mut cube_jitter = [0.0f32; 2];
+        if cube_visible {
+            if self.cube_motion_animating() {
+                if !self.taa_was_moving {
+                    self.taa_frame = 0;
+                }
+                self.taa_was_moving = true;
+                self.taa_frames_left = 8;
+                self.taa_reset_pending = false;
+            } else {
+                if self.taa_was_moving {
+                    self.taa_was_moving = false;
+                    self.taa_frame = 0;
+                    self.taa_frames_left = 8;
+                }
+                if self.taa_reset_pending {
+                    self.taa_reset_pending = false;
+                    self.taa_frame = 0;
+                    self.taa_frames_left = 8;
+                    taa_reset_now = true;
+                }
+                taa_active = true;
+                cube_jitter = super::cube::taa_jitter(self.taa_frame);
+                self.taa_frame = (self.taa_frame + 1) % 32;
+                if self.taa_frames_left > 0 {
+                    self.taa_frames_left -= 1;
+                }
+            }
+        } else {
+            self.taa_was_moving = false;
+            self.taa_frames_left = 0;
+            self.taa_frame = 0;
+            self.taa_reset_pending = false;
+        }
         let Some(mut frame) = self.build_frame(true) else {
             return;
         };
         if cube_visible {
             frame.anti_alias = true;
+            frame.taa = taa_active;
+            frame.taa_reset = taa_reset_now;
             let cfg = self.config.clone();
-            self.draw_cube_overlay(&mut frame, &cfg, now);
+            self.draw_cube_overlay(&mut frame, &cfg, now, cube_jitter);
         }
         let mut continue_animating = false;
         if let Some(st) = self.state.as_mut() {
@@ -852,6 +890,8 @@ impl App {
             if let Some(st) = self.state.as_mut() {
                 if let Err(e) = st.renderer.render_preview(id, frame) {
                     log::error!("render preview failed for tab {id}: {e:#}");
+                } else if self.cube.open {
+                    self.taa_reset_pending = true;
                 }
             }
         }
