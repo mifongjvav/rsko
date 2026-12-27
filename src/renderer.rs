@@ -237,7 +237,9 @@ const CURSOR_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct CubeVertex {
-    pub pos: [f32; 2],
+    /// Homogeneous clip-space position (xy already multiplied by w); the
+    /// rasterizer divides by w which also gives perspective-correct UVs.
+    pub clip: [f32; 4],
     pub uv: [f32; 2],
     pub tint: [f32; 4],
     pub accent: [f32; 4],
@@ -248,8 +250,8 @@ pub struct CubeVertex {
 pub struct CubeFaceDraw {
     /// Live preview texture key (tab id).
     pub key: u64,
-    /// Screen-space quad corners: TL, TR, BR, BL.
-    pub corners: [[f32; 2]; 4],
+    /// Homogeneous clip-space quad corners: TL, TR, BR, BL.
+    pub clip: [[f32; 4]; 4],
     /// Per-corner lighting tint (linear RGB multiplier; alpha = 1).
     pub tint: [[f32; 4]; 4],
     /// Accent (linear RGB + alpha).
@@ -637,6 +639,7 @@ pub struct Renderer {
     cursor_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    preview_blit_pipeline: wgpu::RenderPipeline,
     cube_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     blur_layout: wgpu::BindGroupLayout,
@@ -648,11 +651,13 @@ pub struct Renderer {
     screen_bind_group: wgpu::BindGroup,
     atlas_layout: wgpu::BindGroupLayout,
     blit_params_buffer: wgpu::Buffer,
+    preview_blit_params_buffer: wgpu::Buffer,
     blit_layout: wgpu::BindGroupLayout,
 
     // Scene target (recreated on resize)
     scene_view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
+    preview_blit_bind_group: wgpu::BindGroup,
     blur_temp_texture: Option<wgpu::Texture>,
     blur_temp_view: Option<wgpu::TextureView>,
     blur_h_bind: Option<wgpu::BindGroup>,
@@ -1130,6 +1135,36 @@ impl Renderer {
             cache: None,
         });
 
+        let preview_blit_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("rsko preview blit pipeline"),
+                layout: Some(&blit_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            });
+
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rsko blur shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/blur.wgsl").into()),
@@ -1225,7 +1260,7 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cube.wgsl").into()),
         });
         let cube_attrs = wgpu::vertex_attr_array![
-            0 => Float32x2,
+            0 => Float32x4,
             1 => Float32x2,
             2 => Float32x4,
             3 => Float32x4,
@@ -1303,6 +1338,13 @@ impl Renderer {
             ]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        // Linear straight-alpha blit parameters for offscreen tab previews.
+        let preview_blit_params_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rsko preview blit params"),
+                contents: bytemuck::cast_slice(&[width as f32, height as f32, 0.0f32, 0.0f32]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
 
         // ---- Glyph atlas ------------------------------------------------
         let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1368,6 +1410,7 @@ impl Renderer {
             cursor_pipeline,
             image_pipeline,
             blit_pipeline,
+            preview_blit_pipeline,
             cube_pipeline,
             blur_pipeline,
             blur_layout,
@@ -1378,9 +1421,11 @@ impl Renderer {
             screen_bind_group,
             atlas_layout,
             blit_params_buffer,
+            preview_blit_params_buffer,
             blit_layout,
             scene_view: atlas_view.clone(), // replaced immediately below
             blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            preview_blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
             blur_temp_texture: None,
             blur_temp_view: None,
             blur_h_bind: None,
@@ -1464,6 +1509,20 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: self.blit_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.preview_blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko preview blit bind group"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.preview_blit_params_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -1562,6 +1621,11 @@ impl Renderer {
                 if self.encode_srgb { 1.0f32 } else { 0.0 },
                 if self.transparent { 1.0f32 } else { 0.0 },
             ]),
+        );
+        self.queue.write_buffer(
+            &self.preview_blit_params_buffer,
+            0,
+            bytemuck::cast_slice(&[width as f32, height as f32, 0.0f32, 0.0f32]),
         );
         self.recreate_scene_target();
     }
@@ -2423,7 +2487,7 @@ impl Renderer {
         let surface_view = surface_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.render_frame_to_view(frame, &surface_view)?;
+        self.render_frame_to_view(frame, &surface_view, false)?;
         surface_frame.present();
         Ok(true)
     }
@@ -2450,7 +2514,7 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.config.format,
+                format: SCENE_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -2481,15 +2545,29 @@ impl Renderer {
             );
         }
         let target = self.preview_targets.remove(&key).unwrap();
-        let result = self.render_frame_to_view(frame, &target.view);
+        let result = self.render_frame_to_view(frame, &target.view, true);
         self.preview_targets.insert(key, target);
         result
+    }
+
+    /// Drop cached tab preview textures whose tab no longer exists.
+    pub fn retain_previews(&mut self, keys: &[u64]) {
+        self.preview_targets.retain(|k, _| keys.contains(k));
+    }
+
+    pub fn clear_previews(&mut self) {
+        self.preview_targets.clear();
+    }
+
+    pub fn has_previews(&self, keys: &[u64]) -> bool {
+        keys.iter().all(|k| self.preview_targets.contains_key(k))
     }
 
     fn render_frame_to_view(
         &mut self,
         frame: Frame,
         target_view: &wgpu::TextureView,
+        preview: bool,
     ) -> Result<()> {
         self.buf_ui_full
             .write(&self.device, &self.queue, &frame.ui_full);
@@ -2528,7 +2606,7 @@ impl Renderer {
                 let mut tint = face.tint[idx];
                 tint[3] = 1.0;
                 cube_verts.push(CubeVertex {
-                    pos: face.corners[idx],
+                    clip: face.clip[idx],
                     uv,
                     tint,
                     accent,
@@ -2853,8 +2931,13 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.blit_pipeline);
-            rp.set_bind_group(0, &self.blit_bind_group, &[]);
+            if preview {
+                rp.set_pipeline(&self.preview_blit_pipeline);
+                rp.set_bind_group(0, &self.preview_blit_bind_group, &[]);
+            } else {
+                rp.set_pipeline(&self.blit_pipeline);
+                rp.set_bind_group(0, &self.blit_bind_group, &[]);
+            }
             rp.draw(0..3, 0..1);
         }
 
@@ -2874,4 +2957,34 @@ pub fn lin_rgba(rgb: u32, alpha: f32) -> [f32; 4] {
 #[inline]
 pub fn premul(c: [f32; 4]) -> [f32; 4] {
     [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn builtin_wgsl_shaders_validate() {
+        for (name, src) in [
+            ("blit.wgsl", include_str!("../shaders/blit.wgsl")),
+            ("blur.wgsl", include_str!("../shaders/blur.wgsl")),
+            ("cube.wgsl", include_str!("../shaders/cube.wgsl")),
+            ("ui.wgsl", include_str!("../shaders/ui.wgsl")),
+            ("glyph.wgsl", include_str!("../shaders/glyph.wgsl")),
+            ("cursor.wgsl", include_str!("../shaders/cursor.wgsl")),
+            ("image.wgsl", include_str!("../shaders/image.wgsl")),
+            (
+                "shader_quad.wgsl",
+                include_str!("../shaders/shader_quad.wgsl"),
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} parse failed: {e:?}"));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} validation failed: {e:?}"));
+        }
+    }
 }

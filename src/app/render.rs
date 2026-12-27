@@ -682,14 +682,23 @@ impl App {
             st.last_text_blink_fast = st.text_blink_phase(now, true);
         }
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
-        if cube_visible
-            && now
+        if cube_visible {
+            let due = now
                 .saturating_duration_since(self.last_preview_update)
                 .as_millis()
-                >= 80
-        {
-            self.last_preview_update = now;
-            self.render_tab_previews(now);
+                >= 80;
+            let missing = self
+                .state
+                .as_ref()
+                .map(|st| !st.renderer.has_previews(&self.tabs))
+                .unwrap_or(false);
+            if due || missing {
+                self.last_preview_update = now;
+                self.render_tab_previews(now);
+            }
+        } else if let Some(st) = self.state.as_mut() {
+            // Preview textures are only needed while the cube is visible.
+            st.renderer.clear_previews();
         }
         let Some(mut frame) = self.build_frame() else {
             return;
@@ -743,6 +752,9 @@ impl App {
     /// duration of building their frame.
     pub(super) fn render_tab_previews(&mut self, now: Instant) {
         let ids = self.tabs.clone();
+        if let Some(st) = self.state.as_mut() {
+            st.renderer.retain_previews(&ids);
+        }
         let active = self.active_tab;
         for id in ids {
             let frame = if id == active {

@@ -13,7 +13,7 @@
 ## 构建与测试
 
 - 用户日常使用 Linux。**不要在本机交叉编译 Windows 版**（除非用户明确要求调试 Windows/Wine）；Windows EXE 由 GitHub Actions 在 push 到 `main` 或手动运行 Release workflow 时编译（`.github/workflows/build.yml` 使用 llvm-mingw 20261215 + `windres` 嵌图标）。
-- 单元测试：`cargo test`（当前 91 项全部通过）。
+- 单元测试：`cargo test`（当前 95 项全部通过）。
 - Linux release ELF：`cargo build --release` → `target/release/rsko`。
 - **构建产物检查**：改完代码后重新构建 Linux ELF（`target/release/rsko`），确保比源码新。`cargo fmt` 会更新源文件时间戳；如果先构建后格式化，必须再构建一次。
 - 其它调试：
@@ -30,7 +30,7 @@
 - `src/app/cursor.rs` / `fade.rs` / `vfx.rs`：Neovide 风格光标弹簧/拖尾/粒子、新文本淡入。
 - `src/app/clipboard.rs`：Linux 用 wl-copy/wl-paste（xclip/xsel 回退）/OSC52，Windows 原生 Win32 剪贴板。
 - `src/pty.rs`：portable-pty PTY 启动、reader 线程、shell 解析；Windows 默认 shell `pwsh.exe` → `powershell.exe` → `COMSPEC`/`cmd.exe`；Unix `shutdown()` 发 SIGHUP。Wine ConPTY helper 位于 `mod conpty_helper`。
-- `src/app/cube.rs`：多标签页的 KDE 风格 3D 立方体界面（`Ctrl+Shift+C` 开关、水平 yaw + 垂直 pitch 旋转/吸附动画、`ui.cube_invert_x/y` 反转、单击切换、`+ 新建` 与每个面 `×` 关闭按钮、拖出/拖入动画）。标签页存放在 `App::tabs`（ID 顺序）、`App::inactive_tabs`（后台 `TabSession`）与活动 `State` 中，`State::swap_session` 在切换时交换终端/PTY/选区/查找/光标等字段；`render.rs::render_tab_previews()` 临时切换会话用现有渲染器为每个标签页离屏渲染真实预览到 `Renderer::render_preview()`，立方体面用 `shaders/cube.wgsl` 做带光照/边框的透视贴图；打开立方体时 `shaders/blur.wgsl` 对背景做全屏高斯模糊+压暗，立方体与按钮/文字在独立覆盖层 pass 中全窗口绘制（不受终端 scissor 裁剪）。
+- `src/app/cube.rs`：多标签页的 KDE 风格 3D 立方体界面（`Ctrl+Shift+C` 开关、水平 yaw + 垂直 pitch 旋转/吸附动画、`ui.cube_invert_x/y` 反转、单击切换、`+ 新建` 与每个面 `×` 关闭按钮、拖出/拖入动画）。标签页存放在 `App::tabs`（ID 顺序）、`App::inactive_tabs`（后台 `TabSession`）与活动 `State` 中，`State::swap_session` 在切换时交换终端/PTY/选区/查找/光标等字段；`render.rs::render_tab_previews()` 临时切换会话用现有渲染器为每个标签页离屏渲染真实预览到 `Renderer::render_preview()`（线性 `Rgba16Float` 预览纹理 + 独立线性 blit 管线，避免二次 sRGB 编码）；参考 KDE `kdeplasma-addons/kwin/effects/cube`：每个面与窗口等比（`CubeView`，45° 透视相机、棱柱间距/face displacement、双面不剔除，背面可透过缝隙看到，相机距离随面半径后拉），`shaders/cube.wgsl` 用齐次裁剪坐标做透视正确贴图并带光照/边框；打开立方体时 `shaders/blur.wgsl` 对背景做全屏高斯模糊+压暗，立方体与按钮/文字在独立覆盖层 pass 中全窗口绘制（不受终端 scissor 裁剪）。
 - `src/term/transfer.rs` 与 `src/tab_transfer.rs`（Unix）：跨窗口/撕下标签页。活动标签页拖出窗口后发布一次性 Unix socket offer 文件，其他 rsko 窗口在指针进入时 claim；通过 `SCM_RIGHTS` 传递 PTY master fd，并序列化终端画面/回滚/模式/颜色；无人认领时源窗口 `spawn` 自身 `--import-tab <socket>` 创建独立新窗口。`src/pty.rs` 的 `PtySession::{prepare_transfer,mark_transferred,adopt}` 与 `RawMaster`/`DetachedChild` 负责停止/恢复 reader 线程并接管 fd。
 - `src/server.rs`（Unix）：Client/Server 模式。`rsko --server` 预加载配置与 `FontEngine`（字体数据库 + FreeType 库）并监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，`--socket` 可覆盖）；普通 `rsko` 若有服务端则发送 cwd/config/command 后立即退出，服务端 `fork` 子进程并通过 `FontEngine::reconfigure()` 复用继承的字体数据库来启动窗口。**服务端无需手动启动**：普通 `rsko` 发现没有服务端时会 `setsid` 后台同步启动 `rsko --server`（继承客户端环境，日志写 socket 同名 `.log`），等待 socket 就绪后提交请求；启动失败/超时才回退单进程。配置以服务端为准，客户端显式 `--config` 不同则回退单进程；服务端每次请求前检查配置变化。
 - `src/config.rs`：TOML 配置、校验、默认配置文本（`default_config_text()`：Linux 用 `rsko.toml` 模板；Windows 替换字体为 Consolas + Microsoft YaHei 回退、opacity 0.5、backdrop mica）、默认路径（XDG vs `%APPDATA%\rsko\rsko.toml`）。
@@ -50,7 +50,7 @@
 - **配置热重载**：修改配置后重算字体/布局/PTY、背景材质等，不要破坏窗口标题等热更新逻辑。
 - **Linux 透明**：依赖合成器窗口规则（niri app-id `^rsko$`）；不支持时回退 opacity 1.0。Windows 透明依赖 DX12 DirectComposition（`WGPU_BACKEND=vulkan/gl` 时不可用，仅警告回退）。
 - **许可证**：MPL-2.0；新 Rust 源文件沿用现有文件头风格（`//! ...` + `SPDX-License-Identifier: MPL-2.0`）。
-- **测试**：`cargo test`（当前 91 passed）。解析/配置/shader/服务端协议/终端快照/fd 传递有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
+- **测试**：`cargo test`（当前 95 passed）。解析/配置/shader/服务端协议/终端快照/fd 传递有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
 - **脚本兼容性**：`tools/rsko-shader.ps1` 需兼容 Windows PowerShell 5.1（不要用 `??`、三元运算符、`` `e `` 等新语法）。
 - `.gitignore` 忽略 `target/`、`*.log`、`*.exe`；根目录的 `glslangValidator.exe` 例外入库（静态 Windows 分发二进制，供 CI 打包 Release，许可证见 `glslangValidator.LICENSE.txt`）。
 - **CI 与 Release**：`.github/workflows/build.yml` 在 push 到 `main` 或手动触发时构建 Linux ELF / Windows EXE 并上传 `rsko-linux-x86_64`、`rsko-windows-x86_64` artifacts（也作为可复用 workflow 被 Release 调用）；`.github/workflows/release.yml` 只能手动 `workflow_dispatch`，输入 tag（和是否 prerelease），构建后通过 `gh release create` 创建 GitHub Release 并上传两个压缩包（已存在则用 `gh release upload --clobber` 更新）。`dev` 分支用于日常开发，开发完成后合并到 `main` 触发构建。

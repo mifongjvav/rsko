@@ -44,7 +44,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let w5 = 0.0149;
     let w6 = 0.0052;
     var acc = textureSample(tex, samp, in.uv) * w0;
-    var i = 1.0;
+
     // Unrolled taps for deterministic shader compilation.
     acc += (textureSample(tex, samp, in.uv + params.step) + textureSample(tex, samp, in.uv - params.step)) * w1;
     acc += (textureSample(tex, samp, in.uv + params.step * 2.0) + textureSample(tex, samp, in.uv - params.step * 2.0)) * w2;
