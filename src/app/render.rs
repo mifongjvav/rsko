@@ -690,6 +690,11 @@ impl App {
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
         let mut preview_redraw = false;
         if cube_visible {
+            let mut keep = self.tabs.clone();
+            keep.extend(self.cube.closing.iter().map(|c| c.key));
+            if let Some(st) = self.state.as_mut() {
+                st.renderer.retain_previews(&keep);
+            }
             if self.inactive_resize_due.is_none() {
                 let stale = self
                     .state
@@ -815,7 +820,9 @@ impl App {
     pub(super) fn render_tab_previews_batch(&mut self, now: Instant, budget: usize) {
         let ids = self.tabs.clone();
         if let Some(st) = self.state.as_mut() {
-            st.renderer.retain_previews(&ids);
+            let mut keep = ids.clone();
+            keep.extend(self.cube.closing.iter().map(|c| c.key));
+            st.renderer.retain_previews(&keep);
         }
         if ids.is_empty() {
             return;
@@ -893,6 +900,9 @@ impl App {
                     log::error!("render preview failed for tab {id}: {e:#}");
                 } else if self.cube.open {
                     self.taa_reset_pending = true;
+                    if self.cube.appear_pending.remove(&id) {
+                        self.cube.appear.push((id, Instant::now()));
+                    }
                 }
             }
         }
