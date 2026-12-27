@@ -1,0 +1,124 @@
+# rsko 配置文件
+# 位置：Linux/macOS 为 $XDG_CONFIG_HOME/rsko/rsko.toml（默认 ~/.config/rsko/rsko.toml）
+#       Windows 为 %APPDATA%\rsko\rsko.toml
+# 所有字段都可省略，省略时使用下面的默认值。
+
+[font]
+# 主字体（需要等宽且带连字；推荐 Nerd Font 变体，如 "Cascadia Code NF"、
+# "JetBrainsMono Nerd Font Mono"，这样提示符里的图标与正文风格一致）
+family = "Cascadia Code NF"
+# 主字体缺字时的回退字体链（中文、Emoji、符号等）
+fallback = ["Noto Sans Mono CJK SC", "Noto Color Emoji", "DejaVu Sans Mono"]
+size = 14.0
+# 行高倍率（相对于字号）
+line_height = 1.3
+# 400 = Regular，700 = Bold
+weight = 400
+# 编程连字（需要字体本身支持，例如 Cascadia Code / Fira Code / JetBrains Mono）
+ligatures = true
+# 额外 OpenType 特性，例如 ["ss01", "zero"]；以 "-" 开头表示关闭，如 "-dlig"
+features = []
+# FreeType 微调模式：none | slight | normal
+# slight 在清晰度和字形保真之间取得最佳平衡（Kitty 风格）
+hinting = "slight"
+
+[window]
+title = "rsko"
+# 首次启动时的网格大小（之后由窗口实际尺寸决定）
+cols = 112
+rows = 32
+padding_x = 16.0
+padding_y = 14.0
+# 0.1 - 1.0；小于 1.0 需要合成器/系统支持透明窗口（Windows 默认 0.5）
+# 背景模糊：Linux 由合成器窗口规则控制（niri 示例见 README）；
+# Windows 使用 backdrop：none | mica | mica_alt | acrylic（默认 mica；Windows 10 自动回退亚克力模糊）
+opacity = 1.0
+# backdrop = "mica"
+# 可选的垂直背景渐变（两个颜色），默认关闭以保持 One Half Dark 纯色背景
+# background_gradient = ["#282c34", "#1b1f27"]
+
+[colors]
+# 所有字段可选；默认主题为 One Half Dark。
+# background = "#282c34"
+# foreground = "#dcdfe4"
+# cursor = "#dcdfe4"
+# cursor_text = "#282c34"
+# selection_background = "#3e4452"
+# selection_foreground = "#dcdfe4"
+# match_background = "#e5c07b"
+# match_foreground = "#282c34"
+# current_match_background = "#61afef"
+# current_match_foreground = "#282c34"
+# overlay_surface = "#323842"
+# overlay_border = "#474e5d"
+# muted = "#5d677a"
+# accent = "#61afef"
+# 自定义 ANSI 16 色调色板（顺序：black red green yellow blue magenta cyan white + bright）
+# palette = [
+#   "#1e222a", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4",
+#   "#5d677a", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4",
+# ]
+
+[cursor]
+style = "bar" # bar | block | underline（bar = Neovide 风格细竖线）
+blink = true
+# 光标闪烁/呼吸样式：expand（呼吸淡隐 + 上下缩放，默认，同 VSCode expand）
+# smooth（仅呼吸淡隐）| blink（传统硬闪）
+blink_style = "expand"
+blink_interval_ms = 600
+# Neovide 风格四角弹簧动画：平滑光标移动（duration_ms 为完整动画时长）
+smooth = true
+duration_ms = 90
+# 同行 2 格以内的短距离移动使用更快的时长
+short_duration_ms = 45
+# 光标拖尾：四角按运动方向领先/落后（Neovide 的 trail_size）
+# 0 = 四角同时到达；1 = 前角瞬间到达、后角用满 duration_ms
+trail = true
+trail_size = 0.8
+# 额外的渐隐残影个数（0 = 关闭；默认只保留 Neovide 式拉伸拖尾）
+trail_length = 0
+# 光标轻微阴影（光标颜色、替代之前的大光晕；靠近终端边缘会平滑淡出）
+glow = true
+glow_intensity = 0.35
+# Neovide 风格粒子 VFX（可多选）：railgun | torpedo | pixiedust
+vfx = ["railgun", "torpedo", "pixiedust"]
+vfx_opacity = 0.8
+vfx_particle_lifetime = 0.5
+vfx_particle_density = 0.7
+vfx_particle_speed = 10.0
+vfx_particle_phase = 1.5
+vfx_particle_curl = 1.0
+
+[scrolling]
+# 平滑滚动（滚轮、PageUp/PageDown、查找跳转）
+smooth = true
+duration_ms = 140
+# 鼠标滚轮每格滚动行数
+wheel_lines = 3.0
+
+[ui]
+# 查找栏、右键菜单、新输出文本的淡入/滑入动画
+animations = true
+fade_ms = 120
+# 新输出文本淡入时长（毫秒；0 = 关闭；备用屏/应用内重绘不启用）
+text_fade_ms = 70
+# 文本阴影：普通字符为深色阴影，粗体字符使用字符自身颜色
+text_shadow = true
+# 滚动时在右侧显示一条自动淡出的滚动条
+scrollbar = true
+scrollbar_fade_ms = 650
+
+[shell]
+# 留空则使用默认 shell：Unix 使用 $SHELL，Windows 优先 pwsh/powershell，回退 cmd.exe
+# program = "/bin/bash"          # Linux 示例
+# program = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"  # Windows 示例
+# args = ["-l"]
+
+[behavior]
+copy_on_select = false
+# 粗体时把 ANSI 0-7 调色板提亮为 8-15
+bold_brightens = false
+# 允许应用通过 OSC 52 读写系统剪贴板
+osc52 = true
+# Ctrl + 单击打开链接
+open_urls = true

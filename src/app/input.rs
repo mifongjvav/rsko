@@ -1,0 +1,1604 @@
+//! Input handling: keyboard, IME, mouse, selection, overlays and scrolling.
+//!
+//! SPDX-License-Identifier: MPL-2.0
+
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key as WinitKey, KeyLocation, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::CursorIcon;
+
+use super::*;
+use crate::search::word_span;
+use crate::term::cell::cell_width;
+use crate::term::input::{encode_key, EventKind, Key as TermKey, KeyInput, SpecialKey};
+use crate::term::{MouseEncoding, MouseMode};
+
+fn key_char_lower(key: &WinitKey) -> Option<char> {
+    match key {
+        WinitKey::Character(s) => s.chars().next().map(|c| c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn is_named(key: &WinitKey, named: NamedKey) -> bool {
+    matches!(key, WinitKey::Named(n) if *n == named)
+}
+
+fn printable_text(text: Option<&str>) -> Option<String> {
+    let t = text?;
+    if t.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for c in t.chars() {
+        let v = c as u32;
+        if v >= 0x20 && v != 0x7f && !(0x80..=0x9f).contains(&v) {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Normalize pasted text: CRLF / LF / CR all become CR; NUL bytes are dropped.
+pub fn normalize_paste_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\r');
+            }
+            '\n' => out.push('\r'),
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn map_special(key: &WinitKey) -> Option<SpecialKey> {
+    let WinitKey::Named(n) = key else {
+        return None;
+    };
+    Some(match n {
+        NamedKey::ArrowUp => SpecialKey::Up,
+        NamedKey::ArrowDown => SpecialKey::Down,
+        NamedKey::ArrowLeft => SpecialKey::Left,
+        NamedKey::ArrowRight => SpecialKey::Right,
+        NamedKey::Home => SpecialKey::Home,
+        NamedKey::End => SpecialKey::End,
+        NamedKey::PageUp => SpecialKey::PageUp,
+        NamedKey::PageDown => SpecialKey::PageDown,
+        NamedKey::Insert => SpecialKey::Insert,
+        NamedKey::Delete => SpecialKey::Delete,
+        NamedKey::Backspace => SpecialKey::Backspace,
+        NamedKey::Enter => SpecialKey::Enter,
+        NamedKey::Tab => SpecialKey::Tab,
+        NamedKey::Escape => SpecialKey::Escape,
+        NamedKey::F1 => SpecialKey::F(1),
+        NamedKey::F2 => SpecialKey::F(2),
+        NamedKey::F3 => SpecialKey::F(3),
+        NamedKey::F4 => SpecialKey::F(4),
+        NamedKey::F5 => SpecialKey::F(5),
+        NamedKey::F6 => SpecialKey::F(6),
+        NamedKey::F7 => SpecialKey::F(7),
+        NamedKey::F8 => SpecialKey::F(8),
+        NamedKey::F9 => SpecialKey::F(9),
+        NamedKey::F10 => SpecialKey::F(10),
+        NamedKey::F11 => SpecialKey::F(11),
+        NamedKey::F12 => SpecialKey::F(12),
+        _ => return None,
+    })
+}
+
+impl App {
+    // ---------------------------------------------------------------------
+    // Keyboard
+    // ---------------------------------------------------------------------
+
+    pub(super) fn handle_keyboard(&mut self, event: KeyEvent, _event_loop: &ActiveEventLoop) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let mods = st.mods;
+        let kind = match event.state {
+            ElementState::Pressed => {
+                if event.repeat {
+                    EventKind::Repeat
+                } else {
+                    EventKind::Press
+                }
+            }
+            ElementState::Released => EventKind::Release,
+        };
+        let active = kind != EventKind::Release;
+        let logical = event.logical_key.clone();
+
+        // Modifier-only keys never reach the terminal encoder.
+        let is_modifier_key = matches!(
+            logical,
+            WinitKey::Named(
+                NamedKey::Shift
+                    | NamedKey::Control
+                    | NamedKey::Alt
+                    | NamedKey::Super
+                    | NamedKey::Meta
+                    | NamedKey::Hyper
+                    | NamedKey::CapsLock
+                    | NamedKey::NumLock
+                    | NamedKey::ScrollLock
+                    | NamedKey::Fn
+                    | NamedKey::FnLock
+                    | NamedKey::AltGraph
+                    | NamedKey::Symbol
+                    | NamedKey::SymbolLock
+            )
+        );
+        if is_modifier_key {
+            return;
+        }
+
+        // Context menu has priority for navigation keys.
+        if let Some(menu) = st.menu.as_mut() {
+            if active {
+                if is_named(&logical, NamedKey::Escape) {
+                    st.menu = None;
+                    st.menu_anim = 0.0;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                if is_named(&logical, NamedKey::ArrowDown) {
+                    menu.step(true);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                if is_named(&logical, NamedKey::ArrowUp) {
+                    menu.step(false);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                if is_named(&logical, NamedKey::Enter) || is_named(&logical, NamedKey::Space) {
+                    if let Some(idx) = menu.hover {
+                        if let Some(entry) = menu.entries.get(idx) {
+                            if entry.enabled {
+                                if let Some(action) = entry.action {
+                                    st.menu = None;
+                                    st.menu_anim = 0.0;
+                                    self.execute_menu_action(action, now);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            // Any other key closes the menu and continues to its normal action.
+            if active {
+                st.menu = None;
+                st.menu_anim = 0.0;
+            }
+        }
+
+        // App-level shortcuts (only on press/repeat).
+        if active {
+            let ctrl_shift = mods.ctrl && mods.shift && !mods.alt && !mods.super_key;
+            if ctrl_shift {
+                if let Some(ch) = key_char_lower(&logical) {
+                    match ch {
+                        'f' => {
+                            self.toggle_find(now);
+                            return;
+                        }
+                        'c' => {
+                            self.copy_selection();
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                            return;
+                        }
+                        'v' => {
+                            self.paste_clipboard(false);
+                            return;
+                        }
+                        'a' => {
+                            self.close_find();
+                            if let Some(st) = self.state.as_mut() {
+                                st.select_all();
+                                if let Some(w) = &self.window {
+                                    w.request_redraw();
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if is_named(&logical, NamedKey::ArrowUp) {
+                    self.jump_to_prompt(false, now);
+                    return;
+                }
+                if is_named(&logical, NamedKey::ArrowDown) {
+                    self.jump_to_prompt(true, now);
+                    return;
+                }
+                if is_named(&logical, NamedKey::Home) {
+                    self.scroll_to_edge(true, now);
+                    return;
+                }
+                if is_named(&logical, NamedKey::End) {
+                    self.scroll_to_edge(false, now);
+                    return;
+                }
+            }
+            // Shift+F10 / ContextMenu opens the context menu at the cursor.
+            if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
+                if is_named(&logical, NamedKey::F10) {
+                    self.open_menu_at_cursor(now);
+                    return;
+                }
+            }
+            if is_named(&logical, NamedKey::ContextMenu) {
+                self.open_menu_at_cursor(now);
+                return;
+            }
+            // Shift+PageUp/PageDown and Shift+Home/End scroll local scrollback.
+            if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
+                if is_named(&logical, NamedKey::PageUp) {
+                    self.scroll_page(-1.0, now);
+                    return;
+                }
+                if is_named(&logical, NamedKey::PageDown) {
+                    self.scroll_page(1.0, now);
+                    return;
+                }
+            }
+        }
+
+        // Find bar text input captures all remaining keys.
+        if st.search.open {
+            if active && st.search.preedit.is_empty() {
+                self.handle_search_key(&event, &logical, mods, now);
+            } else if active && is_named(&logical, NamedKey::Escape) {
+                self.close_find();
+            }
+            return;
+        }
+
+        // While an IME composition is in progress, the input method owns keys.
+        if active && !st.ime_preedit.is_empty() {
+            return;
+        }
+
+        // Build the encoder input.
+        let keypad = event.location == KeyLocation::Numpad;
+        let key = if let WinitKey::Named(NamedKey::Space) = logical {
+            TermKey::Char(" ".to_string())
+        } else if let Some(sk) = map_special(&logical) {
+            TermKey::Special(sk)
+        } else if let WinitKey::Character(s) = &logical {
+            if s.is_empty() {
+                return;
+            }
+            TermKey::Char(s.to_string())
+        } else {
+            return;
+        };
+
+        let base_key = event.key_without_modifiers();
+        let base_char = match &base_key {
+            WinitKey::Character(s) => s.chars().next().map(|c| {
+                if c.is_ascii_alphabetic() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            }),
+            WinitKey::Named(NamedKey::Space) => Some(' '),
+            _ => None,
+        };
+        let shifted_char = match &logical {
+            WinitKey::Character(s) => s.chars().next(),
+            WinitKey::Named(NamedKey::Space) => Some(' '),
+            _ => None,
+        };
+        let text = match &key {
+            TermKey::Special(_) => None,
+            TermKey::Char(_) => {
+                let mut t = printable_text(event.text.as_deref());
+                if t.is_none() && !mods.ctrl && !mods.alt && !mods.super_key {
+                    match &logical {
+                        WinitKey::Character(s) => t = Some(s.to_string()),
+                        WinitKey::Named(NamedKey::Space) => t = Some(" ".to_string()),
+                        _ => {}
+                    }
+                }
+                t
+            }
+        };
+        let input = KeyInput {
+            key,
+            mods,
+            kind,
+            text,
+            shifted: if mods.shift { shifted_char } else { None },
+            base: base_char,
+            keypad,
+        };
+
+        if kind != EventKind::Release {
+            // Typing takes you back to the live view and dismisses transient UI.
+            if st.term.display_offset > 0 {
+                st.term.scroll_to_bottom();
+                st.scroll.target = 0.0;
+                if !self.config.scrolling.smooth {
+                    st.scroll.visual = 0.0;
+                }
+                st.last_scroll_activity = now;
+            }
+            st.selection = None;
+            st.drag = None;
+            st.hover_url = None;
+            st.blink_origin = now;
+        }
+
+        let bytes = encode_key(&mut st.term, &input);
+        if let Some(bytes) = bytes {
+            if !bytes.is_empty() {
+                let _ = st.pty.write_all(&bytes);
+            }
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn handle_search_key(
+        &mut self,
+        event: &KeyEvent,
+        logical: &WinitKey,
+        mods: Mods,
+        now: Instant,
+    ) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let mut query_changed = false;
+        let mut navigate: i32 = 0;
+        let mut close = false;
+        let ctrl = mods.ctrl;
+        let plain = !mods.ctrl && !mods.alt && !mods.super_key;
+
+        match logical {
+            WinitKey::Named(NamedKey::Escape) => close = true,
+            WinitKey::Named(NamedKey::Enter) => {
+                navigate = if mods.shift { -1 } else { 1 };
+            }
+            WinitKey::Named(NamedKey::ArrowDown) => navigate = 1,
+            WinitKey::Named(NamedKey::ArrowUp) | WinitKey::Named(NamedKey::PageUp) => navigate = -1,
+            WinitKey::Named(NamedKey::PageDown) | WinitKey::Named(NamedKey::Tab) => {
+                navigate = if mods.shift { -1 } else { 1 };
+            }
+            WinitKey::Named(NamedKey::ArrowLeft) if plain => st.search.move_left(),
+            WinitKey::Named(NamedKey::ArrowRight) if plain => st.search.move_right(),
+            WinitKey::Named(NamedKey::Home) => st.search.move_home(),
+            WinitKey::Named(NamedKey::End) => st.search.move_end(),
+            WinitKey::Character(c) if ctrl && c.as_str().eq_ignore_ascii_case("a") => {
+                st.search.move_home();
+            }
+            WinitKey::Character(c) if ctrl && c.as_str().eq_ignore_ascii_case("e") => {
+                st.search.move_end();
+            }
+            WinitKey::Named(NamedKey::Backspace) => {
+                if ctrl {
+                    // Delete the previous word.
+                    let q = &st.search.query;
+                    let cur = st.search.cursor.min(q.len());
+                    let head = q[..cur].trim_end();
+                    let new_len = head
+                        .rfind(|c: char| c.is_whitespace())
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    st.search.query.replace_range(new_len..cur, "");
+                    st.search.cursor = new_len;
+                } else {
+                    st.search.backspace();
+                }
+                query_changed = true;
+            }
+            WinitKey::Named(NamedKey::Delete) => {
+                st.search.delete();
+                query_changed = true;
+            }
+            WinitKey::Character(s) if ctrl && s.as_str().eq_ignore_ascii_case("u") => {
+                st.search.clear_query();
+                query_changed = true;
+            }
+            WinitKey::Character(s) if ctrl && s.as_str().eq_ignore_ascii_case("w") => {
+                let q = &st.search.query;
+                let cur = st.search.cursor.min(q.len());
+                let head = q[..cur].trim_end();
+                let new_len = head
+                    .rfind(|c: char| c.is_whitespace())
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                st.search.query.replace_range(new_len..cur, "");
+                st.search.cursor = new_len;
+                query_changed = true;
+            }
+            WinitKey::Named(NamedKey::Space) if plain => {
+                st.search.insert_str(" ");
+                query_changed = true;
+            }
+            WinitKey::Character(_) if plain => {
+                if let Some(text) = printable_text(event.text.as_deref()) {
+                    st.search.insert_str(&text);
+                    query_changed = true;
+                } else if let WinitKey::Character(s) = logical {
+                    if s.chars().all(|c| !c.is_control()) {
+                        st.search.insert_str(s);
+                        query_changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if close {
+            self.close_find();
+            return;
+        }
+        if query_changed {
+            st.search.recompute(&st.term, true);
+            st.search_blink_origin = now;
+            self.jump_to_search_match(now);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        if navigate != 0 {
+            if navigate > 0 {
+                st.search.next();
+            } else {
+                st.search.prev();
+            }
+            st.search_blink_origin = now;
+            self.jump_to_search_match(now);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn handle_ime(&mut self, ime: winit::event::Ime) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        match ime {
+            winit::event::Ime::Preedit(text, _range) => {
+                log::debug!("IME preedit: {text:?}");
+                if st.search.open {
+                    st.search.preedit = text;
+                    st.search_blink_origin = now;
+                } else {
+                    if text.is_empty() {
+                        st.ime_preedit.clear();
+                    } else {
+                        st.ime_preedit = text;
+                    }
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            winit::event::Ime::Commit(text) => {
+                log::debug!("IME commit: {text:?}");
+                if st.search.open {
+                    st.search.preedit.clear();
+                    st.search.insert_str(&text);
+                    st.search.recompute(&st.term, true);
+                    st.search_blink_origin = now;
+                    self.jump_to_search_match(now);
+                } else {
+                    st.ime_preedit.clear();
+                    if st.term.display_offset > 0 {
+                        st.term.scroll_to_bottom();
+                        st.scroll.target = 0.0;
+                        if !self.config.scrolling.smooth {
+                            st.scroll.visual = 0.0;
+                        }
+                    }
+                    st.selection = None;
+                    st.drag = None;
+                    st.blink_origin = now;
+                    if !text.is_empty() {
+                        let _ = st.pty.write_all(text.as_bytes());
+                    }
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            winit::event::Ime::Enabled | winit::event::Ime::Disabled => {}
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Find / menu actions
+    // ---------------------------------------------------------------------
+
+    pub(super) fn toggle_find(&mut self, now: Instant) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        if st.search.open {
+            self.close_find();
+        } else {
+            self.open_find(now);
+        }
+    }
+
+    pub(super) fn open_find(&mut self, now: Instant) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        st.menu = None;
+        st.menu_anim = 0.0;
+        st.search.open(&st.term);
+        st.search_anim = if self.config.ui.animations { 0.0 } else { 1.0 };
+        st.search_hover = SearchHover::None;
+        st.search_hits = SearchHits::default();
+        st.search_blink_origin = now;
+        st.blink_origin = now;
+        self.jump_to_search_match(now);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn close_find(&mut self) {
+        if let Some(st) = self.state.as_mut() {
+            st.search.close();
+            st.search_anim = 0.0;
+            st.search_hover = SearchHover::None;
+            st.search_hits = SearchHits::default();
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn jump_to_search_match(&mut self, now: Instant) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let Some(m) = st.search.current_match() else {
+            return;
+        };
+        let h = st.term.history.len();
+        let rows = st.term.rows;
+        let target = if st.term.alt_active || m.line >= h {
+            0.0
+        } else {
+            let cur_top = h.saturating_sub(st.term.display_offset);
+            if m.line >= cur_top && m.line < cur_top + rows {
+                st.scroll.target
+            } else {
+                let top = m.line.saturating_sub(rows / 3);
+                h.saturating_sub(top) as f32
+            }
+        };
+        self.set_scroll_target(target, now, true);
+        let _ = now;
+    }
+
+    pub(super) fn open_menu_at_cursor(&mut self, now: Instant) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let v_off = if st.term.alt_active {
+            0.0
+        } else {
+            st.scroll.visual
+        };
+        let x = st.pad_x + st.term.cursor_col as f32 * st.font.cell_w;
+        let y = st.pad_y + (st.term.cursor_row as f32 + v_off) * st.font.cell_h;
+        self.open_menu(x, y, now);
+    }
+
+    pub(super) fn open_menu(&mut self, x: f32, y: f32, now: Instant) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        st.search.close();
+        st.search_anim = 0.0;
+        let has_sel = st.selection.is_some();
+        st.menu = Some(ContextMenu {
+            anchor_x: x,
+            anchor_y: y,
+            entries: menu_entries(has_sel),
+            hover: None,
+            rects: Vec::new(),
+        });
+        st.menu_anim = if self.config.ui.animations { 0.0 } else { 1.0 };
+        st.blink_origin = now;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn execute_menu_action(&mut self, action: MenuAction, now: Instant) {
+        match action {
+            MenuAction::Copy => {
+                self.copy_selection();
+            }
+            MenuAction::Paste => {
+                self.paste_clipboard(false);
+            }
+            MenuAction::SelectAll => {
+                if let Some(st) = self.state.as_mut() {
+                    st.select_all();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            MenuAction::Find => {
+                self.open_find(now);
+            }
+            MenuAction::ClearScrollback => {
+                if let Some(st) = self.state.as_mut() {
+                    st.term.clear_scrollback();
+                    st.sync_epoch();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Paste
+    // ---------------------------------------------------------------------
+
+    pub(super) fn send_paste_text(&mut self, text: &str, now: Instant) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let normalized = normalize_paste_text(text);
+        if normalized.is_empty() {
+            return;
+        }
+        let bracketed = st.term.modes.bracketed_paste;
+        let mut data = Vec::with_capacity(normalized.len() + 12);
+        if bracketed {
+            data.extend_from_slice(b"\x1b[200~");
+        }
+        data.extend_from_slice(normalized.as_bytes());
+        if bracketed {
+            data.extend_from_slice(b"\x1b[201~");
+        }
+        // Snap view to the live bottom.
+        st.term.scroll_to_bottom();
+        st.scroll.target = 0.0;
+        if !self.config.scrolling.smooth {
+            st.scroll.visual = 0.0;
+        }
+        st.last_scroll_activity = now;
+        st.selection = None;
+        st.drag = None;
+        st.blink_origin = now;
+        st.ime_preedit.clear();
+        let _ = st.pty.write_all(&data);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scrolling helpers
+    // ---------------------------------------------------------------------
+
+    /// Set the logical scroll offset (in lines, fractional allowed for smooth
+    /// trackpad scrolling) and start the smooth animation.
+    pub(super) fn set_scroll_target(&mut self, offset: f32, now: Instant, show_bar: bool) {
+        let (smooth, show_scrollbar) = (self.config.scrolling.smooth, self.config.ui.scrollbar);
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let max = st.term.max_display_offset() as f32;
+        let off = offset.clamp(0.0, max);
+        st.term
+            .set_display_offset(off.round().clamp(0.0, max) as usize);
+        st.scroll.target = off;
+        if !smooth {
+            st.scroll.visual = off;
+        }
+        if show_bar && show_scrollbar {
+            st.last_scroll_activity = now;
+            st.scrollbar_alpha = 1.0;
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn scroll_page(&mut self, direction: f32, now: Instant) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let page = (st.term.rows.saturating_sub(1).max(1)) as f32;
+        let target = st.scroll.target - direction * page;
+        self.set_scroll_target(target, now, true);
+    }
+
+    pub(super) fn scroll_to_edge(&mut self, top: bool, now: Instant) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let h = st.term.history.len() as f32;
+        self.set_scroll_target(if top { h } else { 0.0 }, now, true);
+    }
+
+    pub(super) fn jump_to_prompt(&mut self, forward: bool, now: Instant) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let h = st.term.history.len();
+        let marks = st.term.prompt_marks.clone();
+        if marks.is_empty() {
+            return;
+        }
+        let top_abs = h.saturating_sub(st.term.display_offset);
+        let target_mark = if forward {
+            marks.iter().copied().find(|&m| m > top_abs)
+        } else {
+            marks.iter().rev().copied().find(|&m| m < top_abs)
+        };
+        let Some(mark) = target_mark else {
+            return;
+        };
+        let offset = if mark >= h {
+            0.0
+        } else {
+            // Put the prompt at the top of the viewport.
+            (h - mark) as f32
+        };
+        self.set_scroll_target(offset, now, true);
+    }
+
+    // ---------------------------------------------------------------------
+    // Mouse
+    // ---------------------------------------------------------------------
+
+    pub(super) fn handle_cursor_moved(&mut self, x: f32, y: f32) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        st.last_mouse_pos = Some((x, y));
+
+        let mut need_redraw = false;
+
+        // Local selection drag.
+        if st.drag.is_some() {
+            if let Some(pos) = st.grid_pos_at(x, y) {
+                if let Some(drag) = st.drag.as_mut() {
+                    if drag.head != pos {
+                        drag.head = pos;
+                        if pos != drag.anchor {
+                            drag.has_range = true;
+                        }
+                        let anchor = drag.anchor;
+                        st.selection = Some(Selection { anchor, head: pos });
+                        need_redraw = true;
+                    }
+                }
+            }
+        }
+
+        // Motion reporting to the application.
+        let mouse_mode = st.term.modes.mouse_mode;
+        if mouse_mode != MouseMode::Off && !st.mods.shift {
+            let report = match mouse_mode {
+                MouseMode::AnyMotion => true,
+                MouseMode::ButtonMotion => st.reported_buttons != 0,
+                _ => false,
+            };
+            if report {
+                if let Some(pos) = st.grid_pos_at(x, y) {
+                    let cell = (pos.line, pos.col);
+                    if st.last_motion_cell != Some(cell) {
+                        st.last_motion_cell = Some(cell);
+                        if let Some(seq) =
+                            encode_mouse_motion(&st.term, pos, st.reported_buttons, st.mods)
+                        {
+                            let _ = st.pty.write_all(&seq);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ctrl = st.mods.ctrl;
+        let open_urls = self.config.behavior.open_urls;
+        if st.update_hover_at(x, y, ctrl, open_urls, self.window.as_ref()) {
+            need_redraw = true;
+        }
+        if need_redraw {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn handle_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let Some((x, y)) = st.last_mouse_pos else {
+            return;
+        };
+        let mods = st.mods;
+        let shift = mods.shift;
+        let cfg_snapshot = self.config.clone();
+
+        match state {
+            ElementState::Pressed => {
+                // Context menu clicks.
+                if let Some(menu) = st.menu.as_ref() {
+                    let mut action = None;
+                    for &(rx, ry, rw, rh, idx) in &menu.rects {
+                        if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+                            if let Some(entry) = menu.entries.get(idx) {
+                                if entry.enabled {
+                                    action = entry.action;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    st.menu = None;
+                    st.menu_anim = 0.0;
+                    if let Some(act) = action {
+                        self.execute_menu_action(act, now);
+                    } else if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+
+                // Search bar hits.
+                if st.search.open {
+                    if button == MouseButton::Left {
+                        if let Some(hit) = st.search_hits.hit(x, y) {
+                            match hit {
+                                SearchHover::Prev => {
+                                    if let Some(st) = self.state.as_mut() {
+                                        st.search.prev();
+                                        st.search_blink_origin = now;
+                                    }
+                                    self.jump_to_search_match(now);
+                                    if let Some(w) = &self.window {
+                                        w.request_redraw();
+                                    }
+                                    return;
+                                }
+                                SearchHover::Next => {
+                                    if let Some(st) = self.state.as_mut() {
+                                        st.search.next();
+                                        st.search_blink_origin = now;
+                                    }
+                                    self.jump_to_search_match(now);
+                                    if let Some(w) = &self.window {
+                                        w.request_redraw();
+                                    }
+                                    return;
+                                }
+                                SearchHover::Close => {
+                                    self.close_find();
+                                    return;
+                                }
+                                SearchHover::None => {
+                                    // Click inside the text area: wake the caret.
+                                    if let Some(st) = self.state.as_mut() {
+                                        st.search_blink_origin = now;
+                                    }
+                                    if let Some(w) = &self.window {
+                                        w.request_redraw();
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        // Click outside closes the find bar and continues as a click.
+                        self.close_find();
+                        let Some(st) = self.state.as_mut() else {
+                            return;
+                        };
+                        let _ = st;
+                    } else if !st.search_hits.in_bar(x, y) {
+                        self.close_find();
+                    }
+                }
+                let Some(st) = self.state.as_mut() else {
+                    return;
+                };
+
+                // Mouse reporting to the running application.
+                let btn_code: Option<u8> = match button {
+                    MouseButton::Left => Some(0),
+                    MouseButton::Middle => Some(1),
+                    MouseButton::Right => Some(2),
+                    _ => None,
+                };
+                if st.term.modes.mouse_mode != MouseMode::Off && !shift {
+                    if let Some(code) = btn_code {
+                        st.reported_buttons |= 1u8 << code;
+                        if let Some(pos) = st.grid_pos_at(x, y) {
+                            if let Some(seq) = encode_mouse_button(&st.term, code, pos, true, mods)
+                            {
+                                let _ = st.pty.write_all(&seq);
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                match button {
+                    MouseButton::Left => {
+                        // Ctrl+click opens a link.
+                        if mods.ctrl && cfg_snapshot.behavior.open_urls {
+                            if let Some(link) = st.hover_url.clone() {
+                                self.open_url_external(&link.url);
+                                return;
+                            }
+                        }
+                        let Some(pos) = st.grid_pos_at(x, y) else {
+                            st.selection = None;
+                            st.drag = None;
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                            return;
+                        };
+                        // Multi-click detection.
+                        let mut count = 1u8;
+                        if let Some((t, px, py, btn, c)) = st.last_click {
+                            if btn == button
+                                && now.duration_since(t) < Duration::from_millis(450)
+                                && (x - px).hypot(y - py) <= 8.0 * st.scale_factor
+                            {
+                                count = (c % 3) + 1;
+                            }
+                        }
+                        st.last_click = Some((now, x, y, button, count));
+                        let cols = st.term.cols;
+                        match count {
+                            2 => {
+                                let span = st.term.row_abs(pos.line).map(|row| {
+                                    let (s, e) = word_span(row, pos.col, cols);
+                                    (s, e)
+                                });
+                                if let Some((s, e)) = span {
+                                    st.selection = Some(Selection {
+                                        anchor: GridPos {
+                                            line: pos.line,
+                                            col: s,
+                                        },
+                                        head: GridPos {
+                                            line: pos.line,
+                                            col: e,
+                                        },
+                                    });
+                                    st.drag = None;
+                                    if cfg_snapshot.behavior.copy_on_select {
+                                        self.copy_selection();
+                                    }
+                                }
+                            }
+                            3 => {
+                                let (start_line, end_line) =
+                                    logical_line_bounds(&st.term, pos.line);
+                                st.selection = Some(Selection {
+                                    anchor: GridPos {
+                                        line: start_line,
+                                        col: 0,
+                                    },
+                                    head: GridPos {
+                                        line: end_line,
+                                        col: cols - 1,
+                                    },
+                                });
+                                st.drag = None;
+                                if cfg_snapshot.behavior.copy_on_select {
+                                    self.copy_selection();
+                                }
+                            }
+                            _ => {
+                                if shift {
+                                    if let Some(sel) = st.selection {
+                                        st.selection = Some(Selection {
+                                            anchor: sel.anchor,
+                                            head: pos,
+                                        });
+                                    } else {
+                                        st.drag = Some(DragSel {
+                                            anchor: pos,
+                                            head: pos,
+                                            has_range: false,
+                                        });
+                                    }
+                                } else {
+                                    st.selection = None;
+                                    st.drag = Some(DragSel {
+                                        anchor: pos,
+                                        head: pos,
+                                        has_range: false,
+                                    });
+                                }
+                            }
+                        }
+                        // Clicking the terminal gives it keyboard focus for IME.
+                        if let Some(w) = &self.window {
+                            w.focus_window();
+                            w.request_redraw();
+                        }
+                    }
+                    MouseButton::Middle => {
+                        // Primary selection paste.
+                        let text = st.clipboard_text(true);
+                        if !text.is_empty() {
+                            self.send_paste_text(&text, now);
+                        }
+                    }
+                    MouseButton::Right => {
+                        self.open_menu(x, y, now);
+                    }
+                    _ => {}
+                }
+            }
+            ElementState::Released => {
+                let btn_code: Option<u8> = match button {
+                    MouseButton::Left => Some(0),
+                    MouseButton::Middle => Some(1),
+                    MouseButton::Right => Some(2),
+                    _ => None,
+                };
+                if let Some(code) = btn_code {
+                    let bit = 1u8 << code;
+                    if st.reported_buttons & bit != 0 {
+                        st.reported_buttons &= !bit;
+                        if let Some(pos) = st.grid_pos_at(x, y) {
+                            if let Some(seq) = encode_mouse_button(&st.term, code, pos, false, mods)
+                            {
+                                let _ = st.pty.write_all(&seq);
+                            }
+                        }
+                    }
+                }
+                if button == MouseButton::Left {
+                    if let Some(drag) = st.drag.take() {
+                        if drag.has_range {
+                            st.selection = Some(Selection {
+                                anchor: drag.anchor,
+                                head: drag.head,
+                            });
+                            if cfg_snapshot.behavior.copy_on_select {
+                                self.copy_selection();
+                            }
+                        } else {
+                            // A plain click only places the cursor; no highlight.
+                            st.selection = None;
+                        }
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_wheel(&mut self, delta: MouseScrollDelta) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let (dy_lines, from_pixels) = match delta {
+            MouseScrollDelta::LineDelta(_x, y) => (y, false),
+            MouseScrollDelta::PixelDelta(p) => (p.y as f32, true),
+        };
+        if dy_lines == 0.0 {
+            return;
+        }
+        // Ctrl+wheel zooms the font instead of scrolling/mouse reporting.
+        if st.mods.ctrl {
+            let zoom_delta = if from_pixels {
+                dy_lines / 60.0
+            } else {
+                dy_lines
+            };
+            st.zoom_accum += zoom_delta;
+            let steps = st.zoom_accum.trunc();
+            st.zoom_accum -= steps;
+            if steps != 0.0 {
+                self.zoom_font(steps);
+            }
+            return;
+        }
+        st.zoom_accum = 0.0;
+        let wheel_lines = self.config.scrolling.wheel_lines;
+        let cell_h = st.font.cell_h.max(1.0);
+
+        // Wheel reporting when the application captured the mouse.
+        if st.term.modes.mouse_mode != MouseMode::Off && !st.mods.shift {
+            let (button, dir) = if dy_lines > 0.0 {
+                (64u8, 1.0f32)
+            } else {
+                (65u8, -1.0f32)
+            };
+            if let Some(pos) = st.grid_pos_at(
+                st.last_mouse_pos.map(|p| p.0).unwrap_or(st.pad_x + 1.0),
+                st.last_mouse_pos.map(|p| p.1).unwrap_or(st.pad_y + 1.0),
+            ) {
+                if let Some(seq) = encode_mouse_button(&st.term, button, pos, true, st.mods) {
+                    let _ = st.pty.write_all(&seq);
+                }
+            }
+            let _ = dir;
+            return;
+        }
+
+        // Alternate screen without mouse tracking (less, man, editors):
+        // translate wheel motion into cursor up/down keys so paging apps scroll.
+        if st.term.alt_active {
+            let up = dy_lines > 0.0;
+            let steps = if from_pixels {
+                (dy_lines.abs() / cell_h).ceil() as usize
+            } else {
+                (dy_lines.abs() * wheel_lines).round() as usize
+            }
+            .clamp(1, 40);
+            let seq: &[u8] = match (up, st.term.modes.app_cursor_keys) {
+                (true, true) => b"\x1bOA",
+                (false, true) => b"\x1bOB",
+                (true, false) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+            };
+            let mut data = Vec::with_capacity(seq.len() * steps);
+            for _ in 0..steps {
+                data.extend_from_slice(seq);
+            }
+            let _ = st.pty.write_all(&data);
+            st.blink_origin = now;
+            return;
+        }
+
+        let delta_off = if from_pixels {
+            // Winit: positive y means content should move down, i.e. reveal
+            // earlier lines (increase our scrollback offset).
+            st.scroll_accum += dy_lines / cell_h;
+            let whole = st.scroll_accum.trunc();
+            st.scroll_accum -= whole;
+            whole
+        } else {
+            // LineDelta: positive y = content moves down (wheel up).
+            st.scroll_accum = 0.0;
+            dy_lines * wheel_lines
+        };
+        if delta_off == 0.0 {
+            return;
+        }
+        let max = st.term.max_display_offset() as f32;
+        let target = (st.scroll.target + delta_off).clamp(0.0, max);
+        self.set_scroll_target(target, now, true);
+    }
+}
+
+// -------------------------------------------------------------------------
+// Grid / selection / link helpers on State
+// -------------------------------------------------------------------------
+
+fn logical_line_bounds(term: &Terminal, line: usize) -> (usize, usize) {
+    let total = term.line_count();
+    if total == 0 {
+        return (line, line);
+    }
+    let mut start = line.min(total - 1);
+    while start > 0 {
+        if let Some(prev) = term.row_abs(start - 1) {
+            if prev.wrapped {
+                start -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut end = line.min(total - 1);
+    // Do not cross the alt-screen boundary into history.
+    let limit = if term.alt_active {
+        term.screen_start() + term.alt_screen.len()
+    } else {
+        total
+    };
+    while end + 1 < limit {
+        if let Some(cur) = term.row_abs(end) {
+            if cur.wrapped {
+                end += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    (start, end)
+}
+
+impl State {
+    /// Update hover state (find bar buttons, menu items, Ctrl+hover links) and
+    /// the window cursor icon. Returns true if a redraw is needed.
+    pub fn update_hover_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        ctrl: bool,
+        open_urls: bool,
+        window: Option<&Arc<Window>>,
+    ) -> bool {
+        let mut need_redraw = false;
+        let mut icon = CursorIcon::Default;
+        let mut new_link: Option<HoverLink> = None;
+
+        // Menu hover (highest priority).
+        let mut menu_hover_changed = false;
+        let mut over_menu = false;
+        if let Some(menu) = self.menu.as_mut() {
+            let mut found = None;
+            for &(rx, ry, rw, rh, idx) in &menu.rects {
+                if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+                    if let Some(e) = menu.entries.get(idx) {
+                        if e.enabled {
+                            found = Some(idx);
+                            over_menu = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            if found != menu.hover {
+                menu.hover = found;
+                menu_hover_changed = true;
+            }
+            if over_menu {
+                icon = CursorIcon::Pointer;
+            }
+        }
+        if menu_hover_changed {
+            need_redraw = true;
+        }
+
+        // Find bar hover.
+        let mut search_hover_new = SearchHover::None;
+        let mut over_search_ui = false;
+        if self.search.open {
+            if let Some(hit) = self.search_hits.hit(x, y) {
+                if self.search_hits.in_bar(x, y) {
+                    over_search_ui = true;
+                    search_hover_new = hit;
+                    if hit != SearchHover::None {
+                        icon = CursorIcon::Pointer;
+                    } else {
+                        icon = CursorIcon::Text;
+                    }
+                }
+            }
+            if search_hover_new != self.search_hover {
+                self.search_hover = search_hover_new;
+                need_redraw = true;
+            }
+        }
+
+        // Terminal grid hover (Ctrl+link).
+        if !over_menu && !over_search_ui && self.menu.is_none() {
+            if let Some(pos) = self.grid_pos_at(x, y) {
+                if icon == CursorIcon::Default {
+                    icon = CursorIcon::Text;
+                }
+                if ctrl && open_urls {
+                    new_link = find_link_at(&self.term, pos);
+                    if new_link.is_some() {
+                        icon = CursorIcon::Pointer;
+                    }
+                }
+            }
+        }
+
+        if new_link != self.hover_url {
+            self.hover_url = new_link;
+            need_redraw = true;
+        }
+        let prev_icon = self.cursor_icon;
+        if let Some(w) = window {
+            if icon != prev_icon {
+                self.cursor_icon = icon;
+                w.set_cursor(icon);
+            }
+        } else {
+            self.cursor_icon = icon;
+        }
+        need_redraw
+    }
+}
+
+/// Locate an OSC 8 hyperlink or a plain URL (http/https/file/www) under `pos`.
+fn find_link_at(term: &Terminal, pos: GridPos) -> Option<HoverLink> {
+    let row = term.row_abs(pos.line)?;
+    let cols = row.cells.len();
+    if cols == 0 || pos.col >= cols {
+        return None;
+    }
+    let mut col = pos.col;
+    if cell_width(&row.cells[col]) == 0 && col > 0 {
+        col -= 1;
+    }
+
+    // OSC 8 hyperlink: extend across contiguous cells with the same link id.
+    if let Some(id) = row
+        .link(col)
+        .or_else(|| if col > 0 { row.link(col - 1) } else { None })
+    {
+        if let Some(url) = term.hyperlink_uri(id) {
+            if !url.is_empty() {
+                let mut start = col;
+                while start > 0 {
+                    let prev = start - 1;
+                    if row.link(prev) == Some(id) {
+                        start = prev;
+                    } else if cell_width(&row.cells[prev]) == 0
+                        && prev > 0
+                        && row.link(prev - 1) == Some(id)
+                    {
+                        start = prev - 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut end = col;
+                loop {
+                    if end + 1 >= cols {
+                        break;
+                    }
+                    let next = end + 1;
+                    let is_lead = cell_width(&row.cells[next]) != 0;
+                    if row.link(next) == Some(id) {
+                        end = next;
+                        if is_lead && cell_width(&row.cells[next]) == 2 {
+                            end = (next + 1).min(cols - 1);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                return Some(HoverLink {
+                    line: pos.line,
+                    start_col: start,
+                    end_col: (end + 1).min(cols),
+                    url: url.to_string(),
+                });
+            }
+        }
+    }
+
+    // Plain-text URL detection on the row.
+    // Build characters with their source cell column and width.
+    let mut chars: Vec<(char, usize, usize)> = Vec::new();
+    let mut c = 0usize;
+    while c < cols {
+        let w = cell_width(&row.cells[c]);
+        if w == 0 {
+            c += 1;
+            continue;
+        }
+        let span = if w >= 2 { 2 } else { 1 };
+        let text = row.cell_text(c);
+        for ch in text.chars() {
+            chars.push((ch, c, span));
+        }
+        c += 1;
+    }
+    if chars.is_empty() {
+        return None;
+    }
+    let ascii: Vec<char> = chars
+        .iter()
+        .map(|(ch, _, _)| ch.to_ascii_lowercase())
+        .collect();
+    let prefixes = ["http://", "https://", "file://", "www."];
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut matched = None;
+        for p in prefixes {
+            let plen = p.len();
+            if i + plen <= ascii.len() && ascii[i..i + plen].iter().copied().eq(p.chars()) {
+                // Require a word boundary before the URL.
+                if i == 0 || !chars[i - 1].0.is_alphanumeric() {
+                    matched = Some(plen);
+                    break;
+                }
+            }
+        }
+        if let Some(plen) = matched {
+            let mut end = i + plen;
+            while end < chars.len() {
+                let ch = chars[end].0;
+                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                    break;
+                }
+                end += 1;
+            }
+            // Trim trailing punctuation that is unlikely to be part of the URL.
+            while end > i + plen {
+                let ch = chars[end - 1].0;
+                if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            if end > i + plen {
+                let start_col = chars[i].1;
+                let last = chars[end - 1];
+                let end_col = last.1 + last.2;
+                if col >= start_col && col < end_col {
+                    let raw: String = chars[i..end].iter().map(|(ch, _, _)| *ch).collect();
+                    let url = if raw.to_ascii_lowercase().starts_with("www.") {
+                        format!("https://{raw}")
+                    } else {
+                        raw
+                    };
+                    return Some(HoverLink {
+                        line: pos.line,
+                        start_col,
+                        end_col,
+                        url,
+                    });
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+// -------------------------------------------------------------------------
+// Mouse reporting encoding
+// -------------------------------------------------------------------------
+
+fn mouse_coords(term: &Terminal, pos: GridPos) -> (usize, usize) {
+    let screen_start = term.screen_start();
+    let row = pos
+        .line
+        .saturating_sub(screen_start)
+        .min(term.rows.saturating_sub(1));
+    let mut col = pos.col.min(term.cols.saturating_sub(1));
+    if let Some(r) = term.active_grid().get(row) {
+        if col < r.cells.len() && cell_width(&r.cells[col]) == 0 && col > 0 {
+            col -= 1;
+        }
+    }
+    (col + 1, row + 1)
+}
+
+fn modifier_bits(mods: Mods) -> u8 {
+    (if mods.shift { 4 } else { 0 })
+        | (if mods.alt { 8 } else { 0 })
+        | (if mods.ctrl { 16 } else { 0 })
+}
+
+fn encode_mouse_event(
+    term: &Terminal,
+    button_code: u8,
+    pos: GridPos,
+    press: bool,
+    motion: bool,
+    mods: Mods,
+) -> Option<Vec<u8>> {
+    let enc = term.modes.mouse_encoding;
+    let (cx, cy) = mouse_coords(term, pos);
+    let mod_bits = modifier_bits(mods);
+    let mut cb = button_code + mod_bits;
+    if motion {
+        cb += 32;
+    }
+    if !press && enc != MouseEncoding::Sgr {
+        // Legacy release: button 3 ("no button") with modifiers preserved.
+        cb = 3 + mod_bits + if motion { 32 } else { 0 };
+    }
+    match enc {
+        MouseEncoding::Sgr => {
+            Some(format!("\x1b[<{cb};{cx};{cy}{}", if press { 'M' } else { 'm' }).into_bytes())
+        }
+        MouseEncoding::X10 => {
+            if !press {
+                return None;
+            }
+            let vals = [32u32 + cb as u32, 32 + cx as u32, 32 + cy as u32];
+            if vals.iter().any(|&v| v > 255) {
+                return None;
+            }
+            Some(vec![
+                0x1b,
+                b'[',
+                b'M',
+                vals[0] as u8,
+                vals[1] as u8,
+                vals[2] as u8,
+            ])
+        }
+        MouseEncoding::Utf8 => {
+            if !press {
+                return None;
+            }
+            let mut out = vec![0x1b, b'[', b'M'];
+            for v in [32u32 + cb as u32, 32 + cx as u32, 32 + cy as u32] {
+                let ch = char::from_u32(v.min(0x10FFFF)).unwrap_or('?');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            Some(out)
+        }
+        MouseEncoding::Urxvt => Some(format!("\x1b[{};{};{}M", cb + 32, cx, cy).into_bytes()),
+    }
+}
+
+fn encode_mouse_button(
+    term: &Terminal,
+    button: u8,
+    pos: GridPos,
+    press: bool,
+    mods: Mods,
+) -> Option<Vec<u8>> {
+    encode_mouse_event(term, button, pos, press, false, mods)
+}
+
+fn encode_mouse_motion(
+    term: &Terminal,
+    pos: GridPos,
+    reported_buttons: u8,
+    mods: Mods,
+) -> Option<Vec<u8>> {
+    let button = if reported_buttons & 1 != 0 {
+        0
+    } else if reported_buttons & 2 != 0 {
+        1
+    } else if reported_buttons & 4 != 0 {
+        2
+    } else {
+        3
+    };
+    encode_mouse_event(term, button, pos, true, true, mods)
+}

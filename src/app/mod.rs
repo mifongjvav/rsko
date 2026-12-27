@@ -1,0 +1,1491 @@
+//! Application state, window lifecycle, event dispatch and animation driver.
+//!
+//! SPDX-License-Identifier: MPL-2.0
+
+mod clipboard;
+mod cursor;
+mod fade;
+mod input;
+mod render;
+mod vfx;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::ModifiersState;
+#[cfg(target_os = "linux")]
+use winit::platform::wayland::WindowAttributesExtWayland;
+#[cfg(windows)]
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::window::{CursorIcon, Icon as WinitIcon, Theme as WinitTheme, Window};
+
+use crate::config::{Config, CursorBlinkStyle, CursorShapeConfig, WindowBackdrop};
+use crate::font::FontEngine;
+use crate::pty::{PtySession, UserEvent};
+use crate::renderer::Renderer;
+use crate::search::SearchState;
+use crate::term::input::Mods;
+
+use crate::term::{CursorShape, Terminal};
+use crate::theme::Theme;
+use cursor::CursorAnim;
+use fade::TextFade;
+use vfx::VfxSystem;
+
+// -------------------------------------------------------------------------
+// Small UI state types
+// -------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GridPos {
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Selection {
+    pub anchor: GridPos,
+    pub head: GridPos,
+}
+
+impl Selection {
+    pub fn normalized(&self) -> (GridPos, GridPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DragSel {
+    pub anchor: GridPos,
+    pub head: GridPos,
+    pub has_range: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollAnim {
+    pub visual: f32,
+    pub target: f32,
+    /// Skip decay for the first rendered frame after a fresh output-scroll
+    /// impulse so an idle gap before the impulse does not eat the animation.
+    pub skip_decay: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchHover {
+    None,
+    Prev,
+    Next,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchHits {
+    pub prev: [f32; 4],
+    pub next: [f32; 4],
+    pub close: [f32; 4],
+    pub bar: [f32; 4],
+}
+
+impl SearchHits {
+    fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
+        rect[2] > 0.0
+            && rect[3] > 0.0
+            && x >= rect[0]
+            && x <= rect[0] + rect[2]
+            && y >= rect[1]
+            && y <= rect[1] + rect[3]
+    }
+    pub fn hit(&self, x: f32, y: f32) -> Option<SearchHover> {
+        if Self::contains(self.close, x, y) {
+            Some(SearchHover::Close)
+        } else if Self::contains(self.prev, x, y) {
+            Some(SearchHover::Prev)
+        } else if Self::contains(self.next, x, y) {
+            Some(SearchHover::Next)
+        } else if Self::contains(self.bar, x, y) {
+            Some(SearchHover::None)
+        } else {
+            None
+        }
+    }
+    pub fn in_bar(&self, x: f32, y: f32) -> bool {
+        Self::contains(self.bar, x, y)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    ClearScrollback,
+}
+
+#[derive(Debug, Clone)]
+pub struct MenuEntry {
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub action: Option<MenuAction>,
+    pub enabled: bool,
+}
+
+pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry {
+            label: "复制",
+            shortcut: "Ctrl+Shift+C",
+            action: Some(MenuAction::Copy),
+            enabled: has_selection,
+        },
+        MenuEntry {
+            label: "粘贴",
+            shortcut: "Ctrl+Shift+V",
+            action: Some(MenuAction::Paste),
+            enabled: true,
+        },
+        MenuEntry {
+            label: "全选",
+            shortcut: "Ctrl+Shift+A",
+            action: Some(MenuAction::SelectAll),
+            enabled: true,
+        },
+        MenuEntry {
+            label: "查找…",
+            shortcut: "Ctrl+Shift+F",
+            action: Some(MenuAction::Find),
+            enabled: true,
+        },
+        MenuEntry {
+            label: "",
+            shortcut: "",
+            action: None,
+            enabled: false,
+        },
+        MenuEntry {
+            label: "清除回滚历史",
+            shortcut: "",
+            action: Some(MenuAction::ClearScrollback),
+            enabled: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenu {
+    /// Anchor position (physical pixels) where the right click happened.
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub entries: Vec<MenuEntry>,
+    /// Index of the hovered / keyboard-selected entry.
+    pub hover: Option<usize>,
+    /// Clickable rectangles computed during rendering: x, y, w, h, entry index.
+    pub rects: Vec<(f32, f32, f32, f32, usize)>,
+}
+
+impl ContextMenu {
+    pub fn step(&mut self, forward: bool) {
+        let count = self.entries.len();
+        if count == 0 {
+            return;
+        }
+        let mut idx = self.hover;
+        for _ in 0..count {
+            idx = Some(match (idx, forward) {
+                (Some(i), true) => (i + 1) % count,
+                (Some(i), false) => (i + count - 1) % count,
+                (None, true) => 0,
+                (None, false) => count - 1,
+            });
+            if let Some(i) = idx {
+                if let Some(e) = self.entries.get(i) {
+                    if e.action.is_some() && e.enabled {
+                        self.hover = Some(i);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoverLink {
+    pub line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub url: String,
+}
+
+pub struct LaunchOptions {
+    pub cwd: Option<PathBuf>,
+    pub command: Vec<String>,
+}
+
+#[cfg(windows)]
+mod win_backdrop {
+    //! Windows 11 DWM system backdrop (Mica / Mica Alt / Acrylic) with an
+    //! automatic Windows 10 Acrylic fallback through SetWindowCompositionAttribute.
+
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    use crate::config::WindowBackdrop;
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttributeData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(*mut c_void, *mut WindowCompositionAttributeData) -> i32;
+
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+    const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+    const DWMSBT_NONE: i32 = 1;
+    const DWMSBT_MAINWINDOW: i32 = 2;
+    const DWMSBT_TRANSIENTWINDOW: i32 = 3;
+    const DWMSBT_TABBEDWINDOW: i32 = 4;
+
+    fn hwnd(window: &Window) -> Option<*mut c_void> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut c_void),
+            _ => None,
+        }
+    }
+
+    fn system_value(backdrop: WindowBackdrop) -> i32 {
+        match backdrop {
+            WindowBackdrop::None => DWMSBT_NONE,
+            WindowBackdrop::Mica => DWMSBT_MAINWINDOW,
+            WindowBackdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
+            WindowBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        }
+    }
+
+    unsafe fn set_accent(hwnd: *mut c_void, state: u32, flags: u32, gradient: u32) -> bool {
+        let module = unsafe { GetModuleHandleA(c"user32.dll".as_ptr().cast()) };
+        if module.is_null() {
+            return false;
+        }
+        let Some(proc) =
+            (unsafe { GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast()) })
+        else {
+            return false;
+        };
+        let func: SetWindowCompositionAttributeFn = unsafe { std::mem::transmute(proc) };
+        let mut policy = AccentPolicy {
+            accent_state: state,
+            accent_flags: flags,
+            gradient_color: gradient,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttributeData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &mut policy as *mut _ as *mut c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        unsafe { func(hwnd, &mut data) != 0 }
+    }
+
+    pub fn apply(window: &Window, backdrop: WindowBackdrop) {
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        if backdrop == WindowBackdrop::None {
+            let none = system_value(WindowBackdrop::None);
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    &none as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+                set_accent(hwnd, ACCENT_DISABLED, 0, 0);
+            }
+            return;
+        }
+
+        let value = system_value(backdrop);
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                &value as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if hr >= 0 {
+            unsafe {
+                set_accent(hwnd, ACCENT_DISABLED, 0, 0);
+            }
+            return;
+        }
+
+        // Windows 10 fallback: Acrylic backdrop via the user32 composition API.
+        // ABGR gradient; a tiny alpha is required for Acrylic to stay enabled,
+        // while the terminal paints its own themed background with `opacity`.
+        let gradient = 0x0100_0000u32;
+        let ok = unsafe { set_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, 0, gradient) };
+        if !ok {
+            unsafe {
+                set_accent(hwnd, ACCENT_ENABLE_BLURBEHIND, 2, 0);
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// State
+// -------------------------------------------------------------------------
+
+pub struct State {
+    pub renderer: Renderer,
+    pub font: FontEngine,
+    pub term: Terminal,
+    pub parser: vte::Parser,
+    pub pty: PtySession,
+
+    pub scale_factor: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub cols: usize,
+    pub rows: usize,
+
+    pub now: Instant,
+    pub last_frame: Instant,
+
+    pub scroll: ScrollAnim,
+    pub scroll_accum: f32,
+    pub zoom_accum: f32,
+    pub scrollbar_alpha: f32,
+    pub last_scroll_activity: Instant,
+
+    pub cursor: CursorAnim,
+    pub vfx: VfxSystem,
+    pub text_fade: TextFade,
+    pub blink_origin: Instant,
+    pub search_blink_origin: Instant,
+    /// Blink phases as of the last rendered frame, used by the event loop to
+    /// notice when a scheduled blink boundary has been reached.
+    pub last_cursor_phase: bool,
+    pub last_search_phase: bool,
+
+    pub focused: bool,
+    pub mods: Mods,
+    pub ime_preedit: String,
+
+    pub selection: Option<Selection>,
+    pub drag: Option<DragSel>,
+    pub last_click: Option<(Instant, f32, f32, MouseButton, u8)>,
+
+    pub search: SearchState,
+    pub search_anim: f32,
+    pub search_hover: SearchHover,
+    pub search_hits: SearchHits,
+
+    pub menu: Option<ContextMenu>,
+    pub menu_anim: f32,
+
+    pub hover_url: Option<HoverLink>,
+    pub cursor_icon: CursorIcon,
+    pub last_mouse_pos: Option<(f32, f32)>,
+    pub reported_buttons: u8,
+    pub last_motion_cell: Option<(usize, usize)>,
+
+    pub last_epoch: u64,
+    pub last_title: String,
+    pub clipboard_cache: String,
+    pub primary_cache: String,
+}
+
+pub struct App {
+    pub config: Config,
+    pub config_path: std::path::PathBuf,
+    pub config_text: String,
+    pub next_config_poll: Instant,
+    pub launch: LaunchOptions,
+    pub window: Option<Arc<Window>>,
+    pub state: Option<State>,
+    pub proxy: EventLoopProxy<UserEvent>,
+    pub gpu_power: String,
+}
+
+impl App {
+    pub fn new(
+        config: Config,
+        config_path: std::path::PathBuf,
+        launch: LaunchOptions,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Self {
+        let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        Self {
+            config,
+            config_path,
+            config_text,
+            next_config_poll: Instant::now() + Duration::from_millis(400),
+            launch,
+            window: None,
+            state: None,
+            proxy,
+            gpu_power: std::env::var("RSKO_GPU_POWER").unwrap_or_else(|_| "high".into()),
+        }
+    }
+
+    /// Poll the config file (called from `about_to_wait`). On a successful
+    /// parse/validation the new settings are applied live; on failure the old
+    /// config stays active and the error is logged once per edit.
+    fn reload_config_if_changed(&mut self, now: Instant) {
+        let path = self.config_path.clone();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        if text == self.config_text {
+            return;
+        }
+        self.config_text = text.clone();
+        match Config::parse_text(&text) {
+            Ok(cfg) => match Theme::from_config(&cfg.colors) {
+                Ok(_) => self.apply_config(cfg, now),
+                Err(e) => log::error!("config reload rejected (colors): {e:#}"),
+            },
+            Err(e) => log::error!("config reload rejected, keeping previous config: {e:#}"),
+        }
+    }
+
+    fn apply_config(&mut self, new_cfg: Config, now: Instant) {
+        let old_cfg = std::mem::replace(&mut self.config, new_cfg);
+        let cfg = self.config.clone();
+        let window = self.window.clone();
+        #[cfg(windows)]
+        if cfg.window.backdrop != old_cfg.window.backdrop {
+            if let Some(w) = &window {
+                win_backdrop::apply(w, cfg.window.backdrop);
+            }
+        }
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        if let Ok(theme) = Theme::from_config(&cfg.colors) {
+            st.term.theme = theme.clone();
+            st.term.base_theme = theme;
+        }
+        if cfg.font != old_cfg.font {
+            match FontEngine::new(&cfg.font, st.scale_factor) {
+                Ok(font) => {
+                    st.font = font;
+                    st.renderer.clear_atlas();
+                    st.cursor.reset();
+                    st.vfx.reset();
+                }
+                Err(e) => log::error!("config reload: font rebuild failed: {e:#}"),
+            }
+        }
+        st.pad_x = (cfg.window.padding_x * st.scale_factor).round();
+        st.pad_y = (cfg.window.padding_y * st.scale_factor).round();
+        let shape = match cfg.cursor.style {
+            CursorShapeConfig::Block => CursorShape::Block,
+            CursorShapeConfig::Bar => CursorShape::Bar,
+            CursorShapeConfig::Underline => CursorShape::Underline,
+        };
+        if st.term.default_cursor_shape != shape || st.term.default_cursor_blink != cfg.cursor.blink
+        {
+            st.term.default_cursor_shape = shape;
+            st.term.default_cursor_blink = cfg.cursor.blink;
+            st.term.cursor_shape = shape;
+            st.term.cursor_blink = cfg.cursor.blink;
+            st.cursor.reset();
+        }
+        st.text_fade.reset();
+        st.blink_origin = now;
+        st.search_blink_origin = now;
+        if let Some(w) = &window {
+            let size = w.inner_size();
+            let (ww, wh) = (size.width.max(1), size.height.max(1));
+            st.renderer.resize(ww, wh);
+            st.recompute_layout(ww, wh, &cfg);
+            if st.last_title == old_cfg.window.title {
+                w.set_title(&cfg.window.title);
+                st.last_title = cfg.window.title.clone();
+            }
+            w.request_redraw();
+        }
+        log::info!("configuration reloaded from {}", self.config_path.display());
+    }
+
+    fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        let cfg = self.config.clone();
+        let theme = Theme::from_config(&cfg.colors)?;
+        let transparent_requested = cfg.window.opacity < 1.0
+            || cfg.window.backdrop != WindowBackdrop::None
+            || cfg!(windows);
+        let window_icon = load_window_icon();
+        let attrs = Window::default_attributes()
+            .with_title(&cfg.window.title)
+            .with_inner_size(LogicalSize::new(1120.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(320.0, 200.0))
+            .with_theme(Some(WinitTheme::Dark))
+            .with_window_icon(window_icon.clone());
+        #[cfg(not(windows))]
+        let attrs = attrs.with_transparent(transparent_requested);
+        #[cfg(target_os = "linux")]
+        let attrs = attrs.with_name("rsko", "rsko");
+        #[cfg(windows)]
+        let attrs = {
+            let attrs = attrs.with_class_name("rsko").with_taskbar_icon(window_icon);
+            if crate::renderer::uses_direct_composition() {
+                attrs.with_no_redirection_bitmap(true)
+            } else {
+                attrs.with_transparent(transparent_requested)
+            }
+        };
+        let window = Arc::new(event_loop.create_window(attrs)?);
+        #[cfg(windows)]
+        win_backdrop::apply(&window, cfg.window.backdrop);
+        let sf = window.scale_factor() as f32;
+        let font = FontEngine::new(&cfg.font, sf)?;
+        let renderer = Renderer::new(window.clone(), transparent_requested, &self.gpu_power)?;
+        // Snap padding to whole physical pixels so grid lines, block elements
+        // and glyph bitmaps stay pixel-aligned.
+        let pad_x = (cfg.window.padding_x * sf).round();
+        let pad_y = (cfg.window.padding_y * sf).round();
+        let cols0 = cfg.window.cols;
+        let rows0 = cfg.window.rows;
+        let cursor_shape = match cfg.cursor.style {
+            CursorShapeConfig::Block => CursorShape::Block,
+            CursorShapeConfig::Bar => CursorShape::Bar,
+            CursorShapeConfig::Underline => CursorShape::Underline,
+        };
+        let term = Terminal::new(cols0, rows0, theme, cursor_shape, cfg.cursor.blink);
+        let desired_w = cols0 as f32 * font.cell_w + 2.0 * pad_x;
+        let desired_h = rows0 as f32 * font.cell_h + 2.0 * pad_y;
+        let _ = window.request_inner_size(PhysicalSize::new(
+            desired_w.round().max(320.0) as u32,
+            desired_h.round().max(200.0) as u32,
+        ));
+        let inner = window.inner_size();
+        let mut renderer = renderer;
+        renderer.resize(inner.width.max(1), inner.height.max(1));
+
+        let cwd = self
+            .launch
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        let cmd_ref: Option<&[String]> = if self.launch.command.is_empty() {
+            None
+        } else {
+            Some(&self.launch.command)
+        };
+        let pty = PtySession::spawn(
+            cols0,
+            rows0,
+            (cols0 as f32 * font.cell_w).round() as usize,
+            (rows0 as f32 * font.cell_h).round() as usize,
+            &cfg.shell,
+            cmd_ref,
+            cwd.as_deref(),
+            self.proxy.clone(),
+        )?;
+
+        let now = Instant::now();
+        let mut st = State {
+            renderer,
+            font,
+            term,
+            parser: vte::Parser::new(),
+            pty,
+            scale_factor: sf,
+            pad_x,
+            pad_y,
+            cols: cols0,
+            rows: rows0,
+            now,
+            last_frame: now,
+            scroll: ScrollAnim::default(),
+            scroll_accum: 0.0,
+            zoom_accum: 0.0,
+            scrollbar_alpha: 0.0,
+            last_scroll_activity: now - Duration::from_secs(5),
+            cursor: CursorAnim::new(),
+            vfx: VfxSystem::new(),
+            text_fade: TextFade::new(),
+            blink_origin: now,
+            search_blink_origin: now,
+            last_cursor_phase: true,
+            last_search_phase: true,
+            focused: true,
+            mods: Mods::default(),
+            ime_preedit: String::new(),
+            selection: None,
+            drag: None,
+            last_click: None,
+            search: SearchState::new(),
+            search_anim: 0.0,
+            search_hover: SearchHover::None,
+            search_hits: SearchHits::default(),
+            menu: None,
+            menu_anim: 0.0,
+            hover_url: None,
+            cursor_icon: CursorIcon::Text,
+            last_mouse_pos: None,
+            reported_buttons: 0,
+            last_motion_cell: None,
+            last_epoch: 0,
+            last_title: cfg.window.title.clone(),
+            clipboard_cache: String::new(),
+            primary_cache: String::new(),
+        };
+        let _ = window.set_ime_allowed(true);
+        let _ = window.set_ime_cursor_area(
+            winit::dpi::PhysicalPosition::new(pad_x as i32, pad_y as i32),
+            winit::dpi::PhysicalSize::new(st.font.cell_w as u32, st.font.cell_h as u32),
+        );
+        st.recompute_layout(inner.width.max(1), inner.height.max(1), &cfg);
+        st.last_frame = Instant::now();
+        st.blink_origin = st.last_frame;
+        st.search_blink_origin = st.last_frame;
+
+        log::info!(
+            "rsko {} ready: {}x{} cells, font {} (cell {:.1}x{:.1}px @ {:.0}%), {}x{} window, gpu {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            st.term.cols,
+            st.term.rows,
+            st.font.families_hint(),
+            st.font.cell_w,
+            st.font.cell_h,
+            sf * 100.0,
+            inner.width,
+            inner.height,
+            st.renderer.adapter_name(),
+            st.renderer.backend_name(),
+        );
+
+        self.window = Some(window);
+        self.state = Some(st);
+        Ok(())
+    }
+}
+
+impl State {
+    pub fn sync_epoch(&mut self) {
+        if self.term.buffer_epoch != self.last_epoch {
+            self.last_epoch = self.term.buffer_epoch;
+            self.selection = None;
+            self.drag = None;
+            self.hover_url = None;
+            self.scroll.visual = 0.0;
+            self.scroll.target = 0.0;
+            self.scroll.skip_decay = false;
+            self.scroll_accum = 0.0;
+            self.zoom_accum = 0.0;
+            self.cursor.reset();
+            self.vfx.reset();
+            self.text_fade.reset();
+            self.search.on_epoch_change(&self.term);
+            self.reported_buttons = 0;
+        }
+    }
+
+    pub fn recompute_layout(&mut self, win_w: u32, win_h: u32, cfg: &Config) {
+        let cell_w = self.font.cell_w;
+        let cell_h = self.font.cell_h;
+        let avail_w = (win_w as f32 - 2.0 * self.pad_x).max(cell_w);
+        let avail_h = (win_h as f32 - 2.0 * self.pad_y).max(cell_h);
+        let cols = (avail_w / cell_w).floor().max(1.0) as usize;
+        let rows = (avail_h / cell_h).floor().max(1.0) as usize;
+        let cols = cols.clamp(2, 2000);
+        let rows = rows.clamp(1, 1000);
+        if cols != self.term.cols || rows != self.term.rows {
+            self.term.resize(cols, rows);
+            let px_w = (cols as f32 * cell_w).round() as usize;
+            let px_h = (rows as f32 * cell_h).round() as usize;
+            self.term.set_pixel_size(px_w, px_h);
+            self.pty.resize(cols, rows, px_w, px_h);
+            self.cols = cols;
+            self.rows = rows;
+            self.sync_epoch();
+            self.scroll.visual = 0.0;
+            self.scroll.target = 0.0;
+            self.scroll_accum = 0.0;
+            self.hover_url = None;
+            self.drag = None;
+            self.selection = None;
+        }
+        let _ = cfg;
+    }
+
+    pub fn cell_size(&self) -> (f32, f32) {
+        (self.font.cell_w, self.font.cell_h)
+    }
+
+    /// Convert a pixel position to a grid cell. Rows use the logical target
+    /// scroll offset (clicks never land mid-animation by accident).
+    pub fn grid_pos_at(&self, px: f32, py: f32) -> Option<GridPos> {
+        let (cw, ch) = self.cell_size();
+        let gx = px - self.pad_x;
+        let gy = py - self.pad_y;
+        if gx < 0.0 || gy < 0.0 {
+            return None;
+        }
+        let col = (gx / cw).floor() as usize;
+        let vis_row = (gy / ch).floor() as usize;
+        if col >= self.term.cols || vis_row >= self.term.rows {
+            return None;
+        }
+        let h = self.term.history.len();
+        let line = if self.term.alt_active {
+            h + vis_row
+        } else {
+            let top = h.saturating_sub(self.term.display_offset);
+            top.saturating_add(vis_row)
+        };
+        if line >= self.term.line_count() {
+            return None;
+        }
+        Some(GridPos { line, col })
+    }
+
+    /// Current cursor blink pulse in `[0, 1]` (1 = fully visible). Used by
+    /// the renderer for the breathing / vertical-expand animation.
+    pub fn cursor_blink_pulse(&self, cfg: &Config, now: Instant) -> f32 {
+        if !self.focused || !self.term.cursor_blink {
+            return 1.0;
+        }
+        let interval = cfg.cursor.blink_interval_ms.max(100) as f32 / 1000.0;
+        let elapsed = now
+            .saturating_duration_since(self.blink_origin)
+            .as_secs_f32();
+        cursor::blink_pulse(cfg.cursor.blink_style, elapsed, interval)
+    }
+
+    pub fn cursor_visible_phase(&self, cfg: &Config, now: Instant) -> bool {
+        self.cursor_blink_pulse(cfg, now) > 0.001
+    }
+
+    /// True while the cursor blink animation needs continuous frame updates
+    /// (smooth / expand styles while the blinking cursor is on screen).
+    pub fn cursor_blink_animating(&self, cfg: &Config) -> bool {
+        self.focused
+            && self.term.cursor_blink
+            && self.term.cursor_visible
+            && !matches!(cfg.cursor.blink_style, CursorBlinkStyle::Blink)
+            && (self.term.alt_active || self.term.display_offset == 0)
+    }
+
+    pub fn search_caret_visible(&self, cfg: &Config, now: Instant) -> bool {
+        if !self.focused || !cfg.cursor.blink {
+            return true;
+        }
+        let interval = cfg.cursor.blink_interval_ms.max(100) as u128;
+        let elapsed = now.duration_since(self.search_blink_origin).as_millis();
+        (elapsed / interval) % 2 == 0
+    }
+
+    /// Advance time-based animations. Called at the start of every rendered frame.
+    pub fn update_animations(&mut self, cfg: &Config, now: Instant) {
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        self.last_frame = now;
+        self.now = now;
+
+        // Smooth scrolling (critically-damped exponential approach).
+        if cfg.scrolling.smooth && cfg.scrolling.duration_ms > 0 {
+            let tau = (cfg.scrolling.duration_ms as f32 / 1000.0 / 3.0).max(0.005);
+            let dt_scroll = if self.scroll.skip_decay {
+                self.scroll.skip_decay = false;
+                0.0
+            } else {
+                dt
+            };
+            let k = 1.0 - (-dt_scroll / tau).exp();
+            self.scroll.visual += (self.scroll.target - self.scroll.visual) * k;
+            if (self.scroll.visual - self.scroll.target).abs() < 0.003 {
+                self.scroll.visual = self.scroll.target;
+            }
+        } else {
+            self.scroll.visual = self.scroll.target;
+            self.scroll.skip_decay = false;
+        }
+
+        // Neovide-style cursor: four corners follow the target cell with
+        // critically damped springs; trailing corners lag according to
+        // `cursor.trail_size`, and short horizontal hops animate faster.
+        let allow_ghosts =
+            self.term.cursor_visible && (self.term.alt_active || self.term.display_offset == 0);
+        let cursor_changed = self.cursor.update(
+            dt,
+            now,
+            self.term.cursor_col,
+            self.term.cursor_row,
+            self.term.cursor_shape,
+            cfg,
+            allow_ghosts,
+        );
+        if cursor_changed {
+            self.blink_origin = now;
+        }
+
+        // Neovide-style particle cursor VFX. The cell center is in
+        // grid-relative pixels; smooth scroll is applied at render time so
+        // particles stick to the text while scrolling.
+        let (cw, ch) = (self.font.cell_w, self.font.cell_h);
+        let center = [
+            (self.term.cursor_col as f32 + 0.5) * cw,
+            (self.term.cursor_row as f32 + 0.5) * ch,
+        ];
+        let cursor_on_screen =
+            self.term.cursor_visible && (self.term.alt_active || self.term.display_offset == 0);
+        let smooth_cursor = cfg.cursor.smooth && cfg.cursor.duration_ms > 0;
+        self.vfx
+            .update(dt, center, cfg, smooth_cursor, cw, ch, cursor_on_screen);
+
+        // Overlay fades.
+        let fade_s = (cfg.ui.fade_ms.max(1) as f32) / 1000.0;
+        if cfg.ui.animations && dt > 0.0 {
+            let step = dt / fade_s;
+            if self.search.open {
+                self.search_anim = (self.search_anim + step).min(1.0);
+            } else {
+                self.search_anim = 0.0;
+            }
+            if self.menu.is_some() {
+                self.menu_anim = (self.menu_anim + step).min(1.0);
+            } else {
+                self.menu_anim = 0.0;
+            }
+        } else {
+            self.search_anim = if self.search.open { 1.0 } else { 0.0 };
+            self.menu_anim = if self.menu.is_some() { 1.0 } else { 0.0 };
+        }
+
+        // Scrollbar indicator fade (delay, then linear fade).
+        if !cfg.ui.scrollbar {
+            self.scrollbar_alpha = 0.0;
+        } else {
+            let idle = now.duration_since(self.last_scroll_activity).as_secs_f32();
+            let delay = 0.45;
+            let fade = (cfg.ui.scrollbar_fade_ms.max(1) as f32) / 1000.0;
+            if idle <= delay {
+                self.scrollbar_alpha = 1.0;
+            } else if idle >= delay + fade {
+                self.scrollbar_alpha = 0.0;
+            } else {
+                self.scrollbar_alpha = (1.0 - (idle - delay) / fade).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    pub fn has_frame_animations(&self, cfg: &Config, now: Instant) -> bool {
+        if (self.scroll.visual - self.scroll.target).abs() > 0.002 {
+            return true;
+        }
+        if !self.cursor.is_settled() || self.vfx.is_active() {
+            return true;
+        }
+        if self
+            .term
+            .shaders
+            .placements()
+            .iter()
+            .any(|p| p.alt == self.term.alt_active)
+        {
+            return true;
+        }
+        if self.cursor_blink_animating(cfg) {
+            return true;
+        }
+        if cfg.ui.animations
+            && cfg.ui.text_fade_ms > 0
+            && !self.term.alt_active
+            && self.text_fade.is_active(now, cfg.ui.text_fade_ms)
+        {
+            return true;
+        }
+        if self.search.open && self.search_anim < 1.0 {
+            return true;
+        }
+        if self.menu.is_some() && self.menu_anim < 1.0 {
+            return true;
+        }
+        let ghost_life = Duration::from_secs_f32(CursorAnim::ghost_life_secs(cfg));
+        if self
+            .cursor
+            .ghosts()
+            .iter()
+            .any(|g| now.duration_since(g.born) < ghost_life)
+        {
+            return true;
+        }
+        if cfg.ui.scrollbar && self.scrollbar_alpha > 0.001 {
+            let idle = now.duration_since(self.last_scroll_activity).as_secs_f32();
+            if idle > 0.45 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn next_wake_time(&self, cfg: &Config, now: Instant) -> Option<Instant> {
+        let mut wake: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            wake = Some(match wake {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        if self.focused {
+            let interval = cfg.cursor.blink_interval_ms.max(100);
+            if self.term.cursor_blink && self.term.cursor_visible {
+                let elapsed = now.duration_since(self.blink_origin).as_millis() as u64;
+                let rem = interval - (elapsed % interval);
+                consider(now + Duration::from_millis(rem.max(1)));
+            }
+            if self.search.open && cfg.cursor.blink {
+                let elapsed = now.duration_since(self.search_blink_origin).as_millis() as u64;
+                let rem = interval - (elapsed % interval);
+                consider(now + Duration::from_millis(rem.max(1)));
+            }
+        }
+        if cfg.ui.scrollbar && self.scrollbar_alpha > 0.001 {
+            let delay = Duration::from_millis(450);
+            let start = self.last_scroll_activity + delay;
+            if start > now {
+                consider(start + Duration::from_millis(2));
+            }
+        }
+        wake
+    }
+}
+
+// -------------------------------------------------------------------------
+// ApplicationHandler
+// -------------------------------------------------------------------------
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        if let Err(e) = self.init(event_loop) {
+            eprintln!("rsko: failed to start: {e:#}");
+            log::error!("initialization failed: {e:#}");
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        if self.state.is_none() {
+            if matches!(event, WindowEvent::CloseRequested) {
+                event_loop.exit();
+            }
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                self.handle_resize(size.width, size.height);
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.handle_scale_factor(scale_factor);
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(st) = self.state.as_mut() {
+                    st.focused = focused;
+                    if !focused {
+                        st.mods = Mods::default();
+                        st.ime_preedit.clear();
+                        st.drag = None;
+                        st.hover_url = None;
+                        st.reported_buttons = 0;
+                    } else {
+                        let now = Instant::now();
+                        st.blink_origin = now;
+                        st.search_blink_origin = now;
+                    }
+                    if let Some(st) = self.state.as_mut() {
+                        st.set_cursor_icon(CursorIcon::Default, self.window.as_ref());
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let m = modifiers.state();
+                let mods = mods_from_state(m);
+                let changed = self
+                    .state
+                    .as_ref()
+                    .map(|st| st.mods != mods)
+                    .unwrap_or(false);
+                if let Some(st) = self.state.as_mut() {
+                    st.mods = mods;
+                }
+                if changed {
+                    self.refresh_hover(Instant::now());
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.handle_keyboard(event, event_loop);
+            }
+            WindowEvent::Ime(ime) => {
+                self.handle_ime(ime);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_cursor_moved(position.x as f32, position.y as f32);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(st) = self.state.as_mut() {
+                    st.last_mouse_pos = None;
+                    if st.hover_url.take().is_some() {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_button(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.handle_wheel(delta);
+            }
+            WindowEvent::RedrawRequested => {
+                self.render();
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::PtyOutput(bytes) => {
+                self.handle_pty_output(bytes);
+            }
+            UserEvent::PtyEof => {
+                if let Some(st) = self.state.as_mut() {
+                    st.pty.shutdown();
+                }
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if now >= self.next_config_poll {
+            self.next_config_poll = now + Duration::from_millis(400);
+            self.reload_config_if_changed(now);
+        }
+        let poll_at = self.next_config_poll;
+        let Some(st) = self.state.as_mut() else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(poll_at));
+            return;
+        };
+        st.now = now;
+        let cursor_phase = st.cursor_visible_phase(&self.config, now);
+        let search_phase = st.search_caret_visible(&self.config, now);
+        let blink_due = cursor_phase != st.last_cursor_phase
+            || (if st.search.open {
+                search_phase != st.last_search_phase
+            } else {
+                !st.last_search_phase
+            });
+        if st.has_frame_animations(&self.config, now) || blink_due {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+        } else if let Some(t) = st.next_wake_time(&self.config, now) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t.min(poll_at)));
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(poll_at));
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(st) = self.state.as_mut() {
+            st.pty.shutdown();
+        }
+        self.state = None;
+        self.window = None;
+    }
+}
+
+/// Decode the bundled PNG icon into a winit window/taskbar icon.
+fn load_window_icon() -> Option<WinitIcon> {
+    const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+            for px in bytes.chunks_exact(3) {
+                out.extend_from_slice(px);
+                out.push(255);
+            }
+            out
+        }
+        _ => return None,
+    };
+    WinitIcon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+fn mods_from_state(m: ModifiersState) -> Mods {
+    Mods {
+        shift: m.shift_key(),
+        ctrl: m.control_key(),
+        alt: m.alt_key(),
+        super_key: m.super_key(),
+    }
+}
+
+impl App {
+    fn handle_resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(st) = self.state.as_mut() {
+            st.renderer.resize(width, height);
+            st.recompute_layout(width, height, &self.config);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn zoom_font(&mut self, steps: f32) {
+        let old_size = self.config.font.size;
+        let new_size = zoomed_font_size(old_size, steps);
+        if (new_size - old_size).abs() < 0.001 {
+            return;
+        }
+        self.config.font.size = new_size;
+        let cfg = self.config.clone();
+        let window = self.window.clone();
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        match FontEngine::new(&cfg.font, st.scale_factor) {
+            Ok(font) => {
+                st.font = font;
+                st.pad_x = (cfg.window.padding_x * st.scale_factor).round();
+                st.pad_y = (cfg.window.padding_y * st.scale_factor).round();
+                st.renderer.clear_atlas();
+                st.cursor.reset();
+                st.vfx.reset();
+                st.text_fade.reset();
+                st.scroll.visual = 0.0;
+                st.scroll.target = 0.0;
+                st.scroll.skip_decay = false;
+                st.scroll_accum = 0.0;
+                st.zoom_accum = 0.0;
+                let (win_w, win_h) = window
+                    .as_ref()
+                    .map(|w| {
+                        let s = w.inner_size();
+                        (s.width.max(1), s.height.max(1))
+                    })
+                    .unwrap_or((1, 1));
+                st.recompute_layout(win_w, win_h, &cfg);
+                let px_w = (st.cols as f32 * st.font.cell_w).round() as usize;
+                let px_h = (st.rows as f32 * st.font.cell_h).round() as usize;
+                st.term.set_pixel_size(px_w, px_h);
+                st.pty.resize(st.cols, st.rows, px_w, px_h);
+                if let Some(w) = &window {
+                    w.request_redraw();
+                }
+                log::info!("font zoom: {:.1}pt", cfg.font.size);
+            }
+            Err(e) => {
+                self.config.font.size = old_size;
+                log::error!("font zoom failed: {e:#}");
+            }
+        }
+    }
+
+    fn handle_scale_factor(&mut self, scale_factor: f64) {
+        let sf = scale_factor as f32;
+        let cfg = self.config.clone();
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        if (sf - st.scale_factor).abs() < 1e-4 {
+            return;
+        }
+        match FontEngine::new(&cfg.font, sf) {
+            Ok(font) => {
+                st.font = font;
+                st.scale_factor = sf;
+                st.pad_x = (cfg.window.padding_x * sf).round();
+                st.pad_y = (cfg.window.padding_y * sf).round();
+                st.renderer.clear_atlas();
+                st.cursor.reset();
+                st.vfx.reset();
+                st.text_fade.reset();
+                st.scroll.visual = 0.0;
+                st.scroll.target = 0.0;
+                st.scroll.skip_decay = false;
+                let (win_w, win_h) = self
+                    .window
+                    .as_ref()
+                    .map(|w| (w.inner_size().width.max(1), w.inner_size().height.max(1)))
+                    .unwrap_or((1, 1));
+                st.recompute_layout(win_w, win_h, &cfg);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            Err(e) => log::error!("failed to rebuild fonts for new scale factor: {e:#}"),
+        }
+    }
+
+    fn handle_pty_output(&mut self, bytes: Vec<u8>) {
+        let osc52_enabled = self.config.behavior.osc52;
+        let window = self.window.clone();
+        let default_title = self.config.window.title.clone();
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let old_history = st.term.history.len();
+        let was_following = st.term.display_offset == 0 && st.scroll.target <= 0.01;
+        crate::term::parser::feed(&mut st.parser, &mut st.term, &bytes);
+        let new_history = st.term.history.len();
+
+        // Keep a scrolled-back view anchored when new lines enter scrollback.
+        let new_off = st.term.display_offset as f32;
+        if (new_off - st.scroll.target).abs() > 0.001 {
+            let diff = new_off - st.scroll.target;
+            st.scroll.visual += diff;
+            st.scroll.target = new_off;
+        }
+
+        // Smooth output scrolling: when following the live output, new lines
+        // pushed into scrollback start as a temporary visual offset that eases
+        // back to zero, so output slides up instead of jumping.
+        let added = new_history.saturating_sub(old_history) as f32;
+        let smooth_output = self.config.scrolling.smooth && self.config.scrolling.duration_ms > 0;
+        let old_visual = st.scroll.visual;
+        st.scroll.visual = smooth_output_scroll(
+            st.scroll.visual,
+            added,
+            st.rows as f32,
+            smooth_output,
+            was_following,
+            st.term.alt_active,
+        );
+        if st.scroll.visual > old_visual + 0.001 {
+            st.scroll.skip_decay = true;
+        }
+
+        // Terminal replies (DA, DSR, colors, kitty keyboard, ...).
+        if !st.term.responses.is_empty() {
+            let resp = std::mem::take(&mut st.term.responses);
+            let _ = st.pty.write_all(&resp);
+        }
+
+        // OSC 52 clipboard writes / queries.
+        if !st.term.clipboard_sets.is_empty() || !st.term.clipboard_queries.is_empty() {
+            let sets = std::mem::take(&mut st.term.clipboard_sets);
+            let queries = std::mem::take(&mut st.term.clipboard_queries);
+            clipboard::apply_osc52(st, sets, queries, osc52_enabled);
+        }
+
+        // Window title from OSC 0/2.
+        if st.term.title_changed {
+            st.term.title_changed = false;
+            let clean: String = st.term.title.chars().filter(|c| !c.is_control()).collect();
+            let title = if clean.trim().is_empty() {
+                default_title
+            } else {
+                clean
+            };
+            if title != st.last_title {
+                if let Some(w) = &window {
+                    w.set_title(&title);
+                }
+                st.last_title = title;
+            }
+        }
+        st.term.bell = false;
+
+        st.sync_epoch();
+        if st.search.open {
+            st.search.on_terminal_update(&st.term);
+        }
+        // Output should make the cursor solid again.
+        st.blink_origin = now;
+        if let Some(w) = &window {
+            w.request_redraw();
+        }
+    }
+
+    fn refresh_hover(&mut self, _now: Instant) {
+        let open_urls = self.config.behavior.open_urls;
+        let window = self.window.clone();
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let Some((x, y)) = st.last_mouse_pos else {
+            return;
+        };
+        let ctrl = st.mods.ctrl;
+        let changed = st.update_hover_at(x, y, ctrl, open_urls, window.as_ref());
+        if changed {
+            if let Some(w) = &window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn open_url_external(&self, url: &str) {
+        log::info!("opening URL {url}");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("rundll32.exe");
+            c.arg("url.dll,FileProtocolHandler").arg(url);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(url);
+            c
+        };
+        let _ = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+impl State {
+    pub fn set_cursor_icon(&mut self, icon: CursorIcon, window: Option<&Arc<Window>>) {
+        if self.cursor_icon != icon {
+            self.cursor_icon = icon;
+            if let Some(w) = window {
+                w.set_cursor(icon);
+            }
+        }
+    }
+}
+
+fn zoomed_font_size(current: f32, steps: f32) -> f32 {
+    (current + steps).clamp(6.0, 72.0)
+}
+
+/// Compute the new visual scroll offset after `added_lines` of new output.
+/// While following the live bottom, new lines are applied as a temporary
+/// scrollback offset (showing the previous frame's content) that the existing
+/// smooth-scroll animation eases back to zero. The lag is capped so fast
+/// streaming output stays close to live.
+fn smooth_output_scroll(
+    visual: f32,
+    added_lines: f32,
+    rows: f32,
+    smooth: bool,
+    following: bool,
+    alt: bool,
+) -> f32 {
+    if !smooth || !following || alt || added_lines <= 0.0 {
+        return visual;
+    }
+    let rows = rows.max(1.0);
+    // Allow up to four screens of smooth glide before falling back to a
+    // tightly bounded lag for very fast bulk output.
+    let max_lag = (rows * 4.0).clamp(4.0, 400.0);
+    (visual + added_lines).min(max_lag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{smooth_output_scroll, zoomed_font_size};
+
+    #[test]
+    fn font_zoom_steps_and_clamps() {
+        assert_eq!(zoomed_font_size(14.0, 1.0), 15.0);
+        assert_eq!(zoomed_font_size(14.0, -1.0), 13.0);
+        assert_eq!(zoomed_font_size(71.5, 2.0), 72.0);
+        assert_eq!(zoomed_font_size(6.5, -2.0), 6.0);
+    }
+
+    #[test]
+    fn output_scroll_offsets_and_caps() {
+        // One new line while at the bottom starts a 1-line offset.
+        assert_eq!(smooth_output_scroll(0.0, 1.0, 55.0, true, true, false), 1.0);
+        // Additional output accumulates while the previous ease is running.
+        assert_eq!(smooth_output_scroll(0.5, 1.0, 55.0, true, true, false), 1.5);
+        // Medium bulk output (e.g. seq 1 100 / fastfetch) keeps the previous
+        // screen and glides through all lines without jumping.
+        assert_eq!(
+            smooth_output_scroll(0.0, 100.0, 55.0, true, true, false),
+            100.0
+        );
+        assert_eq!(
+            smooth_output_scroll(15.0, 5.0, 55.0, true, true, false),
+            20.0
+        );
+        // Very fast streaming is capped at four screens (220 lines here).
+        assert_eq!(
+            smooth_output_scroll(200.0, 50.0, 55.0, true, true, false),
+            220.0
+        );
+        // No offset when scrolled back, in alt screen, or smooth scrolling off.
+        assert_eq!(
+            smooth_output_scroll(0.0, 3.0, 55.0, true, false, false),
+            0.0
+        );
+        assert_eq!(smooth_output_scroll(0.0, 3.0, 55.0, true, true, true), 0.0);
+        assert_eq!(
+            smooth_output_scroll(0.0, 3.0, 55.0, false, true, false),
+            0.0
+        );
+        assert_eq!(smooth_output_scroll(0.0, 0.0, 55.0, true, true, false), 0.0);
+    }
+}
