@@ -1,0 +1,113 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux ELF (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfreetype-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          stage="dist/rsko-linux-x86_64"
+          mkdir -p "$stage/examples" "$stage/tools"
+          cp target/release/rsko "$stage/rsko"
+          cp README.md LICENSE "$stage/"
+          cp examples/*.glsl "$stage/examples/"
+          cp tools/rsko-shader.py "$stage/tools/"
+          tar -C dist -czf rsko-linux-x86_64.tar.gz rsko-linux-x86_64
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsko-linux-x86_64
+          path: rsko-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows EXE (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config zip
+
+      - name: Install llvm-mingw
+        run: |
+          set -euo pipefail
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+          # Rust's windows-gnu target expects libgcc; llvm-mingw ships libunwind instead.
+          ln -sf libunwind.a "$RUNNER_TEMP/llvm-mingw/x86_64-w64-mingw32/lib/libgcc.a"
+          ln -sf libunwind.a "$RUNNER_TEMP/llvm-mingw/x86_64-w64-mingw32/lib/libgcc_eh.a"
+          echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Build
+        env:
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-clang
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+          RANLIB_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ranlib
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-clang
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          stage="dist/rsko-windows-x86_64"
+          mkdir -p "$stage/examples" "$stage/tools"
+          cp target/x86_64-pc-windows-gnu/release/rsko.exe "$stage/"
+          cp glslangValidator.exe glslangValidator.LICENSE.txt LICENSE README.md "$stage/"
+          cp examples/*.glsl "$stage/examples/"
+          cp tools/rsko-shader.ps1 tools/rsko-shader.py "$stage/tools/"
+          (cd dist && zip -qr rsko-windows-x86_64.zip rsko-windows-x86_64)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsko-windows-x86_64
+          path: rsko-windows-x86_64.zip
+          if-no-files-found: error
