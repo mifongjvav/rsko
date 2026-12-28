@@ -12,7 +12,7 @@ name = "rsko"
 path = "src/main.rs"
 
 [workspace]
-members = ["sdk/rsko-ext", "examples/extension-demo"]
+members = ["sdk/rsko-ext", "examples/extension-demo", "examples/extension-notify"]
 default-members = ["."]
 resolver = "2"
 

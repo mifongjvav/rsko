@@ -215,6 +215,21 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 - 回调（均为可选）：`on_startup`、`on_shutdown`、`on_config_loaded`、`on_frame`、`on_render`（通过宿主 `draw_rect`/`draw_text` 在全窗口 UI 层绘制覆盖层，不经 FXAA/TAA 模糊）、`on_key`（返回非零可拦截任意按键）、`on_pty_output`（可就地修改/缩短或丢弃 PTY 输出块）、`on_tab_created`、`on_tab_closed`、`on_tab_activated`、`on_title_changed`、`on_cwd_changed`。
 - 宿主服务：日志、`config_get`/`config_set`（点分键名如 `window.title`、`font.size`、`colors.background`，自动解析校验并热应用配置）、标签页数量/列表/信息/创建/关闭/切换、向活动或指定标签页 PTY 写入原始输入、设置窗口标题、请求重绘、写剪贴板、覆盖层圆角矩形与文本绘制。
 - Rust 扩展使用 SDK [`sdk/rsko-ext`](sdk/rsko-ext/src/lib.rs)（提供安全 trait 与 `export_extension!` 宏），C 扩展使用头文件 [`include/rsko_ext.h`](include/rsko_ext.h)；完整示例见 [`examples/extension-demo`](examples/extension-demo/src/lib.rs)。Rust 扩展仓库可在 `Cargo.toml` 中设置 `crate-type = ["cdylib"]` 并依赖 `rsko-ext`（可写 `rsko-ext = { git = "https://github.com/mifongjvav/rsko", package = "rsko-ext" }` 或本地 path）。构建示例：`cargo build --release -p extension-demo`，产物为 `target/release/librsko_demo_extension.so`（可用于 `get.binary` 的 base64 配置测试，默认快捷键 `Ctrl+Alt+F2` 切换窗口标题，并在右上角绘制 `EXT` 覆盖层）。
+- **测试插件（启动时发送 XDG 通知）**：[`examples/extension-notify`](examples/extension-notify/src/lib.rs) 在 `on_startup` 中调用 `notify-send`，通过会话 D-Bus 的 XDG Desktop Notifications 接口（`org.freedesktop.Notifications.Notify`）发送“rsko 扩展测试通知”。构建：`cargo build --release -p extension-notify`，产物为 `target/release/librsko_notify_extension.so`（需要系统安装 `notify-send`/libnotify 以及运行中的通知守护进程）。在 `rsko.toml` 同目录创建 `extensions.toml` 即可测试（把路径换成实际仓库路径）：
+
+  ```toml
+  [
+    {
+      name = "rsko-notify-test",
+      description = "rsko 启动时通过 XDG 通知协议发送测试通知",
+      author = "rsko",
+      get = { command = "printf '![\"/mnt/XFS/rsko/target/release/librsko_notify_extension.so\"]!'" },
+      enabled = true
+    }
+  ]
+  ```
+
+  首次启动时窗口先出现，后台检查/复制插件；完成后会弹出“扩展编译完成”确认框，点击“立即重启”（或按 `Enter`）后新窗口加载插件并发送测试通知；之后每次启动 rsko 窗口都会直接发送通知。
 
 ### 快捷键
 
@@ -363,6 +378,7 @@ include/
   rsko_ext.h       C ABI 头文件（扩展开发）
 sdk/rsko-ext/      Rust 扩展 SDK（安全 trait + export_extension! 宏）
 examples/extension-demo/  可编译的示例 cdylib 扩展
+examples/extension-notify/ 启动时发送 XDG 测试通知的测试插件
 shaders/
   ui.wgsl          圆角矩形、描边、渐变、柔光/阴影 SDF
   glyph.wgsl       字形图集采样（灰度文字 + 彩色 Emoji）
