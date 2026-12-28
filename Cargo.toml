@@ -11,6 +11,11 @@ publish = false
 name = "rsko"
 path = "src/main.rs"
 
+[workspace]
+members = ["sdk/rsko-ext", "examples/extension-demo"]
+default-members = ["."]
+resolver = "2"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -19,6 +24,7 @@ clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
 fontdb = "0.24"
 freetype-sys = { package = "freetype-sys-nopng", version = "0.24" }
+libloading = "0.8"
 log = "0.4"
 naga = { version = "=27.0.3", features = ["glsl-in", "wgsl-out", "spv-in"] }
 png = "0.18"
@@ -26,6 +32,8 @@ pollster = "1"
 portable-pty = "0.9"
 rustybuzz = "0.20"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 toml = "1"
 unicode-width = "0.2"
 vte = "0.15"

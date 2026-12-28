@@ -155,6 +155,66 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 
 配置错误会带着文件名、行列和字段名报错。所有字段都有默认值，可以只写想覆盖的部分。
 
+### 扩展（extensions.toml）
+
+rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库），扩展通过宿主 API 可以修改配置、拦截键盘与 PTY 输出、操作标签页/窗口/剪贴板、绘制 UI 覆盖层等。
+
+`extensions.toml` 与 `rsko.toml` 位于同一目录（默认 `~/.config/rsko/extensions.toml`）。文件内容是一个扩展对象数组，支持三种等价写法：顶层数组 `[ { ... } ]`、`extensions = [...]` 或 `[[extensions]]` 表。
+
+```toml
+[
+  {
+    name = "demo",
+    description = "示例扩展",
+    author = "someone",
+    email = "someone@example.com",
+    # git URL 与 get.git = true 配合使用：启动时自动 clone 并编译安装
+    git = "https://example.com/my-rsko-extension.git",
+    get = { git = true },
+    # 默认只安装不加载；必须显式 enabled = true 才会启用
+    enabled = true,
+  },
+  {
+    name = "prebuilt",
+    get = { binary = "f0VMRg..." }, # 动态库文件的 base64
+    sha256 = "0123...cdef",         # get.binary 时校验；不匹配拒绝启用并日志警告
+    enabled = false,
+  },
+  {
+    name = "downloaded",
+    # 在 extensions.toml 所在目录执行；最后必须输出 !["文件路径"]!（JSON 字符串数组）
+    get = { command = "my-downloader --output --print-path" },
+    enabled = false,
+  },
+]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `name` | 扩展名称（必填，也用作安装目录名） |
+| `description` | 扩展描述（可选） |
+| `git` | 远程仓库 URL（`get.git = true` 时必填） |
+| `get.git` | 布尔值；为 `true` 时 clone 顶层 `git` URL 并编译安装 |
+| `get.binary` | 动态库文件内容的 base64（支持换行/空白） |
+| `get.command` | 自定义下载命令（字符串经 `sh -c`/`cmd /C` 执行，或字符串数组直接 exec）。命令必须最后输出 `!["/path/a.so", ...]!`（JSON 字符串数组，路径可为相对配置文件目录的相对路径），解析成功并复制文件后才算成功；会自动挑选动态库。每个条目的 `get` 只能指定 `git` / `binary` / `command` 其中一种，否则会警告并跳过 |
+| `sha256` | 可选。对 `get.binary` 校验解码后的字节；不匹配则拒绝启用并在日志中警告。`get.git` 时按规范忽略，`get.command` 时同样不校验 |
+| `author` / `email` | 作者与可选邮箱 |
+
+安装与加载策略：
+
+- **启动时自动安装/缓存**到用户数据目录 `~/.local/share/rsko/extensions/<name>/`（Windows 为 `%APPDATA%\rsko\extensions\<name>\`）。按条目内容计算指纹并写入 `.rsko-installed` 缓存标记；条目未变化时跳过重新下载/编译。修改条目或删除对应目录可强制重新安装。
+- **默认不启用**。只有 `enabled = true` 的条目才会在启动时 `dlopen` / `LoadLibrary` 加载；修改 `extensions.toml` 后需重启 rsko（`pkill -f 'rsko --server'` 后重新启动若使用服务端）。
+- `get.git = true`：`git clone --depth 1` 到临时目录；若仓库根目录有 `Cargo.toml`，自动执行 `cargo build --release` 并从 `target/release/` 选择 cdylib（`*.so` / `*.dll` / `*.dylib`，也可按 `[lib] name` / 包名匹配）；否则依次尝试 `build.sh`、`Makefile` 或仓库内已有动态库。构建产物复制到安装目录，临时源码/构建目录会清理。
+- 任何下载、构建、sha256 校验失败都只会记录警告并跳过该扩展，不影响 rsko 其余功能。
+- 扩展与 rsko **同进程运行**，拥有完整进程权限（可读写文件、网络等）；请只启用可信扩展。扩展崩溃也可能带走 rsko。
+
+扩展 API（ABI v1）：
+
+- 动态库导出 `const RskoExtensionInfo *rsko_extension_entry(const RskoHostApi *host)`，返回 ABI 版本（必须为 `1`）、名称和回调表 `RskoExtensionHooks`；宿主加载时校验 ABI 版本与表大小。
+- 回调（均为可选）：`on_startup`、`on_shutdown`、`on_config_loaded`、`on_frame`、`on_render`（通过宿主 `draw_rect`/`draw_text` 在全窗口 UI 层绘制覆盖层，不经 FXAA/TAA 模糊）、`on_key`（返回非零可拦截任意按键）、`on_pty_output`（可就地修改/缩短或丢弃 PTY 输出块）、`on_tab_created`、`on_tab_closed`、`on_tab_activated`、`on_title_changed`、`on_cwd_changed`。
+- 宿主服务：日志、`config_get`/`config_set`（点分键名如 `window.title`、`font.size`、`colors.background`，自动解析校验并热应用配置）、标签页数量/列表/信息/创建/关闭/切换、向活动或指定标签页 PTY 写入原始输入、设置窗口标题、请求重绘、写剪贴板、覆盖层圆角矩形与文本绘制。
+- Rust 扩展使用 SDK [`sdk/rsko-ext`](sdk/rsko-ext/src/lib.rs)（提供安全 trait 与 `export_extension!` 宏），C 扩展使用头文件 [`include/rsko_ext.h`](include/rsko_ext.h)；完整示例见 [`examples/extension-demo`](examples/extension-demo/src/lib.rs)。Rust 扩展仓库可在 `Cargo.toml` 中设置 `crate-type = ["cdylib"]` 并依赖 `rsko-ext`（可写 `rsko-ext = { git = "https://github.com/mifongjvav/rsko", package = "rsko-ext" }` 或本地 path）。构建示例：`cargo build --release -p extension-demo`，产物为 `target/release/librsko_demo_extension.so`（可用于 `get.binary` 的 base64 配置测试，默认快捷键 `Ctrl+Alt+F2` 切换窗口标题，并在右上角绘制 `EXT` 覆盖层）。
+
 ### 快捷键
 
 | 快捷键 | 功能 |
@@ -268,7 +328,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试脚本：`./tools/ansi-test.sh`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退）。
 
-当前包含 99 个单元测试，覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、终端快照序列化与 PTY fd 传递等。
+当前包含 109 个单元测试，覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 
@@ -279,6 +339,10 @@ src/
   main.rs          CLI、日志、事件循环启动
   config.rs        TOML 配置结构、默认值、校验与首次生成
   theme.rs         One Half Dark、颜色打包（RGB/调色板/默认色）、sRGB ↔ 线性光
+  extensions/
+    mod.rs         扩展加载（dlopen/LoadLibrary）、ABI 校验、宿主 API、hooks 与事件队列
+    manifest.rs    extensions.toml 解析、get.binary/command/git 安装与缓存
+    abi.rs         C ABI v1 结构体与常量（与 include/rsko_ext.h、sdk/rsko-ext 对应）
   term/
     cell.rs        16 字节 Cell、Row、稀疏行扩展数据（grapheme/下划线色/链接）
     mod.rs         Terminal 核心：网格、光标、滚动、备用屏、模式、resize/reflow
@@ -294,6 +358,10 @@ src/
     input.rs       键盘/IME/鼠标/选区/菜单/滚动交互
     clipboard.rs   系统剪贴板（wl-clipboard/xclip/xsel 与 Win32）与 OSC 52
     render.rs      每帧显示列表：单元格、连字 run、装饰线、光标、滚动条、查找栏、菜单
+include/
+  rsko_ext.h       C ABI 头文件（扩展开发）
+sdk/rsko-ext/      Rust 扩展 SDK（安全 trait + export_extension! 宏）
+examples/extension-demo/  可编译的示例 cdylib 扩展
 shaders/
   ui.wgsl          圆角矩形、描边、渐变、柔光/阴影 SDF
   glyph.wgsl       字形图集采样（灰度文字 + 彩色 Emoji）

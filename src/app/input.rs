@@ -9,6 +9,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::CursorIcon;
 
 use super::*;
+use crate::extensions::ExtensionKeyEvent;
 use crate::search::word_span;
 use crate::term::cell::cell_width;
 use crate::term::input::{encode_key, EventKind, Key as TermKey, KeyInput, SpecialKey};
@@ -143,6 +144,33 @@ impl App {
             )
         );
         if is_modifier_key {
+            return;
+        }
+
+        // Extensions get first refusal on every non-modifier key event, so
+        // they can implement global shortcuts, remapping or macros.
+        let ext_mods = (mods.shift as u32)
+            | ((mods.ctrl as u32) << 1)
+            | ((mods.alt as u32) << 2)
+            | ((mods.super_key as u32) << 3);
+        let ext_kind = match kind {
+            EventKind::Press => 0,
+            EventKind::Repeat => 1,
+            EventKind::Release => 2,
+        };
+        let ext_key = match &logical {
+            WinitKey::Character(s) => s.to_string(),
+            WinitKey::Named(n) => format!("{:?}", n),
+            other => format!("{:?}", other),
+        };
+        let ext_event = ExtensionKeyEvent {
+            mods: ext_mods,
+            kind: ext_kind,
+            keypad: event.location == KeyLocation::Numpad,
+            key: ext_key,
+            text: event.text.as_deref().map(|s| s.to_string()),
+        };
+        if self.extension_on_key(&ext_event) {
             return;
         }
 

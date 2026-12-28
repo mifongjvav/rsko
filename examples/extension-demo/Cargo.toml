@@ -1,0 +1,12 @@
+[package]
+name = "extension-demo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rsko_demo_extension"
+crate-type = ["cdylib"]
+
+[dependencies]
+rsko-ext = { path = "../../sdk/rsko-ext" }

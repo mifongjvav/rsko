@@ -648,6 +648,8 @@ pub struct App {
     pub inactive_resize_queue: Vec<u64>,
     /// Direct in-place tab-content rotation (Ctrl+Shift+Left/Right).
     pub tab_rotate: Option<cube::TabRotate>,
+    /// Installed/loaded native extensions (see `src/extensions`).
+    pub extensions: crate::extensions::ExtensionManager,
     pub imported_tab: Option<ImportedTab>,
     #[cfg(unix)]
     pub pending_drop: Option<crate::tab_transfer::PendingDrop>,
@@ -700,6 +702,7 @@ impl App {
             inactive_resize_due: None,
             inactive_resize_queue: Vec::new(),
             tab_rotate: None,
+            extensions: crate::extensions::ExtensionManager::new(),
             imported_tab,
             #[cfg(unix)]
             pending_drop: None,
@@ -784,6 +787,7 @@ impl App {
                 self.inactive_tabs.insert(id, tab);
                 self.tabs.push(id);
                 log::info!("created tab {id} ({} tabs total)", self.tabs.len());
+                self.notify_extensions_tab_created(id);
                 Some(id)
             }
             Err(e) => {
@@ -831,6 +835,7 @@ impl App {
             st.sync_epoch();
         }
         self.apply_active_title();
+        self.notify_extensions_tab_activated(id);
         if let Some(w) = &self.window {
             w.set_cursor(CursorIcon::Text);
             w.request_redraw();
@@ -864,10 +869,12 @@ impl App {
             if let Some(mut tab) = self.inactive_tabs.remove(&id) {
                 tab.pty.shutdown();
             }
+            self.notify_extensions_tab_closed(id);
             return;
         }
         if self.tabs.len() == 1 {
             self.quit_requested = true;
+            self.notify_extensions_tab_closed(id);
             return;
         }
         let next_idx = if idx + 1 < self.tabs.len() {
@@ -881,6 +888,7 @@ impl App {
         if let Some(mut old) = self.inactive_tabs.remove(&id) {
             old.pty.shutdown();
         }
+        self.notify_extensions_tab_closed(id);
     }
 
     /// Resize one inactive tab to the active layout. Returns whether the grid
@@ -965,19 +973,40 @@ impl App {
         }
     }
 
-    fn handle_background_pty_output(&mut self, tab_id: u64, bytes: Vec<u8>) {
-        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+    fn handle_background_pty_output(&mut self, tab_id: u64, mut bytes: Vec<u8>) {
+        if !self.extension_filter_pty_output(tab_id, &mut bytes) {
             return;
-        };
-        crate::term::parser::feed(&mut tab.parser, &mut tab.term, &bytes);
-        if !tab.term.responses.is_empty() {
-            let resp = std::mem::take(&mut tab.term.responses);
-            let _ = tab.pty.write_all(&resp);
         }
-        tab.term.clipboard_sets.clear();
-        tab.term.clipboard_queries.clear();
-        tab.term.bell = false;
-        tab.term.title_changed = false;
+        if bytes.is_empty() || !self.inactive_tabs.contains_key(&tab_id) {
+            return;
+        }
+        let (title_event, cwd_event) = {
+            let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+                return;
+            };
+            let old_title = tab.term.title.clone();
+            let old_cwd = tab.term.cwd.clone();
+            crate::term::parser::feed(&mut tab.parser, &mut tab.term, &bytes);
+            if !tab.term.responses.is_empty() {
+                let resp = std::mem::take(&mut tab.term.responses);
+                let _ = tab.pty.write_all(&resp);
+            }
+            tab.term.clipboard_sets.clear();
+            tab.term.clipboard_queries.clear();
+            tab.term.bell = false;
+            let title_changed = tab.term.title_changed && tab.term.title != old_title;
+            let title = tab.term.title.clone();
+            let cwd_changed = tab.term.cwd != old_cwd;
+            let cwd = tab.term.cwd.clone().unwrap_or_default();
+            tab.term.title_changed = false;
+            (title_changed.then_some(title), cwd_changed.then_some(cwd))
+        };
+        if let Some(title) = title_event {
+            self.notify_extensions_title_changed(tab_id, &title);
+        }
+        if let Some(cwd) = cwd_event {
+            self.notify_extensions_cwd_changed(tab_id, &cwd);
+        }
     }
 
     #[cfg(unix)]
@@ -1106,6 +1135,7 @@ impl App {
             }
             let active_idx = self.tab_index(self.active_tab).unwrap_or(0);
             self.cube_tabs_changed(active_idx);
+            self.notify_extensions_tab_closed(id);
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1116,6 +1146,7 @@ impl App {
                 st.pty.mark_transferred();
             }
             self.quit_requested = true;
+            self.notify_extensions_tab_closed(id);
             return;
         }
         if let Some(st) = self.state.as_mut() {
@@ -1134,6 +1165,7 @@ impl App {
         }
         let active_idx = self.tab_index(self.active_tab).unwrap_or(0);
         self.cube_tabs_changed(active_idx);
+        self.notify_extensions_tab_closed(id);
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -1201,6 +1233,7 @@ impl App {
         self.tabs.push(id);
         let idx = self.tabs.len() - 1;
         log::info!("imported transferred tab {id} as tab index {idx}");
+        self.notify_extensions_tab_created(id);
         self.cube_animate_to_tab(idx);
     }
 
@@ -1245,7 +1278,7 @@ impl App {
         }
     }
 
-    fn apply_config(&mut self, new_cfg: Config, now: Instant) {
+    pub(crate) fn apply_config(&mut self, new_cfg: Config, now: Instant) {
         let old_cfg = std::mem::replace(&mut self.config, new_cfg);
         let cfg = self.config.clone();
         let window = self.window.clone();
@@ -1348,6 +1381,7 @@ impl App {
         self.schedule_inactive_resize();
         self.last_preview_update = Instant::now() - Duration::from_secs(5);
         self.preview_dirty.extend(self.tabs.iter().copied());
+        self.notify_extensions_config_loaded();
         log::info!("configuration reloaded from {}", self.config_path.display());
     }
 
@@ -1548,6 +1582,7 @@ impl App {
 
         self.window = Some(window);
         self.state = Some(st);
+        self.init_extensions();
         Ok(())
     }
 }
@@ -2071,6 +2106,13 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        if self.state.is_some() {
+            self.extension_on_frame(now);
+            if self.quit_requested {
+                event_loop.exit();
+                return;
+            }
+        }
         #[cfg(unix)]
         if self.pending_drop.is_some() {
             self.poll_tab_drop(now);
@@ -2170,6 +2212,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.shutdown_extensions();
         if let Some(st) = self.state.as_mut() {
             st.pty.shutdown();
         }
@@ -2391,7 +2434,14 @@ impl App {
         self.preview_dirty.extend(self.tabs.iter().copied());
     }
 
-    fn handle_pty_output(&mut self, bytes: Vec<u8>) {
+    fn handle_pty_output(&mut self, mut bytes: Vec<u8>) {
+        let active_id = self.active_tab;
+        if !self.extension_filter_pty_output(active_id, &mut bytes) {
+            return;
+        }
+        if bytes.is_empty() || self.active_tab != active_id {
+            return;
+        }
         let osc52_enabled = self.config.behavior.osc52;
         let window = self.window.clone();
         let default_title = self.config.window.title.clone();
@@ -2400,9 +2450,27 @@ impl App {
         };
         let now = Instant::now();
         let old_history = st.term.history.len();
+        let old_cwd = st.term.cwd.clone();
         let was_following = st.term.display_offset == 0 && st.scroll.target <= 0.01;
         let was_sync = st.term.modes.synchronized_output;
         crate::term::parser::feed(&mut st.parser, &mut st.term, &bytes);
+        let (title_event, title_update) = if st.term.title_changed {
+            let clean: String = st.term.title.chars().filter(|c| !c.is_control()).collect();
+            let title = if clean.trim().is_empty() {
+                default_title.clone()
+            } else {
+                clean
+            };
+            let event = (title != st.last_title).then(|| title.clone());
+            (event, Some(title))
+        } else {
+            (None, None)
+        };
+        let cwd_event = if st.term.cwd != old_cwd {
+            st.term.cwd.clone()
+        } else {
+            None
+        };
         let sync_active = st.term.modes.synchronized_output;
         if sync_active && !was_sync {
             // Hold rendered frames until mode 2026 is disabled, with a short
@@ -2456,17 +2524,13 @@ impl App {
         // Window title from OSC 0/2.
         if st.term.title_changed {
             st.term.title_changed = false;
-            let clean: String = st.term.title.chars().filter(|c| !c.is_control()).collect();
-            let title = if clean.trim().is_empty() {
-                default_title
-            } else {
-                clean
-            };
-            if title != st.last_title {
-                if let Some(w) = &window {
-                    w.set_title(&title);
+            if let Some(title) = title_update {
+                if title != st.last_title {
+                    if let Some(w) = &window {
+                        w.set_title(&title);
+                    }
+                    st.last_title = title;
                 }
-                st.last_title = title;
             }
         }
         st.term.bell = false;
@@ -2481,6 +2545,12 @@ impl App {
             if !st.sync_output_blocking(now) {
                 w.request_redraw();
             }
+        }
+        if let Some(title) = title_event {
+            self.notify_extensions_title_changed(active_id, &title);
+        }
+        if let Some(cwd) = cwd_event {
+            self.notify_extensions_cwd_changed(active_id, &cwd);
         }
     }
 

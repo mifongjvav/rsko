@@ -774,6 +774,7 @@ impl App {
             let cfg = self.config.clone();
             self.draw_cube_overlay(&mut frame, &cfg, now, cube_jitter);
         }
+        self.extension_on_render(&mut frame);
         let mut continue_animating = false;
         if let Some(st) = self.state.as_mut() {
             if let Err(e) = st.renderer.render(frame) {

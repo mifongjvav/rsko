@@ -4,6 +4,7 @@
 
 mod app;
 mod config;
+mod extensions;
 mod font;
 mod pty;
 mod renderer;

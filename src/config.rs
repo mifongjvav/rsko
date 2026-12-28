@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG: &str = include_str!("../rsko.toml");
 
@@ -33,7 +33,7 @@ pub fn default_config_text() -> std::borrow::Cow<'static, str> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub font: FontConfig,
@@ -46,7 +46,7 @@ pub struct Config {
     pub behavior: BehaviorConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FontConfig {
     pub family: String,
@@ -60,7 +60,7 @@ pub struct FontConfig {
     pub hinting: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowBackdrop {
     None,
@@ -69,7 +69,7 @@ pub enum WindowBackdrop {
     Acrylic,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowConfig {
     pub title: String,
@@ -87,7 +87,7 @@ pub struct WindowConfig {
     pub decorations: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColorsConfig {
     pub background: Option<String>,
@@ -107,7 +107,7 @@ pub struct ColorsConfig {
     pub palette: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorShapeConfig {
     Block,
@@ -116,7 +116,7 @@ pub enum CursorShapeConfig {
 }
 
 /// Cursor blink animation style (compatible with VS Code naming).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorBlinkStyle {
     /// Smooth breathing fade + vertical expand/contract around the centre
@@ -129,7 +129,7 @@ pub enum CursorBlinkStyle {
 }
 
 /// Neovide-compatible particle VFX modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorVfxMode {
     /// Rings curling around the travel path (Neovide "railgun").
@@ -140,7 +140,7 @@ pub enum CursorVfxMode {
     Pixiedust,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CursorConfig {
     pub style: CursorShapeConfig,
@@ -172,7 +172,7 @@ pub struct CursorConfig {
     pub vfx_particle_curl: f32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScrollingConfig {
     pub smooth: bool,
@@ -180,7 +180,7 @@ pub struct ScrollingConfig {
     pub wheel_lines: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OverviewStyle {
     /// iOS-style horizontal stack of live tab cards (default).
@@ -189,7 +189,7 @@ pub enum OverviewStyle {
     Cube,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     /// Visual style of the tab overview (`stack` or `cube`).
@@ -216,14 +216,14 @@ pub struct UiConfig {
     pub scrollbar_fade_ms: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShellConfig {
     pub program: Option<String>,
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BehaviorConfig {
     pub copy_on_select: bool,
