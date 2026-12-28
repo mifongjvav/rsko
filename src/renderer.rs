@@ -21,6 +21,29 @@ pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const PREVIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const ATLAS_SIZE: u32 = 2048;
 
+/// Allocate a glyph slot in the atlas. Each glyph uploads a `(w + 2) x (h + 2)`
+/// texture (1px transparent border on every side) at `(x, y)`, so the copy must
+/// satisfy `x + w + 2 <= ATLAS_SIZE` and `y + h + 2 <= ATLAS_SIZE`. Adjacent
+/// slots share one transparent border column/row; allocations start at 1, so
+/// even an empty atlas needs `w + 3 <= ATLAS_SIZE` and `h + 3 <= ATLAS_SIZE`.
+fn atlas_alloc_in(x: &mut u32, y: &mut u32, row_h: &mut u32, w: u32, h: u32) -> Option<(u32, u32)> {
+    if w > ATLAS_SIZE - 3 || h > ATLAS_SIZE - 3 {
+        return None;
+    }
+    if *x + w + 2 > ATLAS_SIZE {
+        *x = 1;
+        *y += *row_h + 1;
+        *row_h = 0;
+    }
+    if *y + h + 2 > ATLAS_SIZE {
+        return None;
+    }
+    let pos = (*x, *y);
+    *x += w + 1;
+    *row_h = (*row_h).max(h);
+    Some(pos)
+}
+
 // -------------------------------------------------------------------------
 // Vertex / instance formats
 // -------------------------------------------------------------------------
@@ -1950,21 +1973,13 @@ impl Renderer {
     }
 
     fn atlas_alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
-            return None;
-        }
-        if self.atlas_x + w + 1 > ATLAS_SIZE {
-            self.atlas_x = 1;
-            self.atlas_y += self.atlas_row_h + 1;
-            self.atlas_row_h = 0;
-        }
-        if self.atlas_y + h + 1 > ATLAS_SIZE {
-            return None;
-        }
-        let pos = (self.atlas_x, self.atlas_y);
-        self.atlas_x += w + 1;
-        self.atlas_row_h = self.atlas_row_h.max(h);
-        Some(pos)
+        atlas_alloc_in(
+            &mut self.atlas_x,
+            &mut self.atlas_y,
+            &mut self.atlas_row_h,
+            w,
+            h,
+        )
     }
 
     fn ensure_glyph(
@@ -3379,6 +3394,48 @@ pub fn premul(c: [f32; 4]) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    use super::{atlas_alloc_in, ATLAS_SIZE};
+
+    #[test]
+    fn atlas_alloc_stays_inside_texture() {
+        // Exercise row wrapping and bottom exhaustion with typical glyph sizes
+        // (the final upload must include the 1px border on every side).
+        let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
+        let mut allocations = 0usize;
+        while let Some((ax, ay)) = atlas_alloc_in(&mut x, &mut y, &mut row_h, 14, 18) {
+            assert!(ax + 14 + 2 <= ATLAS_SIZE, "x overflow at {ax},{ay}");
+            assert!(ay + 18 + 2 <= ATLAS_SIZE, "y overflow at {ax},{ay}");
+            allocations += 1;
+            assert!(allocations < 1_000_000);
+        }
+        assert!(allocations > 100);
+        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, 14, 18).is_none());
+    }
+
+    #[test]
+    fn atlas_alloc_boundary_and_oversized_glyphs() {
+        // Regression: x=2033 + glyph width 14 + 2px border ended at 2049 on a
+        // 2048-wide atlas (Queue::write_texture validation panic).
+        let (mut x, mut y, mut row_h) = (2033u32, 1u32, 18u32);
+        let (ax, ay) = atlas_alloc_in(&mut x, &mut y, &mut row_h, 14, 18).unwrap();
+        assert_eq!((ax, ay), (1, 20));
+        assert!(ax + 14 + 2 <= ATLAS_SIZE);
+
+        // Max useful glyph leaves room for both borders starting at x=1.
+        let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
+        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, ATLAS_SIZE - 3, 8).is_some());
+        let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
+        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, ATLAS_SIZE - 2, 8).is_none());
+
+        // Same off-by-one check for the bottom edge.
+        let (mut x, mut y, mut row_h) = (1u32, 2033, 0u32);
+        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, 8, 14).is_none());
+        let (mut x, mut y, mut row_h) = (1u32, 2033, 0u32);
+        let (_, ay) = atlas_alloc_in(&mut x, &mut y, &mut row_h, 8, 13).unwrap();
+        assert_eq!(ay, 2033);
+        assert!(ay + 13 + 2 <= ATLAS_SIZE);
+    }
+
     #[test]
     fn builtin_wgsl_shaders_validate() {
         for (name, src) in [

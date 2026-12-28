@@ -13,7 +13,7 @@
 ## 构建与测试
 
 - 用户日常使用 Linux。**不要在本机交叉编译 Windows 版**（除非用户明确要求调试 Windows/Wine）；Windows EXE 由 GitHub Actions 在 push 到 `main` 或手动运行 Release workflow 时编译（`.github/workflows/build.yml` 使用 llvm-mingw 20261215 + `windres` 嵌图标）。
-- 单元测试：`cargo test`（当前 97 项全部通过）。
+- 单元测试：`cargo test`（当前 99 项全部通过）。
 - Linux release ELF：`cargo build --release` → `target/release/rsko`。
 - **构建产物检查**：改完代码后重新构建 Linux ELF（`target/release/rsko`），确保比源码新。`cargo fmt` 会更新源文件时间戳；如果先构建后格式化，必须再构建一次。
 - 其它调试：
@@ -35,7 +35,7 @@
 - `src/server.rs`（Unix）：Client/Server 模式。`rsko --server` 预加载配置与 `FontEngine`（字体数据库 + FreeType 库）并监听 Unix socket（默认 `$XDG_RUNTIME_DIR/rsko.sock`，`--socket` 可覆盖）；普通 `rsko` 若有服务端则发送 cwd/config/command 后立即退出，服务端 `fork` 子进程并通过 `FontEngine::reconfigure()` 复用继承的字体数据库来启动窗口。**服务端无需手动启动**：普通 `rsko` 发现没有服务端时会 `setsid` 后台同步启动 `rsko --server`（继承客户端环境，日志写 socket 同名 `.log`），等待 socket 就绪后提交请求；启动失败/超时才回退单进程。配置以服务端为准，客户端显式 `--config` 不同则回退单进程；服务端每次请求前检查配置变化。
 - `src/config.rs`：TOML 配置、校验、默认配置文本（`default_config_text()`：Linux 用 `rsko.toml` 模板；Windows 替换字体为 Consolas + Microsoft YaHei 回退、opacity 0.5、backdrop mica）、默认路径（XDG vs `%APPDATA%\rsko\rsko.toml`）。
 - `src/font.rs`：FreeType + fontdb 字体发现/回退、rustybuzz shaping 连字、合成粗斜体、Nerd Font 变体自动回退、Emoji 采样、程序化方块/制表符/圆角度量。
-- `src/renderer.rs`：wgpu 渲染器；Linux Vulkan→GLES，Windows DX12（默认，可切 Vulkan/GL）；Windows DirectComposition 透明交换链；自定义 GLSL shader 两遍渲染（离屏 Rgba8UnormSrgb → 合成）。
+- `src/renderer.rs`：wgpu 渲染器；Linux Vulkan→GLES，Windows DX12（默认，可切 Vulkan/GL）；Windows DirectComposition 透明交换链；自定义 GLSL shader 两遍渲染（离屏 Rgba8UnormSrgb → 合成）。`atlas_alloc_in` 分配 2048×2048 字形图集时按含 1px 边距的 `(w+2) x (h+2)` 上传尺寸检查边界（`x+w+2 <= ATLAS_SIZE`、`y+h+2 <= ATLAS_SIZE`），防止 `Queue::write_texture` 越界 panic；图集满时 `reset_atlas_allocator` 清空并置 `atlas_overflowed` 使下一帧重绘。
 - `src/term/`：终端核心；`parser.rs` 用 vte 解析 VT/OSC/DCS（Sixel DCS、自定义 shader DCS `ESC P + s ... ESC \`）；`shaders.rs` 负责 GLSL→SPIR-V（优先 `glslangValidator -V -R --amb --aml --quiet -S frag`）→naga `spv-in`→WGSL，回退 naga `glsl-in`，并做源码重写/自动绑定/内置 uniforms，失败结果会缓存；`mod.rs` 的 `Terminal::resize`/`reflow_main` 在行数或列宽重排时会用 `Row::is_blank` 去掉光标下方的空白填充行，避免把真实行误推入回滚历史；`tests.rs` 单测。
 - `src/search.rs` / `src/theme.rs`：增量查找、One Half Dark 主题与调色板。
 - `assets/`：Logo 源文件（`icon.svg`、`logo.svg`、`logo-wide.svg`、`icon-wide.svg`）及生成的 `icon.png`/`icon.ico`、Windows 资源 `rsko.rc`。
@@ -51,7 +51,7 @@
 - **Linux 透明**：依赖合成器窗口规则（niri app-id `^rsko$`）；不支持时回退 opacity 1.0。Windows 透明依赖 DX12 DirectComposition（`WGPU_BACKEND=vulkan/gl` 时不可用，仅警告回退）。
 - **窗口装饰 / Windows 10 Acrylic**：`[window] decorations`（默认 true，false = 无边框隐藏标题栏）。Windows 10 / 旧版 Win11 没有 DWM 系统 backdrop（`win_backdrop::supports_system_backdrop()` 用 `RtlGetVersion` 判断 build >= 22621），SWCA Acrylic 在标准窗口框上会向窗口外泄漏模糊；因此 `decorations = true` 且需要回退 Acrylic 时自动创建无边框窗口并启用客户端标题栏（`State::titlebar_h` 计入 `pad_y`，标题栏/按钮通过 `cube_ui`/`cube_glyphs` 全窗口 overlay 绘制 `draw_custom_titlebar`；输入侧 `State::titlebar_button_at` 处理拖动 `drag_window()`/双击最大化/最小化/关闭）。Win11 22H2+ 仍使用原生标题栏 + DWM `SYSTEMBACKDROP_TYPE`。
 - **许可证**：MPL-2.0；新 Rust 源文件沿用现有文件头风格（`//! ...` + `SPDX-License-Identifier: MPL-2.0`）。
-- **测试**：`cargo test`（当前 97 passed）。解析/配置/shader/服务端协议/终端快照/fd 传递有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
+- **测试**：`cargo test`（当前 99 passed）。解析/配置/shader/服务端协议/终端快照/fd 传递有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
 - **脚本兼容性**：`tools/rsko-shader.ps1` 需兼容 Windows PowerShell 5.1（不要用 `??`、三元运算符、`` `e `` 等新语法）。
 - `.gitignore` 忽略 `target/`、`*.log`、`*.exe`；根目录的 `glslangValidator.exe` 例外入库（静态 Windows 分发二进制，供 CI 打包 Release，许可证见 `glslangValidator.LICENSE.txt`）。
 - **CI 与 Release**：`.github/workflows/build.yml` 在 push 到 `main` 或手动触发时构建 Linux ELF / Windows EXE 并上传 `rsko-linux-x86_64`、`rsko-windows-x86_64` artifacts（也作为可复用 workflow 被 Release 调用）；`.github/workflows/release.yml` 只能手动 `workflow_dispatch`，输入 tag（和是否 prerelease），构建后通过 `gh release create` 创建 GitHub Release 并上传两个压缩包（已存在则用 `gh release upload --clobber` 更新）。`dev` 分支用于日常开发，开发完成后合并到 `main` 触发构建。
