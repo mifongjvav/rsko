@@ -35,9 +35,9 @@ fn mods_supported() -> u32 {
 #[derive(Debug)]
 enum DcsState {
     Normal,
-    /// Matched this many bytes of `DCS_START` at the end of the previous chunk.
-    Prefix(usize),
-    /// Inside a DCS payload; bytes accumulated so far.
+    /// Inside a DCS payload; bytes accumulated so far. The full `DCS_START`
+    /// prefix was matched within a single chunk, so the payload may safely
+    /// continue across later chunks (e.g. a split ST terminator).
     Payload(Vec<u8>),
 }
 
@@ -61,37 +61,18 @@ impl DcsFilter {
             match &mut self.state {
                 DcsState::Normal => {
                     let b = input[i];
-                    if b == 0x1b {
-                        let rem = &input[i..];
-                        if rem.starts_with(DCS_START) {
-                            self.state = DcsState::Payload(Vec::new());
-                            i += DCS_START.len();
-                            continue;
-                        }
-                        if DCS_START.starts_with(rem) {
-                            self.state = DcsState::Prefix(rem.len());
-                            i = input.len();
-                            continue;
-                        }
+                    // Never withhold a trailing partial prefix across PTY
+                    // chunks: the filtering hook can only shorten the current
+                    // chunk, so dropping a possible ESC/Prefix would corrupt
+                    // unrelated CSI sequences split at a read boundary. Only
+                    // strip once the full `DCS_START` is present.
+                    if b == 0x1b && input[i..].starts_with(DCS_START) {
+                        self.state = DcsState::Payload(Vec::new());
+                        i += DCS_START.len();
+                        continue;
                     }
                     out.push(b);
                     i += 1;
-                }
-                DcsState::Prefix(n) => {
-                    let n_val = *n;
-                    let need = &DCS_START[n_val..];
-                    let avail = &input[i..];
-                    if avail.starts_with(need) {
-                        self.state = DcsState::Payload(Vec::new());
-                        i += need.len();
-                    } else if need.starts_with(avail) {
-                        self.state = DcsState::Prefix(n_val + avail.len());
-                        i = input.len();
-                    } else {
-                        // Mismatch after a sequence split across chunks. The
-                        // previously dropped prefix bytes cannot be replayed.
-                        self.state = DcsState::Normal;
-                    }
                 }
                 DcsState::Payload(cmd) => {
                     let b = input[i];
@@ -741,11 +722,29 @@ mod tests {
     }
 
     #[test]
-    fn handles_sequence_split_across_chunks() {
-        let parts: Vec<&[u8]> = vec![b"abc\x1bP+rsko", b"-wm;on\x1b", b"\\def"];
+    fn handles_payload_split_across_chunks() {
+        let parts: Vec<&[u8]> = vec![b"abc\x1bP+rsko-wm;on", b"\x1b", b"\\def"];
         let (out, cmds) = run_chunks(&parts);
         assert_eq!(out, b"abcdef");
         assert_eq!(cmds, vec!["on".to_string()]);
+    }
+
+    #[test]
+    fn preserves_csi_split_after_esc() {
+        let parts: Vec<&[u8]> = vec![b"x\x1b", b"[38;2;1;2;3mY"];
+        let (out, cmds) = run_chunks(&parts);
+        assert_eq!(out, b"x\x1b[38;2;1;2;3mY");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn preserves_csi_at_every_split_point() {
+        let input = b"\x1b[38;2;168;74;148;48;2;81;43;76mX\x1b[0m";
+        for split in 0..=input.len() {
+            let (out, cmds) = run_chunks(&[&input[..split], &input[split..]]);
+            assert_eq!(out, input, "split at {split}");
+            assert!(cmds.is_empty());
+        }
     }
 
     #[test]

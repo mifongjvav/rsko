@@ -50,7 +50,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 - **光标与选区**：
   - 默认光标为 Neovide 风格竖线（`style = "bar"`）：宽为单元格的 25%、占满行高、左对齐于单元格（同 Neovim `ver25` / Neovide）；光标是一个由四个角定义的四边形，四角各自用临界阻尼弹簧追踪目标，短距离移动（同行 ≤2 格）用更快的 `short_duration_ms`；可在配置中改为 `block` 或 `underline`，程序也可通过 DECSCUSR 临时改变；
   - 鼠标拖拽选区、双击选词、三击选逻辑行（包含软换行）、`Ctrl+Shift+A` 全选可见屏；
-  - 复制（`Ctrl+Shift+Insert`）、粘贴（`Ctrl+Shift+V`）、中键粘贴 primary 选区、`copy_on_select` 可选；
+  - 复制（`Ctrl+Shift+C`，兼容 `Ctrl+Shift+Insert`）、粘贴（`Ctrl+Shift+V`）、中键粘贴 primary 选区、`copy_on_select` 可选；
   - Wayland 下通过 `wl-copy`/`wl-paste`（并带 `xclip`/`xsel` 回退）读写系统剪贴板；Windows 下使用原生 Win32 剪贴板（无需外部程序，自动处理 CRLF）。
 - **链接**：按住 Ctrl 悬停时，OSC 8 超链接或纯文本 `http(s)://`、`file://`、`www.` 链接会出现强调色下划线并切换指针；`Ctrl+单击` 在 Linux 用 `xdg-open`、在 Windows 用 `rundll32 url.dll,FileProtocolHandler` 打开。
 - **输入法（IME）**：通过 winit 的 Wayland `text-input`（Linux）或 Windows IME 支持中文等输入法；预编辑（拼音）直接内联显示在终端光标所在行的单元格上，`set_ime_cursor_area` 把候选窗锚定在预编辑末尾下方，因此候选窗不会挡住拼音；查找栏内同样可以输入法输入。
@@ -59,7 +59,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 ### 标签页与概览
 
 - **多标签页**：每个标签页有独立的终端状态、无限回滚历史、PTY/shell、查找状态、选区、光标动画和前端预加载；后台标签页继续解析 PTY 输出、响应 DA/DSR 等查询，切换回来立即显示。
-- **概览**（默认 `Ctrl+Shift+C` 或右键菜单“概览…”打开/关闭，原“立方体”）有两种可切换样式：
+- **概览**（默认 `Ctrl+Shift+O` 或右键菜单“概览…”打开/关闭，原“立方体”）有两种可切换样式：
   - **iOS 风格堆叠卡片（默认，`[ui] overview_style = "stack"`）**：
     - 所有标签页以圆角预览卡片横向重叠排列，选中的卡片居中放大，两侧卡片带透视缩小、轻微下移和阴影；卡片标题以胶囊标签显示在卡片上方，选中卡片带中性亮边与 `×` 关闭按钮；
     - 背景全屏高斯模糊并压暗；卡片圆角/描边由 `shaders/cube.wgsl` 的解析 SDF 抗锯齿绘制；标签页预览为全分辨率 sRGB 纹理（离屏渲染真实内容，有输出时增量刷新）；
@@ -254,9 +254,9 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 | `Ctrl+Shift+F` | 打开/关闭查找栏 |
 | `Ctrl+滚轮` | 放大 / 缩小字体（6–72pt，实时重建字体与网格） |
 | `Enter` / `Shift+Enter`（查找栏内） | 下一个 / 上一个匹配 |
-| `Ctrl+Shift+C` | 打开/关闭概览（默认堆叠卡片，可切换 3D 立方体样式） |
+| `Ctrl+Shift+O` | 打开/关闭概览（默认堆叠卡片，可切换 3D 立方体样式） |
 | `Ctrl+Shift+←` / `Ctrl+Shift+→` | 直接旋转当前标签页内容切换到上一个 / 下一个标签页（不打开立方体） |
-| `Ctrl+Shift+Insert` | 复制选区到剪贴板 |
+| `Ctrl+Shift+C` / `Ctrl+Shift+Insert` | 复制选区到剪贴板 |
 | `Ctrl+Shift+V` | 从剪贴板粘贴（遵循括号粘贴模式） |
 | `Ctrl+Shift+A` | 全选当前屏幕 |
 | 鼠标中键 | 粘贴 primary 选区 |

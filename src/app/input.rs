@@ -335,14 +335,21 @@ impl App {
             return;
         }
 
-        // Cube / tab shortcuts (Ctrl+Shift+C opens the cube; Ctrl+Shift+Left/Right
-        // rotates tabs; Ctrl+Shift+Insert copies since C is now the cube key).
+        // Overview / tab shortcuts (Ctrl+Shift+O opens the overview;
+        // Ctrl+Shift+Left/Right rotates tabs; Ctrl+Shift+C / Insert copies).
         if active {
             let ctrl_shift = mods.ctrl && mods.shift && !mods.alt && !mods.super_key;
             if ctrl_shift {
                 if let Some(ch) = key_char_lower(&logical) {
-                    if ch == 'c' {
+                    if ch == 'o' {
                         self.toggle_cube(now);
+                        return;
+                    }
+                    if ch == 'c' {
+                        self.copy_selection();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
                         return;
                     }
                 }

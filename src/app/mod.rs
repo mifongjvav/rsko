@@ -158,7 +158,7 @@ pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
     vec![
         MenuEntry {
             label: "复制",
-            shortcut: "Ctrl+Shift+Insert",
+            shortcut: "Ctrl+Shift+C",
             action: Some(MenuAction::Copy),
             enabled: has_selection,
         },
@@ -182,7 +182,7 @@ pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
         },
         MenuEntry {
             label: "概览…",
-            shortcut: "Ctrl+Shift+C",
+            shortcut: "Ctrl+Shift+O",
             action: Some(MenuAction::Overview),
             enabled: true,
         },
