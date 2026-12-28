@@ -195,8 +195,29 @@ impl ExtensionManager {
                 );
                 continue;
             }
-            if let Err(e) = manifest::fetch_kind(&entry) {
-                log::warn!("extension '{}': {e:#}", display_name);
+            let kind = match manifest::fetch_kind(&entry) {
+                Ok(kind) => kind,
+                Err(e) => {
+                    log::warn!("extension '{}': {e:#}", display_name);
+                    continue;
+                }
+            };
+            if kind == manifest::FetchKind::Path {
+                if entry.enabled {
+                    match manifest::resolve_path_library(&entry, &config_dir) {
+                        Ok(library) => {
+                            log::debug!(
+                                "extension '{}' loading from {}",
+                                display_name,
+                                library.display()
+                            );
+                            if let Err(e) = self.load_extension(&entry, &library) {
+                                log::warn!("extension '{}': failed to load: {e:#}", display_name);
+                            }
+                        }
+                        Err(e) => log::warn!("extension '{}': {e:#}", display_name),
+                    }
+                }
                 continue;
             }
             match manifest::cached_install(&entry, &root) {
@@ -229,7 +250,7 @@ impl ExtensionManager {
             return;
         }
         log::info!(
-            "extensions: installing/compiling {} extension(s) in background...",
+            "extensions: installing {} extension(s) in background...",
             pending.len()
         );
         let spawn = std::thread::Builder::new()

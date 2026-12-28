@@ -839,13 +839,13 @@ impl App {
         let ch = st.font.cell_h.max(1.0);
         let baseline = st.font.baseline;
 
-        let title = "扩展编译完成";
+        let title = "扩展已安装";
         let body1 = if prompt.ready.len() == 1 {
-            format!("扩展“{}”已安装并编译完成。", prompt.ready[0])
+            format!("扩展“{}”已安装完成。", prompt.ready[0])
         } else if let Some(first) = prompt.ready.first() {
             format!("“{}”等 {} 个启用的扩展已就绪。", first, prompt.ready.len())
         } else {
-            "扩展已安装并编译完成。".to_string()
+            "扩展已安装完成。".to_string()
         };
         let mut lines: Vec<(String, [f32; 4])> = vec![(body1, lin_rgba(theme.foreground, 0.92))];
         if prompt.failed > 0 {

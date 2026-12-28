@@ -44,6 +44,8 @@ pub struct GetSpec {
     pub binary: Option<String>,
     /// Run a custom command that must end with `!["path"]!`.
     pub command: Option<CommandSpec>,
+    /// Load a dynamic library directly from a local file or directory path.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,7 @@ pub enum FetchKind {
     Git,
     Binary,
     Command,
+    Path,
 }
 
 #[derive(Debug, Clone)]
@@ -81,9 +84,10 @@ pub fn fetch_kind(entry: &ExtensionEntry) -> Result<FetchKind> {
         CommandSpec::Shell(s) => !s.trim().is_empty(),
         CommandSpec::Args(args) => !args.is_empty() && !args[0].trim().is_empty(),
     });
-    let count = git as u8 + binary as u8 + command as u8;
+    let path = get.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let count = git as u8 + binary as u8 + command as u8 + path as u8;
     if count != 1 {
-        bail!("`get` must specify exactly one of git = true, binary or command");
+        bail!("`get` must specify exactly one of git = true, binary, command or path");
     }
     if git {
         if entry.git.as_deref().map_or(true, |u| u.trim().is_empty()) {
@@ -93,6 +97,9 @@ pub fn fetch_kind(entry: &ExtensionEntry) -> Result<FetchKind> {
     }
     if binary {
         return Ok(FetchKind::Binary);
+    }
+    if path {
+        return Ok(FetchKind::Path);
     }
     Ok(FetchKind::Command)
 }
@@ -261,6 +268,9 @@ pub fn entry_fingerprint(entry: &ExtensionEntry) -> String {
                     }
                 }
             }
+        } else if let Some(path) = &get.path {
+            field("get", b"path");
+            field("path", path.trim().as_bytes());
         }
     }
     hex(&h.finalize())
@@ -307,6 +317,57 @@ fn write_marker(dir: &Path, fingerprint: &str, library: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a `get.path` extension to the local dynamic library file. Relative
+/// paths are resolved against the directory containing `extensions.toml`.
+/// A directory may be given if it contains a uniquely selectable library.
+pub fn resolve_path_library(entry: &ExtensionEntry, config_dir: &Path) -> Result<PathBuf> {
+    let raw = entry
+        .get
+        .as_ref()
+        .and_then(|g| g.path.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("missing get.path"))?;
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    };
+    let meta = fs::metadata(&path)
+        .with_context(|| format!("extension path does not exist: {}", path.display()))?;
+    if meta.is_file() {
+        return Ok(path);
+    }
+    if meta.is_dir() {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&path).with_context(|| {
+            format!("failed to read extension path directory {}", path.display())
+        })? {
+            let entry = entry?;
+            let candidate = entry.path();
+            if candidate.is_file() && is_dynamic_library(&candidate) {
+                if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names.sort();
+        let slug = sanitize_name(&entry.name).unwrap_or_else(|| entry.name.clone());
+        if let Some(selected) = select_library(&names, &slug) {
+            return Ok(path.join(selected));
+        }
+        bail!(
+            "no uniquely selectable dynamic library found in directory {}",
+            path.display()
+        );
+    }
+    bail!(
+        "extension path is not a file or directory: {}",
+        path.display()
+    )
+}
+
 /// Return the cached installation for `entry` when the marker fingerprint
 /// matches and the recorded dynamic library still exists.
 pub fn cached_install(entry: &ExtensionEntry, root: &Path) -> Option<InstalledExtension> {
@@ -336,6 +397,19 @@ pub fn install_entry(
         .ok_or_else(|| anyhow!("invalid or empty extension name {:?}", entry.name))?;
     let kind = fetch_kind(entry)?;
     let fingerprint = entry_fingerprint(entry);
+    if kind == FetchKind::Path {
+        let library = resolve_path_library(entry, config_dir)?;
+        let dir = library
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        return Ok(InstalledExtension {
+            name: entry.name.clone(),
+            dir,
+            library,
+            fingerprint,
+        });
+    }
     let install_dir = root.join(&slug);
 
     // Reuse the cached installation when the entry and artifact match.
@@ -364,6 +438,7 @@ pub fn install_entry(
             FetchKind::Binary => install_binary(entry, &slug, &staging),
             FetchKind::Command => install_command(entry, config_dir, &slug, &staging),
             FetchKind::Git => install_git(entry, &slug, &work, &staging),
+            FetchKind::Path => bail!("get.path extensions are loaded directly, not installed"),
         }
     })();
 
@@ -813,6 +888,7 @@ get = { git = true }
                 git: Some(true),
                 binary: Some("AA==".into()),
                 command: None,
+                path: None,
             }),
             git: Some("https://example.com/x".into()),
             ..Default::default()
@@ -835,6 +911,7 @@ get = { git = true }
                 git: Some(false),
                 binary: Some("AA==".into()),
                 command: None,
+                path: None,
             }),
             ..Default::default()
         };
@@ -945,6 +1022,82 @@ get = { git = true }
         });
         let updated = install_entry(&entry, &cfg_dir, &root).unwrap();
         assert_ne!(updated.fingerprint, installed.fingerprint);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_extension_resolves_local_library() {
+        let base = std::env::temp_dir().join(format!(
+            "rsko-ext-path-test-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cfg_dir = base.join("cfg");
+        let root = base.join("ext");
+        let lib_dir = cfg_dir.join("libs");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let file = cfg_dir.join(library_filename("local_ext"));
+        fs::write(&file, b"local-library").unwrap();
+        let nested = lib_dir.join("libother.so");
+        fs::write(&nested, b"nested-library").unwrap();
+
+        let abs_entry = ExtensionEntry {
+            name: "local-ext".into(),
+            get: Some(GetSpec {
+                path: Some(file.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(fetch_kind(&abs_entry).unwrap(), FetchKind::Path);
+        let resolved = resolve_path_library(&abs_entry, &cfg_dir).unwrap();
+        assert_eq!(resolved, file);
+        let installed = install_entry(&abs_entry, &cfg_dir, &root).unwrap();
+        assert_eq!(installed.library, file);
+        assert!(!root.exists());
+
+        let rel_entry = ExtensionEntry {
+            name: "local-ext".into(),
+            get: Some(GetSpec {
+                path: Some(library_filename("local_ext")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(resolve_path_library(&rel_entry, &cfg_dir).unwrap(), file);
+
+        let dir_entry = ExtensionEntry {
+            name: "other".into(),
+            get: Some(GetSpec {
+                path: Some("libs".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(resolve_path_library(&dir_entry, &cfg_dir).unwrap(), nested);
+
+        let missing = ExtensionEntry {
+            name: "missing".into(),
+            get: Some(GetSpec {
+                path: Some("does-not-exist.so".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(resolve_path_library(&missing, &cfg_dir).is_err());
+
+        let empty = ExtensionEntry {
+            name: "empty".into(),
+            get: Some(GetSpec {
+                path: Some("  ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(fetch_kind(&empty).is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 
