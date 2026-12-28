@@ -202,8 +202,9 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 
 安装与加载策略：
 
-- **启动时自动安装/缓存**到用户数据目录 `~/.local/share/rsko/extensions/<name>/`（Windows 为 `%APPDATA%\rsko\extensions\<name>\`）。按条目内容计算指纹并写入 `.rsko-installed` 缓存标记；条目未变化时跳过重新下载/编译。修改条目或删除对应目录可强制重新安装。
-- **默认不启用**。只有 `enabled = true` 的条目才会在启动时 `dlopen` / `LoadLibrary` 加载；修改 `extensions.toml` 后需重启 rsko（`pkill -f 'rsko --server'` 后重新启动若使用服务端）。
+- **启动时后台安装/缓存，不阻塞窗口显示**：窗口先正常显示；已缓存且 `enabled = true` 的扩展立即加载，需要新装或更新的条目交给后台线程安装/编译（日志仍会逐步输出 `installing...` / `ready`）。全部后台任务结束后，若至少有一个启用的扩展成功安装/更新，界面会弹出“扩展编译完成”确认框，可选择“立即重启”（或按 `Enter` / `Y`）以应用更改，或“稍后”（`Esc` / `N` / 点击按钮）继续当前会话；重启会用相同的配置文件、工作目录与初始 `-e` 命令启动新 rsko 进程并关闭当前窗口，新进程从缓存立即加载扩展。修改 `extensions.toml` 后仍需重启 rsko（`pkill -f 'rsko --server'` 后重新启动若使用服务端）。
+- 安装到用户数据目录 `~/.local/share/rsko/extensions/<name>/`（Windows 为 `%APPDATA%\rsko\extensions\<name>\`）。按条目内容计算指纹并写入 `.rsko-installed` 缓存标记；条目未变化时跳过重新下载/编译。修改条目或删除对应目录可强制重新安装。
+- **默认不启用**。只有 `enabled = true` 的条目才会在启动时加载（本窗口启动时尚未缓存的新条目在本次会话中不会加载，需要重启后生效）。
 - `get.git = true`：`git clone --depth 1` 到临时目录；若仓库根目录有 `Cargo.toml`，自动执行 `cargo build --release` 并从 `target/release/` 选择 cdylib（`*.so` / `*.dll` / `*.dylib`，也可按 `[lib] name` / 包名匹配）；否则依次尝试 `build.sh`、`Makefile` 或仓库内已有动态库。构建产物复制到安装目录，临时源码/构建目录会清理。
 - 任何下载、构建、sha256 校验失败都只会记录警告并跳过该扩展，不影响 rsko 其余功能。
 - 扩展与 rsko **同进程运行**，拥有完整进程权限（可读写文件、网络等）；请只启用可信扩展。扩展崩溃也可能带走 rsko。

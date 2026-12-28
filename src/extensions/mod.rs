@@ -15,10 +15,13 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::time::Instant;
 
+use winit::event_loop::EventLoopProxy;
+
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::app::App;
 use crate::config::Config;
+use crate::pty::UserEvent;
 use crate::renderer::{lin_rgba, Frame, UiInstance};
 use crate::term::Terminal;
 
@@ -34,6 +37,15 @@ pub enum HookEvent {
     TabActivated(u64),
     TitleChanged(u64, String),
     CwdChanged(u64, String),
+}
+
+/// Result sent from the background extension installer thread.
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionInstallReport {
+    /// Enabled extensions that were successfully installed/updated.
+    pub installed_enabled: Vec<String>,
+    /// Number of entries whose installation failed.
+    pub failed: usize,
 }
 
 /// Rust-friendly key data passed from winit input handling into extensions.
@@ -141,7 +153,7 @@ impl ExtensionManager {
         }
     }
 
-    fn install_and_load(&mut self, config_path: &Path) {
+    fn install_or_queue(&mut self, config_path: &Path, proxy: EventLoopProxy<UserEvent>) {
         if self.bridge.is_none() {
             return;
         }
@@ -169,6 +181,7 @@ impl ExtensionManager {
         };
         let root = manifest::extensions_root();
         let mut seen = HashSet::new();
+        let mut pending = Vec::new();
         for entry in entries {
             let display_name = entry.name.trim().to_string();
             if display_name.is_empty() {
@@ -182,39 +195,82 @@ impl ExtensionManager {
                 );
                 continue;
             }
-            let installed = match manifest::install_entry(&entry, &config_dir, &root) {
-                Ok(installed) => installed,
-                Err(e) => {
-                    log::warn!("extension '{}': {e:#}", display_name);
-                    continue;
+            if let Err(e) = manifest::fetch_kind(&entry) {
+                log::warn!("extension '{}': {e:#}", display_name);
+                continue;
+            }
+            match manifest::cached_install(&entry, &root) {
+                Some(installed) => {
+                    if entry.enabled {
+                        log::debug!(
+                            "extension '{}' loaded from cache {}",
+                            display_name,
+                            installed.library.display()
+                        );
+                        if let Err(e) = self.load_extension(&entry, &installed.library) {
+                            log::warn!("extension '{}': failed to load: {e:#}", display_name);
+                        }
+                    }
                 }
-            };
-            if entry.enabled {
-                log::info!(
-                    "extension '{}' ready at {}",
-                    display_name,
-                    installed.library.display()
-                );
-                if let Err(e) = self.load_extension(&entry, &installed.library) {
-                    log::warn!("extension '{}': failed to load: {e:#}", display_name);
-                }
-            } else {
-                log::info!(
-                    "extension '{}' installed at {} (disabled; set enabled = true in extensions.toml to load it)",
-                    display_name,
-                    installed.library.display()
-                );
+                None => pending.push(entry),
             }
         }
-        if self.loaded.is_empty() {
-            log::debug!("extensions: no enabled extensions loaded");
-        } else {
+        if !self.loaded.is_empty() {
             let names: Vec<&str> = self
                 .loaded
                 .iter()
                 .map(|e| e.name.to_str().unwrap_or("?"))
                 .collect();
             log::info!("extensions loaded: {}", names.join(", "));
+        } else {
+            log::debug!("extensions: no cached enabled extensions loaded");
+        }
+        if pending.is_empty() {
+            return;
+        }
+        log::info!(
+            "extensions: installing/compiling {} extension(s) in background...",
+            pending.len()
+        );
+        let spawn = std::thread::Builder::new()
+            .name("rsko-ext-install".into())
+            .spawn(move || {
+                let mut report = ExtensionInstallReport::default();
+                for entry in pending {
+                    let display_name = entry.name.trim().to_string();
+                    log::info!("extension '{}': installing...", display_name);
+                    match manifest::install_entry(&entry, &config_dir, &root) {
+                        Ok(installed) => {
+                            if entry.enabled {
+                                log::info!(
+                                    "extension '{}' ready at {}",
+                                    display_name,
+                                    installed.library.display()
+                                );
+                                report.installed_enabled.push(display_name);
+                            } else {
+                                log::info!(
+                                    "extension '{}' installed at {} (disabled; set enabled = true in extensions.toml to load it)",
+                                    display_name,
+                                    installed.library.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("extension '{}': {e:#}", display_name);
+                            report.failed += 1;
+                        }
+                    }
+                }
+                if proxy
+                    .send_event(UserEvent::ExtensionsInstalled(report))
+                    .is_err()
+                {
+                    log::debug!("extensions: window closed before background install finished");
+                }
+            });
+        if let Err(e) = spawn {
+            log::warn!("extensions: failed to start background installer: {e}");
         }
     }
 
@@ -1023,10 +1079,11 @@ impl App {
 
     pub(crate) fn init_extensions(&mut self) {
         let config_path = self.config_path.clone();
+        let proxy = self.proxy.clone();
         let mut manager = std::mem::replace(&mut self.extensions, ExtensionManager::placeholder());
         let app_ptr: *mut App = self;
         manager.bind_app(app_ptr);
-        manager.install_and_load(&config_path);
+        manager.install_or_queue(&config_path, proxy);
         let mut placeholder = std::mem::replace(&mut self.extensions, manager);
         self.extensions
             .pending

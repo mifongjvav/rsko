@@ -147,6 +147,36 @@ impl App {
             return;
         }
 
+        // Modal restart confirmation after background extension install.
+        if self.restart_prompt.is_some() {
+            if active {
+                let choice = if is_named(&logical, NamedKey::Escape) {
+                    Some(false)
+                } else if is_named(&logical, NamedKey::Enter) {
+                    Some(true)
+                } else {
+                    match key_char_lower(&logical) {
+                        Some('y') => Some(true),
+                        Some('n') => Some(false),
+                        _ => None,
+                    }
+                };
+                match choice {
+                    Some(true) => {
+                        self.restart_rsko();
+                    }
+                    Some(false) => {
+                        self.restart_prompt = None;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
+
         // Extensions get first refusal on every non-modifier key event, so
         // they can implement global shortcuts, remapping or macros.
         let ext_mods = (mods.shift as u32)
@@ -547,6 +577,9 @@ impl App {
     }
 
     pub(super) fn handle_ime(&mut self, ime: winit::event::Ime) {
+        if self.restart_prompt.is_some() {
+            return;
+        }
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -853,6 +886,25 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub(super) fn handle_cursor_moved(&mut self, x: f32, y: f32) {
+        if self.restart_prompt.is_some() {
+            let mut changed = false;
+            if let Some(st) = self.state.as_mut() {
+                st.last_mouse_pos = Some((x, y));
+            }
+            if let Some(prompt) = self.restart_prompt.as_mut() {
+                let hit = prompt.hit(x, y);
+                if prompt.hover != hit {
+                    prompt.hover = hit;
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         #[cfg(unix)]
         if !self.cube.open {
             self.maybe_claim_drop(Instant::now(), false);
@@ -946,6 +998,29 @@ impl App {
     }
 
     pub(super) fn handle_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        // Modal restart confirmation after background extension install.
+        if self.restart_prompt.is_some() {
+            if state == ElementState::Pressed && button == MouseButton::Left {
+                let hit = self
+                    .state
+                    .as_ref()
+                    .and_then(|st| st.last_mouse_pos)
+                    .and_then(|(x, y)| self.restart_prompt.as_ref().and_then(|p| p.hit(x, y)));
+                match hit {
+                    Some(0) => {
+                        self.restart_rsko();
+                    }
+                    Some(1) => {
+                        self.restart_prompt = None;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         // Client-side titlebar (Windows 10 Acrylic fallback).
         let titlebar_hit = self.state.as_ref().and_then(|st| {
             if st.titlebar_h <= 0.0 {
@@ -1276,6 +1351,9 @@ impl App {
     }
 
     pub(super) fn handle_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.restart_prompt.is_some() {
+            return;
+        }
         let (dy_lines, from_pixels) = match delta {
             MouseScrollDelta::LineDelta(_x, y) => (y, false),
             MouseScrollDelta::PixelDelta(p) => (p.y as f32, true),

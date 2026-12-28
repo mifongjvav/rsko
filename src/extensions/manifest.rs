@@ -307,6 +307,26 @@ fn write_marker(dir: &Path, fingerprint: &str, library: &str) -> Result<()> {
     Ok(())
 }
 
+/// Return the cached installation for `entry` when the marker fingerprint
+/// matches and the recorded dynamic library still exists.
+pub fn cached_install(entry: &ExtensionEntry, root: &Path) -> Option<InstalledExtension> {
+    let slug = sanitize_name(&entry.name)?;
+    let fingerprint = entry_fingerprint(entry);
+    let install_dir = root.join(&slug);
+    let (cached_fp, cached_lib) = read_marker(&install_dir)?;
+    let library = install_dir.join(&cached_lib);
+    if cached_fp == fingerprint && library.is_file() {
+        Some(InstalledExtension {
+            name: entry.name.clone(),
+            dir: install_dir,
+            library,
+            fingerprint,
+        })
+    } else {
+        None
+    }
+}
+
 pub fn install_entry(
     entry: &ExtensionEntry,
     config_dir: &Path,
@@ -861,6 +881,7 @@ get = { git = true }
             sha256: Some(sum.clone()),
             ..Default::default()
         };
+        assert!(cached_install(&entry, &root).is_none());
         let installed = install_entry(&entry, &cfg_dir, &root).unwrap();
         assert_eq!(installed.name, "Demo Ext");
         assert_eq!(fs::read(&installed.library).unwrap(), bytes);
@@ -871,6 +892,8 @@ get = { git = true }
             .unwrap()
             .to_string_lossy()
             .contains("Demo_Ext"));
+        let cached = cached_install(&entry, &root).unwrap();
+        assert_eq!(cached.library, installed.library);
 
         // Second install reuses the cached marker without rewriting the file.
         let again = install_entry(&entry, &cfg_dir, &root).unwrap();
@@ -879,6 +902,7 @@ get = { git = true }
 
         // Wrong sha256 must fail and not create/update a library.
         entry.sha256 = Some("0".repeat(64));
+        assert!(cached_install(&entry, &root).is_none());
         let err = install_entry(&entry, &cfg_dir, &root).unwrap_err();
         assert!(format!("{err:#}").contains("sha256 mismatch"), "{err:#}");
 

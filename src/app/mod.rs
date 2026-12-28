@@ -12,8 +12,12 @@ mod vfx;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
@@ -232,6 +236,28 @@ impl ContextMenu {
                 }
             }
         }
+    }
+}
+
+/// In-window confirmation shown after background extension installation
+/// finishes. The modal asks whether to restart rsko to load/apply changes.
+#[derive(Debug, Clone, Default)]
+pub struct RestartPrompt {
+    /// Enabled extensions that were installed/updated in the background.
+    pub ready: Vec<String>,
+    /// Number of extension entries whose install failed in the same batch.
+    pub failed: usize,
+    /// Currently hovered button (`0` = restart, `1` = later).
+    pub hover: Option<u8>,
+    /// Clickable rectangles computed at render time: x, y, w, h, action id.
+    pub rects: Vec<(f32, f32, f32, f32, u8)>,
+}
+
+impl RestartPrompt {
+    pub fn hit(&self, x: f32, y: f32) -> Option<u8> {
+        self.rects.iter().find_map(|&(rx, ry, rw, rh, id)| {
+            (x >= rx && x <= rx + rw && y >= ry && y <= ry + rh).then_some(id)
+        })
     }
 }
 
@@ -650,6 +676,8 @@ pub struct App {
     pub tab_rotate: Option<cube::TabRotate>,
     /// Installed/loaded native extensions (see `src/extensions`).
     pub extensions: crate::extensions::ExtensionManager,
+    /// Modal confirmation after background extension installation completes.
+    pub restart_prompt: Option<RestartPrompt>,
     pub imported_tab: Option<ImportedTab>,
     #[cfg(unix)]
     pub pending_drop: Option<crate::tab_transfer::PendingDrop>,
@@ -703,6 +731,7 @@ impl App {
             inactive_resize_queue: Vec::new(),
             tab_rotate: None,
             extensions: crate::extensions::ExtensionManager::new(),
+            restart_prompt: None,
             imported_tab,
             #[cfg(unix)]
             pending_drop: None,
@@ -2040,12 +2069,21 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_cursor_entered();
             }
             WindowEvent::CursorLeft { .. } => {
+                let mut redraw = false;
                 if let Some(st) = self.state.as_mut() {
                     st.last_mouse_pos = None;
                     if st.hover_url.take().is_some() {
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        redraw = true;
+                    }
+                }
+                if let Some(prompt) = self.restart_prompt.as_mut() {
+                    if prompt.hover.take().is_some() {
+                        redraw = true;
+                    }
+                }
+                if redraw {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
                     }
                 }
             }
@@ -2091,6 +2129,30 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.quit_requested {
                         event_loop.exit();
                     }
+                }
+            }
+            UserEvent::ExtensionsInstalled(report) => {
+                if report.installed_enabled.is_empty() {
+                    log::debug!(
+                        "extensions: background install finished with no new enabled extensions"
+                    );
+                    return;
+                }
+                log::info!(
+                    "extensions: background install finished ({} enabled extension(s) ready); asking to restart",
+                    report.installed_enabled.len()
+                );
+                if let Some(st) = self.state.as_mut() {
+                    st.ime_preedit.clear();
+                }
+                self.restart_prompt = Some(RestartPrompt {
+                    ready: report.installed_enabled,
+                    failed: report.failed,
+                    hover: None,
+                    rects: Vec::new(),
+                });
+                if let Some(w) = &self.window {
+                    w.request_redraw();
                 }
             }
         }
@@ -2284,6 +2346,64 @@ fn mods_from_state(m: ModifiersState) -> Mods {
 }
 
 impl App {
+    /// Spawn a fresh rsko process with the same config/cwd/initial command,
+    /// then quit this window. The new process picks up freshly installed
+    /// extensions from the cache on startup.
+    fn restart_rsko(&mut self) -> bool {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                log::error!("failed to locate rsko executable for restart: {e}");
+                return false;
+            }
+        };
+        let config_path =
+            std::fs::canonicalize(&self.config_path).unwrap_or_else(|_| self.config_path.clone());
+        let mut command = Command::new(exe);
+        command.arg("--config").arg(&config_path);
+        if let Some(cwd) = &self.launch.cwd {
+            let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+            if cwd.is_dir() {
+                command.arg("-C").arg(cwd);
+            }
+        }
+        if !self.launch.command.is_empty() {
+            command.arg("-e").args(&self.launch.command);
+        }
+        command.stdin(Stdio::null());
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(DETACHED_PROCESS);
+        }
+        match command.spawn() {
+            Ok(_) => {
+                log::info!("restarting rsko to apply extension changes");
+                self.restart_prompt = None;
+                self.quit_requested = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                true
+            }
+            Err(e) => {
+                log::error!("failed to restart rsko: {e}");
+                false
+            }
+        }
+    }
+
     fn handle_resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;

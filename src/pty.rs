@@ -24,6 +24,7 @@ use std::os::unix::io::AsFd;
 pub enum UserEvent {
     PtyOutput(u64, Vec<u8>),
     PtyEof(u64),
+    ExtensionsInstalled(crate::extensions::ExtensionInstallReport),
 }
 
 #[cfg(unix)]

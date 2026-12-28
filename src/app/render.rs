@@ -775,6 +775,7 @@ impl App {
             self.draw_cube_overlay(&mut frame, &cfg, now, cube_jitter);
         }
         self.extension_on_render(&mut frame);
+        self.render_restart_prompt(&mut frame);
         let mut continue_animating = false;
         if let Some(st) = self.state.as_mut() {
             if let Err(e) = st.renderer.render(frame) {
@@ -813,6 +814,184 @@ impl App {
                 w.request_redraw();
             }
         }
+    }
+
+    /// Draw the modal "restart rsko to apply extension changes?" prompt into
+    /// the full-window UI pass (crisp, unaffected by FXAA/TAA).
+    pub(super) fn render_restart_prompt(&mut self, frame: &mut Frame) {
+        let Some(mut prompt) = self.restart_prompt.take() else {
+            return;
+        };
+        let Some(st) = self.state.as_mut() else {
+            self.restart_prompt = Some(prompt);
+            return;
+        };
+        let (win_w, win_h) = st.renderer.size();
+        let w = win_w as f32;
+        let h = win_h as f32;
+        if w <= 1.0 || h <= 1.0 {
+            self.restart_prompt = Some(prompt);
+            return;
+        }
+        let scale = st.scale_factor.clamp(0.75, 2.5);
+        let theme = st.term.theme.clone();
+        let cw = st.font.cell_w.max(1.0);
+        let ch = st.font.cell_h.max(1.0);
+        let baseline = st.font.baseline;
+
+        let title = "扩展编译完成";
+        let body1 = if prompt.ready.len() == 1 {
+            format!("扩展“{}”已安装并编译完成。", prompt.ready[0])
+        } else if let Some(first) = prompt.ready.first() {
+            format!("“{}”等 {} 个启用的扩展已就绪。", first, prompt.ready.len())
+        } else {
+            "扩展已安装并编译完成。".to_string()
+        };
+        let mut lines: Vec<(String, [f32; 4])> = vec![(body1, lin_rgba(theme.foreground, 0.92))];
+        if prompt.failed > 0 {
+            lines.push((
+                format!("另有 {} 个扩展安装失败，详见日志。", prompt.failed),
+                lin_rgba(0xe5c07b, 0.95),
+            ));
+        }
+        lines.push((
+            "是否立即重启 rsko 以应用更改？".to_string(),
+            lin_rgba(theme.foreground, 0.86),
+        ));
+
+        let pad = 22.0 * scale;
+        let btn_h = (30.0 * scale).max(26.0);
+        let line_step = ch * 1.22;
+        let gap_after_title = 10.0 * scale;
+        let gap_before_buttons = ch * 0.75;
+        let panel_w = (520.0 * scale).min((w - 24.0).max(200.0));
+        let wanted_h = pad * 2.0
+            + ch
+            + gap_after_title
+            + lines.len() as f32 * line_step
+            + gap_before_buttons
+            + btn_h;
+        let panel_h = wanted_h.min((h - 24.0).max(120.0));
+        let px = ((w - panel_w) * 0.5).floor().max(0.0);
+        let py = ((h - panel_h) * 0.5).floor().max(0.0);
+        let radius = 12.0 * scale;
+
+        // Dim the whole window and draw a rounded panel with shadow/border.
+        frame
+            .cube_ui
+            .push(UiInstance::rect(0.0, 0.0, w, h, lin_rgba(0x000000, 0.48)));
+        frame.cube_ui.push(UiInstance::glow(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            radius,
+            lin_rgba(0x000000, 0.42),
+            20.0 * scale,
+        ));
+        frame.cube_ui.push(UiInstance::rounded(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            radius,
+            lin_rgba(theme.overlay_surface, 0.98),
+        ));
+        frame.cube_ui.push(UiInstance::border(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            radius,
+            (1.0 * scale).max(1.0),
+            lin_rgba(theme.overlay_border, 0.9),
+        ));
+
+        let content_w = (panel_w - 2.0 * pad).max(cw);
+        let max_cells = (content_w / cw).floor().max(1.0) as usize;
+        let text_x = px + pad;
+        st.renderer.push_ui_text(
+            &mut st.font,
+            &mut frame.cube_glyphs,
+            text_x,
+            py + pad + baseline,
+            &super::cube::truncate_cells(title, max_cells),
+            lin_rgba(theme.foreground, 0.98),
+            true,
+            false,
+        );
+        let mut line_top = py + pad + ch + gap_after_title;
+        for (text, color) in &lines {
+            let safe_top = line_top.min(py + panel_h - pad - btn_h - ch * 0.2);
+            st.renderer.push_ui_text(
+                &mut st.font,
+                &mut frame.cube_glyphs,
+                text_x,
+                safe_top + baseline,
+                &super::cube::truncate_cells(text, max_cells),
+                *color,
+                false,
+                false,
+            );
+            line_top += line_step;
+        }
+
+        let restart_label = "立即重启";
+        let later_label = "稍后";
+        let restart_w = ui_text_width(&st.font, restart_label) + 28.0 * scale;
+        let later_w = ui_text_width(&st.font, later_label) + 28.0 * scale;
+        let btn_gap = 10.0 * scale;
+        let btn_y = py + panel_h - pad - btn_h;
+        let restart_x = px + panel_w - pad - restart_w;
+        let later_x = restart_x - btn_gap - later_w;
+        let rects = vec![
+            (restart_x, btn_y, restart_w, btn_h, 0u8),
+            (later_x, btn_y, later_w, btn_h, 1u8),
+        ];
+        let hover = st
+            .last_mouse_pos
+            .and_then(|(mx, my)| {
+                rects.iter().find_map(|&(rx, ry, rw, rh, id)| {
+                    (mx >= rx && mx <= rx + rw && my >= ry && my <= ry + rh).then_some(id)
+                })
+            })
+            .or(prompt.hover);
+        prompt.hover = hover;
+        prompt.rects = rects.clone();
+
+        let btn_baseline = btn_y + (btn_h - ch) * 0.5 + baseline;
+        for (x, width, label, id, primary) in [
+            (restart_x, restart_w, restart_label, 0u8, true),
+            (later_x, later_w, later_label, 1u8, false),
+        ] {
+            let hovered = hover == Some(id);
+            let bg = if primary {
+                lin_rgba(theme.accent, if hovered { 0.96 } else { 0.8 })
+            } else {
+                lin_rgba(theme.overlay_border, if hovered { 0.58 } else { 0.36 })
+            };
+            frame
+                .cube_ui
+                .push(UiInstance::rounded(x, btn_y, width, btn_h, 7.0 * scale, bg));
+            let fg = if primary {
+                lin_rgba(theme.background, 0.98)
+            } else {
+                lin_rgba(theme.foreground, 0.96)
+            };
+            let label_w = ui_text_width(&st.font, label);
+            st.renderer.push_ui_text(
+                &mut st.font,
+                &mut frame.cube_glyphs,
+                x + (width - label_w) * 0.5,
+                btn_baseline,
+                label,
+                fg,
+                primary,
+                false,
+            );
+        }
+
+        self.restart_prompt = Some(prompt);
     }
 
     /// Render a small budget of tab previews in round-robin order. Rendering
