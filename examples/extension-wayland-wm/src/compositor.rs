@@ -1082,7 +1082,7 @@ impl CompositorState {
                         } else {
                             wl_keyboard::KeyState::Released
                         };
-                        let _ = kb.key(serial, self.time_ms(), keycode + 8, state);
+                        let _ = kb.key(serial, self.time_ms(), keycode, state);
                     }
                 }
             }
@@ -1690,13 +1690,17 @@ fn copy_buffer_pixels(buf: &ShmBufferState) -> Option<Vec<u8>> {
             let b = p[0];
             let g = p[1];
             let r = p[2];
-            let a = if buf.argb { p[3] } else { 255 };
-            let (r, g, b) = if buf.argb && a != 0 && a != 255 {
-                let inv = 255u32 * 255u32 / a as u32;
+            // wl_shm ARGB8888 is premultiplied. Composite over an opaque
+            // dark backing so translucent clients (e.g. foot alpha=0.8) never
+            // let the host terminal text bleed through the floating window.
+            const BG: [u32; 3] = [28, 32, 40];
+            let (r, g, b) = if buf.argb {
+                let a = p[3] as u32;
+                let inv = 255 - a;
                 (
-                    ((r as u32 * inv) / 255).min(255) as u8,
-                    ((g as u32 * inv) / 255).min(255) as u8,
-                    ((b as u32 * inv) / 255).min(255) as u8,
+                    ((r as u32) + BG[0] * inv / 255).min(255) as u8,
+                    ((g as u32) + BG[1] * inv / 255).min(255) as u8,
+                    ((b as u32) + BG[2] * inv / 255).min(255) as u8,
                 )
             } else {
                 (r, g, b)
@@ -1705,7 +1709,7 @@ fn copy_buffer_pixels(buf: &ShmBufferState) -> Option<Vec<u8>> {
             d[0] = r;
             d[1] = g;
             d[2] = b;
-            d[3] = a;
+            d[3] = 255;
         }
     }
     Some(rgba)

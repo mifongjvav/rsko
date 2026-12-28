@@ -108,20 +108,17 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
   - **编译链路**：优先调用系统 `glslangValidator`（`-V -R --amb --aml`，Arch 上安装 `glslang` 即可）编译为 SPIR-V，再经 `naga`（`spv-in` + `wgsl-out`）转成 WGSL 并校验；若系统无 glslang 则回退到 naga 自带 `glsl-in`（覆盖较基础的 450 子集）；语法错误只记日志，不接管终端，同 id 的替换/删除/清屏与旧协议一致；GPU 管线按 shader 资源惰性创建并缓存（自动申请可选的 storage texture / f16 / cube array 设备能力）；
   - **输出与动画**：fragment 输出按 sRGB 解释、经离屏目标合成并预乘 alpha 混合（`discard`/半透明可透出终端背景）；时间从 shader 放置时刻起算，存在可见 shader 时持续按刷新率重绘；
   - **布局与生命周期**：区域按绝对行/列锚定，随文本滚动、回滚、输出平滑滚动移动，裁剪在终端网格内；显示后光标自动换到矩形下方行首；`CSI 2J`、备用屏切换、清除回滚会清理；最多 32 个 shader；
-  - 仓库附带示例与发送脚本：
+  - 仓库附带示例，推荐用内置 CLI 发送：
     ```bash
-    ./tools/rsko-shader.py examples/plasma.glsl --id 1 --cols 50 --rows 20
-    ./tools/rsko-shader.py examples/full.glsl --id 2 --mode full --cols 50 --rows 20
-    ./tools/rsko-shader.py examples/cube_triangle.glsl --id 3 --mode full --cols 60 --rows 22
-    ./tools/rsko-shader.py --delete 1
-    ./tools/rsko-shader.py --clear
+    ./target/release/rsko-cli shader examples/plasma.glsl --id 1 --cols 50 --rows 20
+    ./target/release/rsko-cli shader examples/full.glsl --id 2 --mode full --cols 50 --rows 20
+    ./target/release/rsko-cli shader examples/cube_triangle.glsl --id 3 --mode full --cols 60 --rows 22
+    ./target/release/rsko-cli shader --delete 1
+    ./target/release/rsko-cli shader --clear
     ```
-    Windows / Wine 下也提供不依赖 Python 的 PowerShell 版本（兼容 Windows PowerShell 5.1 与 PowerShell 7）：
+    旧的 Python 脚本 `tools/rsko-shader.py` 与兼容 Windows PowerShell 5.1 的 `tools/rsko-shader.ps1` 仍保留可用：
     ```powershell
     .\tools\rsko-shader.ps1 examples\plasma.glsl -Id 1 -Cols 50 -Rows 20
-    .\tools\rsko-shader.ps1 examples\full.glsl -Id 2 -Mode full -Cols 50 -Rows 20
-    .\tools\rsko-shader.ps1 examples\cube_triangle.glsl -Id 3 -Mode full -Cols 60 -Rows 22
-    .\tools\rsko-shader.ps1 -Delete 1
     .\tools\rsko-shader.ps1 -Clear
     ```
     若系统执行策略阻止运行脚本，可用 `powershell -ExecutionPolicy Bypass -File .\tools\rsko-shader.ps1 ...`。
@@ -246,9 +243,9 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
     ```
 
     重启 rsko（使用服务端时先 `pkill -f 'rsko --server'`）后，新 shell 会自动带有指向宿主的 `WAYLAND_DISPLAY` 符号链接。
-  - 开关：通过 PTY DCS 序列控制（插件会从输出中剥离该序列）：`on` = `printf '\033P+rsko-wm;on\033\\'`，以及 `off` / `toggle`。启用后运行 `foot &` 等 Wayland 客户端，其窗口会浮在终端网格内；此时运行 `fastfetch` 会显示 `WM: rsko`。`off` 后新启动的程序回到宿主合成器，已运行窗口保留在嵌套合成器中，再次 `on` 可恢复显示。
+  - 开关：通过 PTY DCS 序列控制（插件会从输出中剥离该序列）：`rsko-cli wm on|off|toggle`（等价于 `printf '\033P+rsko-wm;on\033\\'` 等）。启用后运行 `foot &` 等 Wayland 客户端，其窗口会浮在终端网格内；此时运行 `fastfetch` 会显示 `WM: rsko`。`off` 后新启动的程序回到宿主合成器，已运行窗口保留在嵌套合成器中，再次 `on` 可恢复显示。
   - 交互：支持 xdg-shell toplevel、`wl_shm`（ARGB8888/XRGB8888）、`wl_seat` 指针/键盘（xkbcommon 键位映射）、`wl_output`、server-side 标题栏（标题、聚焦高亮、关闭 `×`）以及 `wl_subcompositor` 占位。点击窗口聚焦并置顶；点击窗口外的终端区域把键盘焦点还给终端；标题栏拖动移动；左右/下边缘外侧约 6px（随 UI 缩放）与顶边拖动缩放；滚轮与键盘事件转发给焦点客户端（按键重复由客户端按 `repeat_info` 自行处理）。窗口与输入裁剪在当前活动标签页的终端网格内。
-  - 限制：仅支持 `wl_shm` 软件缓冲（无 dmabuf/GPU 加速）；未实现 xdg-popup、text-input/IME、剪贴板/拖放同步（`wl_data_device_manager` 为空实现，仅用于满足 foot 等客户端启动检查）、layer-shell、工作区；不绘制客户端自定义光标（宿主文字光标仍可见）；嵌套客户端按 1x 逻辑像素渲染，标题栏/按钮随宿主 UI 缩放；概览打开时隐藏窗口与输入。仅支持 Unix。
+  - 限制：仅支持 `wl_shm` 软件缓冲（无 dmabuf/GPU 加速）；未实现 xdg-popup、text-input/IME、剪贴板/拖放同步（`wl_data_device_manager` 为空实现，仅用于满足 foot 等客户端启动检查）、layer-shell、工作区；不绘制客户端自定义光标（宿主文字光标仍可见）；嵌套客户端按 1x 逻辑像素渲染，标题栏/按钮随宿主 UI 缩放；窗口透明区域会先合成到不透明深色背景（不保留半透明穿透终端文字/模糊效果）；概览打开时隐藏窗口与输入。仅支持 Unix。
 
 ### 快捷键
 
@@ -294,7 +291,30 @@ cargo build --release
 ./target/release/rsko
 ```
 
-也可以直接 `cargo run --release -- ...`。
+同时会构建命令行辅助工具 `target/release/rsko-cli`。也可以直接 `cargo run --release -- ...`。
+
+### rsko-cli 辅助工具
+
+`rsko-cli` 把终端控制序列输出到 stdout，可在 rsko 会话中直接使用（也会随 Release 打包）：
+
+- **输出图片（Sixel）**：`rsko-cli image <FILE>`，支持 PNG / JPEG / GIF（首帧）/ BMP，自动量化到最多 255 色并做 Floyd–Steinberg 抖动（`--no-dither` 关闭）；支持 `--width` / `--height`（按比例缩放，同时指定时作为 fit 框）、`--scale`；支持 stdin（`-`）。PNG 的 alpha < 128 像素按透明跳过，其它半透明像素与窗口深色背景合成。超过 rsko 限制（8192px / 32MP）的图片会自动等比缩小。生成标准 DEC Sixel，由 rsko 的 Sixel 解码器按像素显示。
+
+  ```bash
+  ./target/release/rsko-cli image screenshot.png --width 640
+  chafa --format png logo.png | ./target/release/rsko-cli image --width 320 -
+  ```
+
+- **渲染 GLSL**：`rsko-cli shader [--id N] [--cols C] [--rows R] [--mode auto|full|shadertoy] FILE`，或 `--delete ID` / `--clear`；文件为 `-`/省略时从 stdin 读取。发送与 `tools/rsko-shader.py` 相同的 DCS 协议。
+
+  ```bash
+  ./target/release/rsko-cli shader examples/plasma.glsl --id 1 --cols 50 --rows 20
+  ./target/release/rsko-cli shader examples/full.glsl --mode full --cols 50 --rows 20
+  ./target/release/rsko-cli shader --delete 1
+  ./target/release/rsko-cli shader --clear
+  ```
+
+- **嵌套 Wayland WM 开关**：`rsko-cli wm on|off|toggle`，直接发送 `rsko-wm` DCS 序列（等价于 `printf '\033P+rsko-wm;on\033\\'`）。
+- **ANSI/SGR 可视测试**：`rsko-cli ansi-test`（原 `tools/ansi-test.sh` 已移入 CLI），覆盖 16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150 ms 超时回退；`--no-animation` 可跳过休眠与动画。
 
 ### Windows（实验性）
 
@@ -309,7 +329,7 @@ Windows 构建已接入：winit + wgpu DX12、portable-pty ConPTY、原生 Win32
   export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-clang
   cargo build --release --target x86_64-pc-windows-gnu
-  # 产物：target/x86_64-pc-windows-gnu/release/rsko.exe
+  # 产物：target/x86_64-pc-windows-gnu/release/rsko.exe 与 rsko-cli.exe
   ```
 
   若使用 llvm-mingw，Rust 仍会查找 `libgcc.a` / `libgcc_eh.a`，可在其 `x86_64-w64-mingw32/lib/` 下创建指向 `libunwind.a` 的符号链接。
@@ -361,9 +381,9 @@ rsko --server [--config <FILE>] [--socket <PATH>]
 cargo test
 ```
 
-在 rsko 内可直接运行可视化测试脚本：`./tools/ansi-test.sh`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退）。
+在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 110 个单元测试（根包），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 110 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 115 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 
@@ -372,6 +392,7 @@ cargo test
 ```text
 src/
   main.rs          CLI、日志、事件循环启动
+  bin/rsko-cli/    rsko-cli 辅助工具（Sixel 图片、GLSL shader DCS、ANSI 测试、WM 开关）
   config.rs        TOML 配置结构、默认值、校验与首次生成
   theme.rs         One Half Dark、颜色打包（RGB/调色板/默认色）、sRGB ↔ 线性光
   extensions/

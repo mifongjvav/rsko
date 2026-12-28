@@ -1117,7 +1117,7 @@ mod compositor_tests {
             WEnum::Value(wl_pointer::ButtonState::Released)
         );
 
-        // Keyboard event keycode is evdev + 8 on the wire.
+        // wl_keyboard key is the raw Linux evdev keycode.
         runtime.handle.send(InputEvent::Key {
             keycode: 30,
             pressed: true,
@@ -1133,11 +1133,11 @@ mod compositor_tests {
         let pressed = state
             .keys
             .iter()
-            .find(|(k, st)| *k == 38 && *st == WEnum::Value(wl_keyboard::KeyState::Pressed));
+            .find(|(k, st)| *k == 30 && *st == WEnum::Value(wl_keyboard::KeyState::Pressed));
         let released = state
             .keys
             .iter()
-            .find(|(k, st)| *k == 38 && *st == WEnum::Value(wl_keyboard::KeyState::Released));
+            .find(|(k, st)| *k == 30 && *st == WEnum::Value(wl_keyboard::KeyState::Released));
         assert!(
             pressed.is_some(),
             "pressed key event missing: {:?}",
