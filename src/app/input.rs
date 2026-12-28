@@ -4,7 +4,7 @@
 
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key as WinitKey, KeyLocation, NamedKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::CursorIcon;
 
@@ -24,6 +24,139 @@ fn key_char_lower(key: &WinitKey) -> Option<char> {
 
 fn is_named(key: &WinitKey, named: NamedKey) -> bool {
     matches!(key, WinitKey::Named(n) if *n == named)
+}
+
+fn ext_mods(mods: Mods) -> u32 {
+    (mods.shift as u32)
+        | ((mods.ctrl as u32) << 1)
+        | ((mods.alt as u32) << 2)
+        | ((mods.super_key as u32) << 3)
+}
+
+fn ext_mouse_button(button: MouseButton) -> i32 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+        _ => 5,
+    }
+}
+
+/// Map winit physical key codes to Linux evdev keycodes (for nested Wayland
+/// keyboard clients). Returns 0 when unknown.
+fn evdev_keycode(physical: PhysicalKey) -> u32 {
+    let PhysicalKey::Code(code) = physical else {
+        return 0;
+    };
+    match code {
+        KeyCode::Escape => 1,
+        KeyCode::Digit1 => 2,
+        KeyCode::Digit2 => 3,
+        KeyCode::Digit3 => 4,
+        KeyCode::Digit4 => 5,
+        KeyCode::Digit5 => 6,
+        KeyCode::Digit6 => 7,
+        KeyCode::Digit7 => 8,
+        KeyCode::Digit8 => 9,
+        KeyCode::Digit9 => 10,
+        KeyCode::Digit0 => 11,
+        KeyCode::Minus => 12,
+        KeyCode::Equal => 13,
+        KeyCode::Backspace => 14,
+        KeyCode::Tab => 15,
+        KeyCode::KeyQ => 16,
+        KeyCode::KeyW => 17,
+        KeyCode::KeyE => 18,
+        KeyCode::KeyR => 19,
+        KeyCode::KeyT => 20,
+        KeyCode::KeyY => 21,
+        KeyCode::KeyU => 22,
+        KeyCode::KeyI => 23,
+        KeyCode::KeyO => 24,
+        KeyCode::KeyP => 25,
+        KeyCode::BracketLeft => 26,
+        KeyCode::BracketRight => 27,
+        KeyCode::Enter => 28,
+        KeyCode::ControlLeft => 29,
+        KeyCode::KeyA => 30,
+        KeyCode::KeyS => 31,
+        KeyCode::KeyD => 32,
+        KeyCode::KeyF => 33,
+        KeyCode::KeyG => 34,
+        KeyCode::KeyH => 35,
+        KeyCode::KeyJ => 36,
+        KeyCode::KeyK => 37,
+        KeyCode::KeyL => 38,
+        KeyCode::Semicolon => 39,
+        KeyCode::Quote => 40,
+        KeyCode::Backquote => 41,
+        KeyCode::ShiftLeft => 42,
+        KeyCode::Backslash => 43,
+        KeyCode::KeyZ => 44,
+        KeyCode::KeyX => 45,
+        KeyCode::KeyC => 46,
+        KeyCode::KeyV => 47,
+        KeyCode::KeyB => 48,
+        KeyCode::KeyN => 49,
+        KeyCode::KeyM => 50,
+        KeyCode::Comma => 51,
+        KeyCode::Period => 52,
+        KeyCode::Slash => 53,
+        KeyCode::ShiftRight => 54,
+        KeyCode::NumpadMultiply => 55,
+        KeyCode::AltLeft => 56,
+        KeyCode::Space => 57,
+        KeyCode::CapsLock => 58,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::NumLock => 69,
+        KeyCode::ScrollLock => 70,
+        KeyCode::Numpad7 => 71,
+        KeyCode::Numpad8 => 72,
+        KeyCode::Numpad9 => 73,
+        KeyCode::NumpadSubtract => 74,
+        KeyCode::Numpad4 => 75,
+        KeyCode::Numpad5 => 76,
+        KeyCode::Numpad6 => 77,
+        KeyCode::NumpadAdd => 78,
+        KeyCode::Numpad1 => 79,
+        KeyCode::Numpad2 => 80,
+        KeyCode::Numpad3 => 81,
+        KeyCode::Numpad0 => 82,
+        KeyCode::NumpadDecimal => 83,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
+        KeyCode::NumpadEnter => 96,
+        KeyCode::ControlRight => 97,
+        KeyCode::NumpadDivide => 98,
+        KeyCode::PrintScreen => 99,
+        KeyCode::AltRight => 100,
+        KeyCode::Home => 102,
+        KeyCode::ArrowUp => 103,
+        KeyCode::PageUp => 104,
+        KeyCode::ArrowLeft => 105,
+        KeyCode::ArrowRight => 106,
+        KeyCode::End => 107,
+        KeyCode::ArrowDown => 108,
+        KeyCode::PageDown => 109,
+        KeyCode::Insert => 110,
+        KeyCode::Delete => 111,
+        KeyCode::SuperLeft => 125,
+        KeyCode::SuperRight => 126,
+        KeyCode::ContextMenu => 127,
+        KeyCode::Pause => 119,
+        _ => 0,
+    }
 }
 
 fn printable_text(text: Option<&str>) -> Option<String> {
@@ -179,10 +312,7 @@ impl App {
 
         // Extensions get first refusal on every non-modifier key event, so
         // they can implement global shortcuts, remapping or macros.
-        let ext_mods = (mods.shift as u32)
-            | ((mods.ctrl as u32) << 1)
-            | ((mods.alt as u32) << 2)
-            | ((mods.super_key as u32) << 3);
+        let key_mods = ext_mods(mods);
         let ext_kind = match kind {
             EventKind::Press => 0,
             EventKind::Repeat => 1,
@@ -194,11 +324,12 @@ impl App {
             other => format!("{:?}", other),
         };
         let ext_event = ExtensionKeyEvent {
-            mods: ext_mods,
+            mods: key_mods,
             kind: ext_kind,
             keypad: event.location == KeyLocation::Numpad,
             key: ext_key,
             text: event.text.as_deref().map(|s| s.to_string()),
+            keycode: evdev_keycode(event.physical_key),
         };
         if self.extension_on_key(&ext_event) {
             return;
@@ -905,6 +1036,24 @@ impl App {
             }
             return;
         }
+        if !self.cube.open {
+            let (in_titlebar, mods) = self
+                .state
+                .as_ref()
+                .map(|st| {
+                    (
+                        st.titlebar_h > 0.0 && y >= 0.0 && y < st.titlebar_h,
+                        ext_mods(st.mods),
+                    )
+                })
+                .unwrap_or((false, 0));
+            if !in_titlebar && self.extension_on_mouse_move(x, y, mods) {
+                if let Some(st) = self.state.as_mut() {
+                    st.last_mouse_pos = Some((x, y));
+                }
+                return;
+            }
+        }
         #[cfg(unix)]
         if !self.cube.open {
             self.maybe_claim_drop(Instant::now(), false);
@@ -1020,6 +1169,22 @@ impl App {
                 }
             }
             return;
+        }
+        if !self.cube.open {
+            if let Some((x, y)) = self.state.as_ref().and_then(|st| st.last_mouse_pos) {
+                let in_titlebar = self
+                    .state
+                    .as_ref()
+                    .is_some_and(|st| st.titlebar_h > 0.0 && y >= 0.0 && y < st.titlebar_h);
+                if !in_titlebar {
+                    let mods = self.state.as_ref().map(|st| ext_mods(st.mods)).unwrap_or(0);
+                    let btn = ext_mouse_button(button);
+                    let pressed = state == ElementState::Pressed;
+                    if self.extension_on_mouse_button(x, y, btn, pressed, mods) {
+                        return;
+                    }
+                }
+            }
         }
         // Client-side titlebar (Windows 10 Acrylic fallback).
         let titlebar_hit = self.state.as_ref().and_then(|st| {
@@ -1354,10 +1519,23 @@ impl App {
         if self.restart_prompt.is_some() {
             return;
         }
-        let (dy_lines, from_pixels) = match delta {
-            MouseScrollDelta::LineDelta(_x, y) => (y, false),
-            MouseScrollDelta::PixelDelta(p) => (p.y as f32, true),
+        let (dx_raw, dy_lines, from_pixels) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x, y, false),
+            MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32, true),
         };
+        if !self.cube.open {
+            if let Some((x, y)) = self.state.as_ref().and_then(|st| st.last_mouse_pos) {
+                let mods = self.state.as_ref().map(|st| ext_mods(st.mods)).unwrap_or(0);
+                let (dx, dy) = if from_pixels {
+                    (dx_raw / 60.0, dy_lines / 60.0)
+                } else {
+                    (dx_raw, dy_lines)
+                };
+                if self.extension_on_mouse_wheel(x, y, dx, dy, mods) {
+                    return;
+                }
+            }
+        }
         if self.cube.open {
             let zoom_delta = if from_pixels {
                 dy_lines / 60.0

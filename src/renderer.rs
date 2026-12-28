@@ -310,6 +310,9 @@ pub struct Frame {
     pub glyphs_shadow: Vec<GlyphInstance>,
     /// Images with z-index >= 0, drawn above text and below cursor/overlays.
     pub images: Vec<ImageDraw>,
+    /// Extension-composited images, drawn above terminal text/cursor and
+    /// below rsko's generic UI overlays. Clipped to the terminal grid scissor.
+    pub overlay_images: Vec<ImageDraw>,
     /// Custom GLSL shader rectangles (above images, below cursor/overlays).
     pub shaders: Vec<ShaderDraw>,
     /// Cursor quads (Neovide-style four-corner spring shape) and optional
@@ -721,6 +724,7 @@ pub struct Renderer {
     buf_cursor: DynamicBuffer,
     buf_images_under: DynamicBuffer,
     buf_images: DynamicBuffer,
+    buf_images_overlay: DynamicBuffer,
     buf_shader_comp: DynamicBuffer,
     buf_cube: DynamicBuffer,
     buf_cube_cursor: DynamicBuffer,
@@ -730,6 +734,8 @@ pub struct Renderer {
     image_sampler: wgpu::Sampler,
     image_cache: HashMap<u64, GpuImage>,
     image_cache_bytes: usize,
+    /// Source images uploaded by extensions (keyed by extension image id).
+    extension_images: HashMap<u64, Arc<ImageData>>,
     shader_quad: wgpu::ShaderModule,
     shader_layout: wgpu::BindGroupLayout,
     shader_cache: HashMap<u64, GpuShader>,
@@ -1686,6 +1692,7 @@ impl Renderer {
             buf_cursor: DynamicBuffer::new("rsko cursor"),
             buf_images_under: DynamicBuffer::new("rsko images under"),
             buf_images: DynamicBuffer::new("rsko images"),
+            buf_images_overlay: DynamicBuffer::new("rsko images overlay"),
             buf_shader_comp: DynamicBuffer::new("rsko shader comp"),
             buf_cube: DynamicBuffer::new("rsko cube faces"),
             buf_cube_cursor: DynamicBuffer::new("rsko cube cursor"),
@@ -1695,6 +1702,7 @@ impl Renderer {
             image_sampler,
             image_cache: HashMap::new(),
             image_cache_bytes: 0,
+            extension_images: HashMap::new(),
             shader_quad,
             shader_layout,
             shader_cache: HashMap::new(),
@@ -2659,6 +2667,76 @@ impl Renderer {
         comp_uids
     }
 
+    /// Upload/replace an extension-owned RGBA/BGRA image texture source.
+    pub fn set_extension_image(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: i32,
+        pixels: &[u8],
+    ) -> bool {
+        const MAX_EXT_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || stride < width.saturating_mul(4)
+            || !matches!(format, 0 | 1)
+        {
+            return false;
+        }
+        let Some(need) = (stride as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        let Some(rgba_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return false;
+        };
+        if need > MAX_EXT_IMAGE_BYTES || rgba_len > MAX_EXT_IMAGE_BYTES || pixels.len() < need {
+            return false;
+        }
+        let mut rgba = vec![0u8; rgba_len];
+        let row_bytes = width as usize * 4;
+        for y in 0..height as usize {
+            let src = &pixels[y * stride as usize..y * stride as usize + row_bytes];
+            let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+            if format == 0 {
+                dst.copy_from_slice(src);
+            } else {
+                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            }
+        }
+        let uid = (1u64 << 63) | (id & !(1u64 << 63));
+        let image = Arc::new(ImageData {
+            uid,
+            width,
+            height,
+            rgba: Arc::new(rgba),
+        });
+        self.image_cache.remove(&uid);
+        self.extension_images.insert(id, image);
+        true
+    }
+
+    pub fn extension_image(&self, id: u64) -> Option<Arc<ImageData>> {
+        self.extension_images.get(&id).cloned()
+    }
+
+    pub fn remove_extension_image(&mut self, id: u64) {
+        if let Some(image) = self.extension_images.remove(&id) {
+            self.image_cache.remove(&image.uid);
+        }
+    }
+
     fn upload_image(&mut self, image: &Arc<ImageData>) -> u64 {
         let uid = image.uid;
         if self.image_cache.contains_key(&uid) {
@@ -2937,13 +3015,20 @@ impl Renderer {
 
         let (under_verts, under_groups) = self.build_image_batch(&frame.images_under);
         let (over_verts, over_groups) = self.build_image_batch(&frame.images);
+        let (overlay_verts, overlay_groups) = self.build_image_batch(&frame.overlay_images);
         self.buf_images_under
             .write(&self.device, &self.queue, &under_verts);
         self.buf_images
             .write(&self.device, &self.queue, &over_verts);
+        self.buf_images_overlay
+            .write(&self.device, &self.queue, &overlay_verts);
         if self.image_cache.len() > 64 || self.image_cache_bytes > 64 * 1024 * 1024 {
             let mut used: HashSet<u64> = HashSet::new();
-            for &(uid, _, _) in under_groups.iter().chain(over_groups.iter()) {
+            for &(uid, _, _) in under_groups
+                .iter()
+                .chain(over_groups.iter())
+                .chain(overlay_groups.iter())
+            {
                 used.insert(uid);
             }
             let mut bytes = 0usize;
@@ -3110,6 +3195,20 @@ impl Renderer {
                 rp.set_bind_group(0, &self.screen_bind_group, &[]);
                 rp.set_vertex_buffer(0, self.buf_cursor.buffer.as_ref().unwrap().slice(..));
                 rp.draw(0..4, 0..self.buf_cursor.len);
+            }
+            if !overlay_groups.is_empty() {
+                rp.set_pipeline(&self.image_pipeline);
+                rp.set_vertex_buffer(
+                    0,
+                    self.buf_images_overlay.buffer.as_ref().unwrap().slice(..),
+                );
+                for &(uid, start, count) in &overlay_groups {
+                    if let Some(g) = self.image_cache.get(&uid) {
+                        rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                        rp.set_bind_group(1, &g.bind_group, &[]);
+                        rp.draw(0..4, start..start + count);
+                    }
+                }
             }
             if self.buf_ui_fg.len > 0 {
                 rp.set_pipeline(&self.ui_pipeline);

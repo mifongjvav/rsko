@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CTRL: u32 = 1 << 1;
@@ -22,6 +22,16 @@ pub const LOG_ERROR: i32 = 4;
 pub const KEY_PRESS: i32 = 0;
 pub const KEY_REPEAT: i32 = 1;
 pub const KEY_RELEASE: i32 = 2;
+
+pub const MOUSE_BUTTON_LEFT: i32 = 0;
+pub const MOUSE_BUTTON_MIDDLE: i32 = 1;
+pub const MOUSE_BUTTON_RIGHT: i32 = 2;
+pub const MOUSE_BUTTON_BACK: i32 = 3;
+pub const MOUSE_BUTTON_FORWARD: i32 = 4;
+pub const MOUSE_BUTTON_OTHER: i32 = 5;
+
+pub const IMAGE_FORMAT_RGBA8: i32 = 0;
+pub const IMAGE_FORMAT_BGRA8: i32 = 1;
 
 pub type HostLogFn = unsafe extern "C" fn(*mut c_void, i32, *const c_char);
 pub type HostConfigGetFn =
@@ -41,6 +51,12 @@ pub type HostRequestRedrawFn = unsafe extern "C" fn(*mut c_void);
 pub type HostCopyClipboardFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> i32;
 pub type HostDrawRectFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, u32);
 pub type HostDrawTextFn = unsafe extern "C" fn(*mut c_void, f32, f32, *const c_char, u32, i32, i32);
+pub type HostSetShellEnvFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> i32;
+pub type HostWakeFn = unsafe extern "C" fn(*mut c_void);
+pub type HostImageUploadFn =
+    unsafe extern "C" fn(*mut c_void, u64, u32, u32, u32, *const u8, i32) -> i32;
+pub type HostImageRemoveFn = unsafe extern "C" fn(*mut c_void, u64);
+pub type HostImageDrawFn = unsafe extern "C" fn(*mut c_void, u64, f32, f32, f32, f32, f32) -> i32;
 
 #[repr(C)]
 pub struct RskoHostApi {
@@ -64,6 +80,11 @@ pub struct RskoHostApi {
     pub copy_clipboard: Option<HostCopyClipboardFn>,
     pub draw_rect: Option<HostDrawRectFn>,
     pub draw_text: Option<HostDrawTextFn>,
+    pub set_shell_env: Option<HostSetShellEnvFn>,
+    pub wake: Option<HostWakeFn>,
+    pub image_upload: Option<HostImageUploadFn>,
+    pub image_remove: Option<HostImageRemoveFn>,
+    pub image_draw: Option<HostImageDrawFn>,
 }
 
 #[repr(C)]
@@ -75,6 +96,8 @@ pub struct RskoKeyEvent {
     pub keypad: i32,
     pub key: *const c_char,
     pub text: *const c_char,
+    /// Linux evdev keycode / scancode when available, otherwise 0.
+    pub keycode: u32,
 }
 
 #[repr(C)]
@@ -88,6 +111,11 @@ pub struct RskoRenderInfo {
     pub scale_factor: f32,
     pub overview_open: i32,
     pub active_tab_id: u64,
+    /// Terminal grid clip rectangle in physical pixels.
+    pub grid_x: f32,
+    pub grid_y: f32,
+    pub grid_width: f32,
+    pub grid_height: f32,
 }
 
 pub type HookSimpleFn = unsafe extern "C" fn(*mut c_void);
@@ -98,6 +126,9 @@ pub type HookPtyOutputFn =
     unsafe extern "C" fn(*mut c_void, u64, *mut u8, *mut usize, usize) -> i32;
 pub type HookTabEventFn = unsafe extern "C" fn(*mut c_void, u64);
 pub type HookStringEventFn = unsafe extern "C" fn(*mut c_void, u64, *const c_char);
+pub type HookMouseMoveFn = unsafe extern "C" fn(*mut c_void, f32, f32, u32) -> i32;
+pub type HookMouseButtonFn = unsafe extern "C" fn(*mut c_void, f32, f32, i32, i32, u32) -> i32;
+pub type HookMouseWheelFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, u32) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -116,6 +147,13 @@ pub struct RskoExtensionHooks {
     pub on_tab_activated: Option<HookTabEventFn>,
     pub on_title_changed: Option<HookStringEventFn>,
     pub on_cwd_changed: Option<HookStringEventFn>,
+    /// Called once right after the extension is loaded and before the PTY
+    /// shell is spawned. Only early-safe host calls (log/config/set_shell_env/
+    /// wake) should be used here.
+    pub on_early_init: Option<HookSimpleFn>,
+    pub on_mouse_move: Option<HookMouseMoveFn>,
+    pub on_mouse_button: Option<HookMouseButtonFn>,
+    pub on_mouse_wheel: Option<HookMouseWheelFn>,
 }
 
 #[repr(C)]

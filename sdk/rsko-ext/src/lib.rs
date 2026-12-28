@@ -33,7 +33,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
 
 /// Must match the host's `RSKO_EXT_ABI_VERSION`.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Modifier bit flags for [`KeyEvent::mods`].
 pub const MOD_SHIFT: u32 = 1 << 0;
@@ -47,6 +47,18 @@ pub const LOG_DEBUG: i32 = 1;
 pub const LOG_INFO: i32 = 2;
 pub const LOG_WARN: i32 = 3;
 pub const LOG_ERROR: i32 = 4;
+
+/// Mouse button identifiers passed to [`Extension::on_mouse_button`].
+pub const MOUSE_BUTTON_LEFT: i32 = 0;
+pub const MOUSE_BUTTON_MIDDLE: i32 = 1;
+pub const MOUSE_BUTTON_RIGHT: i32 = 2;
+pub const MOUSE_BUTTON_BACK: i32 = 3;
+pub const MOUSE_BUTTON_FORWARD: i32 = 4;
+pub const MOUSE_BUTTON_OTHER: i32 = 5;
+
+/// Pixel format identifiers for [`Host::image_upload`].
+pub const IMAGE_FORMAT_RGBA8: i32 = 0;
+pub const IMAGE_FORMAT_BGRA8: i32 = 1;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +106,13 @@ pub struct RskoHostApi {
     pub draw_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, u32)>,
     pub draw_text:
         Option<unsafe extern "C" fn(*mut c_void, f32, f32, *const c_char, u32, i32, i32)>,
+    pub set_shell_env:
+        Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> i32>,
+    pub wake: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub image_upload:
+        Option<unsafe extern "C" fn(*mut c_void, u64, u32, u32, u32, *const u8, i32) -> i32>,
+    pub image_remove: Option<unsafe extern "C" fn(*mut c_void, u64)>,
+    pub image_draw: Option<unsafe extern "C" fn(*mut c_void, u64, f32, f32, f32, f32, f32) -> i32>,
 }
 
 #[repr(C)]
@@ -104,6 +123,7 @@ pub struct RskoKeyEvent {
     pub keypad: i32,
     pub key: *const c_char,
     pub text: *const c_char,
+    pub keycode: u32,
 }
 
 #[repr(C)]
@@ -116,6 +136,10 @@ pub struct RskoRenderInfo {
     pub scale_factor: f32,
     pub overview_open: i32,
     pub active_tab_id: u64,
+    pub grid_x: f32,
+    pub grid_y: f32,
+    pub grid_width: f32,
+    pub grid_height: f32,
 }
 
 /// Callback table returned by an extension.
@@ -136,6 +160,10 @@ pub struct RskoExtensionHooks {
     pub on_tab_activated: Option<unsafe extern "C" fn(*mut c_void, u64)>,
     pub on_title_changed: Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char)>,
     pub on_cwd_changed: Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char)>,
+    pub on_early_init: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_mouse_move: Option<unsafe extern "C" fn(*mut c_void, f32, f32, u32) -> i32>,
+    pub on_mouse_button: Option<unsafe extern "C" fn(*mut c_void, f32, f32, i32, i32, u32) -> i32>,
+    pub on_mouse_wheel: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, u32) -> i32>,
 }
 
 // Hook/info descriptors are immutable static tables; raw pointers inside are
@@ -371,6 +399,94 @@ impl Host {
         }
     }
 
+    /// Register an environment variable override for PTY shells spawned by
+    /// rsko. Intended to be called in [`Extension::on_early_init`] so the
+    /// initial shell (and any new tabs) inherit it.
+    pub fn set_shell_env(&self, key: &str, value: &str) -> bool {
+        let Ok(key) = CString::new(key) else {
+            return false;
+        };
+        let Ok(value) = CString::new(value) else {
+            return false;
+        };
+        unsafe {
+            self.api()
+                .and_then(|a| {
+                    a.set_shell_env
+                        .map(|f| f(a.ctx, key.as_ptr(), value.as_ptr()))
+                })
+                .map(|v| v != 0)
+                .unwrap_or(false)
+        }
+    }
+
+    /// Wake rsko's main event loop from any thread. Safe to call from a
+    /// background thread owned by an extension.
+    pub fn wake(&self) {
+        unsafe {
+            if let Some(api) = self.api() {
+                if let Some(f) = api.wake {
+                    f(api.ctx);
+                }
+            }
+        }
+    }
+
+    /// Upload/replace a straight-alpha image (`format` is
+    /// [`IMAGE_FORMAT_RGBA8`] or [`IMAGE_FORMAT_BGRA8`]). `stride` is the row
+    /// stride in bytes. Must be called on rsko's main thread.
+    pub fn image_upload(
+        &self,
+        id: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixels: &[u8],
+        format: i32,
+    ) -> bool {
+        if width == 0 || height == 0 || stride < width.saturating_mul(4) {
+            return false;
+        }
+        let Some(need) = (stride as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        if pixels.len() < need {
+            return false;
+        }
+        unsafe {
+            self.api()
+                .and_then(|a| {
+                    a.image_upload
+                        .map(|f| f(a.ctx, id, width, height, stride, pixels.as_ptr(), format))
+                })
+                .map(|v| v != 0)
+                .unwrap_or(false)
+        }
+    }
+
+    /// Remove an uploaded image texture.
+    pub fn image_remove(&self, id: u64) {
+        unsafe {
+            if let Some(api) = self.api() {
+                if let Some(f) = api.image_remove {
+                    f(api.ctx, id);
+                }
+            }
+        }
+    }
+
+    /// Draw an uploaded image into the terminal grid overlay layer (only
+    /// valid during [`Extension::on_render`]). Coordinates are physical pixels
+    /// from the window's top-left; the image is clipped to the terminal grid.
+    pub fn image_draw(&self, id: u64, x: f32, y: f32, w: f32, h: f32, alpha: f32) -> bool {
+        unsafe {
+            self.api()
+                .and_then(|a| a.image_draw.map(|f| f(a.ctx, id, x, y, w, h, alpha)))
+                .map(|v| v != 0)
+                .unwrap_or(false)
+        }
+    }
+
     /// Draw a rounded rectangle in the extension overlay (only valid during
     /// [`Extension::on_render`]). Coordinates are physical pixels from the
     /// window's top-left; `radius` is in pixels; color is `0xRRGGBBAA`.
@@ -420,6 +536,8 @@ pub struct KeyEvent<'a> {
     pub key: &'a str,
     /// Printable text produced by the key, if any.
     pub text: Option<&'a str>,
+    /// Linux evdev keycode/scancode when available, otherwise 0.
+    pub keycode: u32,
 }
 
 impl KeyEvent<'_> {
@@ -450,6 +568,11 @@ pub struct RenderInfo {
     pub scale_factor: f32,
     pub overview_open: bool,
     pub active_tab_id: u64,
+    /// Terminal grid clip rectangle in physical pixels.
+    pub grid_x: f32,
+    pub grid_y: f32,
+    pub grid_width: f32,
+    pub grid_height: f32,
 }
 
 /// Trait implemented by extensions. All callbacks are optional.
@@ -462,6 +585,10 @@ pub struct RenderInfo {
 /// [`on_key`]: Extension::on_key
 /// [`on_pty_output`]: Extension::on_pty_output
 pub trait Extension: Default + 'static {
+    /// Called once right after the extension is loaded and before rsko spawns
+    /// its initial PTY shell. Use this for [`Host::set_shell_env`] and other
+    /// early-safe setup; UI/tab APIs are not ready yet.
+    fn on_early_init(&mut self, _host: &Host) {}
     fn on_startup(&mut self, _host: &Host) {}
     fn on_shutdown(&mut self, _host: &Host) {}
     fn on_config_loaded(&mut self, _host: &Host) {}
@@ -470,6 +597,37 @@ pub trait Extension: Default + 'static {
     fn on_frame(&mut self, _host: &Host, _now_seconds: f64) {}
     fn on_render(&mut self, _host: &Host, _info: &RenderInfo) {}
     fn on_key(&mut self, _host: &Host, _event: &KeyEvent<'_>) -> bool {
+        false
+    }
+    /// Return `true` to consume mouse motion (prevents rsko hover/selection/
+    /// mouse reporting while the pointer is over extension content).
+    fn on_mouse_move(&mut self, _host: &Host, _x: f32, _y: f32, _mods: u32) -> bool {
+        false
+    }
+    /// Return `true` to consume the mouse button event. `button` is one of
+    /// `MOUSE_BUTTON_*`, `pressed` is true on press.
+    fn on_mouse_button(
+        &mut self,
+        _host: &Host,
+        _x: f32,
+        _y: f32,
+        _button: i32,
+        _pressed: bool,
+        _mods: u32,
+    ) -> bool {
+        false
+    }
+    /// Scroll wheel/touchpad delta in wheel lines (positive = up/left).
+    /// Return `true` to consume.
+    fn on_mouse_wheel(
+        &mut self,
+        _host: &Host,
+        _x: f32,
+        _y: f32,
+        _dx: f32,
+        _dy: f32,
+        _mods: u32,
+    ) -> bool {
         false
     }
     fn on_pty_output(&mut self, _host: &Host, _tab_id: u64, data: &mut [u8]) -> Option<usize> {
@@ -533,6 +691,10 @@ pub fn __render_info_from_raw(raw: *const RskoRenderInfo) -> Option<RenderInfo> 
         scale_factor: r.scale_factor,
         overview_open: r.overview_open != 0,
         active_tab_id: r.active_tab_id,
+        grid_x: r.grid_x,
+        grid_y: r.grid_y,
+        grid_width: r.grid_width,
+        grid_height: r.grid_height,
     })
 }
 
@@ -552,6 +714,50 @@ macro_rules! export_extension {
         static RSKO_EXT_STATE: ::std::sync::OnceLock<::std::sync::Mutex<($ty, $crate::Host)>> =
             ::std::sync::OnceLock::new();
         static RSKO_EXT_NAME: &[u8] = ::core::concat!($name, "\0").as_bytes();
+
+        unsafe extern "C" fn rsko_ext_hook_early_init(_ud: *mut ::std::ffi::c_void) {
+            $crate::__with_ext(&RSKO_EXT_STATE, |ext, host| ext.on_early_init(host));
+        }
+
+        unsafe extern "C" fn rsko_ext_hook_mouse_move(
+            _ud: *mut ::std::ffi::c_void,
+            x: f32,
+            y: f32,
+            mods: u32,
+        ) -> i32 {
+            $crate::__with_ext(&RSKO_EXT_STATE, |ext, host| {
+                ext.on_mouse_move(host, x, y, mods)
+            })
+            .unwrap_or(false) as i32
+        }
+
+        unsafe extern "C" fn rsko_ext_hook_mouse_button(
+            _ud: *mut ::std::ffi::c_void,
+            x: f32,
+            y: f32,
+            button: i32,
+            pressed: i32,
+            mods: u32,
+        ) -> i32 {
+            $crate::__with_ext(&RSKO_EXT_STATE, |ext, host| {
+                ext.on_mouse_button(host, x, y, button, pressed != 0, mods)
+            })
+            .unwrap_or(false) as i32
+        }
+
+        unsafe extern "C" fn rsko_ext_hook_mouse_wheel(
+            _ud: *mut ::std::ffi::c_void,
+            x: f32,
+            y: f32,
+            dx: f32,
+            dy: f32,
+            mods: u32,
+        ) -> i32 {
+            $crate::__with_ext(&RSKO_EXT_STATE, |ext, host| {
+                ext.on_mouse_wheel(host, x, y, dx, dy, mods)
+            })
+            .unwrap_or(false) as i32
+        }
 
         unsafe extern "C" fn rsko_ext_hook_startup(_ud: *mut ::std::ffi::c_void) {
             $crate::__with_ext(&RSKO_EXT_STATE, |ext, host| ext.on_startup(host));
@@ -594,6 +800,7 @@ macro_rules! export_extension {
                 keypad: ev.keypad != 0,
                 key,
                 text,
+                keycode: ev.keycode,
             };
             $crate::__with_ext(&RSKO_EXT_STATE, |ext, host| ext.on_key(host, &event))
                 .unwrap_or(false) as i32
@@ -680,6 +887,10 @@ macro_rules! export_extension {
             on_tab_activated: Some(rsko_ext_hook_tab_activated),
             on_title_changed: Some(rsko_ext_hook_title_changed),
             on_cwd_changed: Some(rsko_ext_hook_cwd_changed),
+            on_early_init: Some(rsko_ext_hook_early_init),
+            on_mouse_move: Some(rsko_ext_hook_mouse_move),
+            on_mouse_button: Some(rsko_ext_hook_mouse_button),
+            on_mouse_wheel: Some(rsko_ext_hook_mouse_wheel),
         };
 
         static RSKO_EXT_INFO: $crate::RskoExtensionInfo = $crate::RskoExtensionInfo {

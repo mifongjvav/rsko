@@ -698,6 +698,7 @@ impl App {
     ) -> Self {
         let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
         let overview_style = config.ui.overview_style;
+        let extensions = crate::extensions::ExtensionManager::new(proxy.clone());
         Self {
             config,
             config_path,
@@ -730,7 +731,7 @@ impl App {
             inactive_resize_due: None,
             inactive_resize_queue: Vec::new(),
             tab_rotate: None,
-            extensions: crate::extensions::ExtensionManager::new(),
+            extensions,
             restart_prompt: None,
             imported_tab,
             #[cfg(unix)]
@@ -768,6 +769,7 @@ impl App {
             .as_deref()
             .and_then(parse_osc7_cwd)
             .or_else(|| std::env::current_dir().ok());
+        let shell_env = self.extensions.shell_env_pairs();
         let pty = PtySession::spawn(
             st.cols,
             st.rows,
@@ -778,6 +780,7 @@ impl App {
             cwd.as_deref(),
             id,
             self.proxy.clone(),
+            &shell_env,
         )?;
         let now = Instant::now();
         Ok(TabSession {
@@ -1456,6 +1459,9 @@ impl App {
             None => FontEngine::new(&cfg.font, sf)?,
         };
         let renderer = Renderer::new(window.clone(), transparent_requested, &self.gpu_power)?;
+        self.window = Some(window.clone());
+        self.init_extensions_early();
+        let shell_env = self.shell_env_pairs();
         // Snap padding to whole physical pixels so grid lines, block elements
         // and glyph bitmaps stay pixel-aligned.
         let pad_x = (cfg.window.padding_x * sf).round();
@@ -1510,6 +1516,7 @@ impl App {
                 cwd.as_deref(),
                 1,
                 self.proxy.clone(),
+                &shell_env,
             )?;
             (term, pty)
         };
@@ -1609,9 +1616,8 @@ impl App {
             st.renderer.backend_name(),
         );
 
-        self.window = Some(window);
         self.state = Some(st);
-        self.init_extensions();
+        self.finish_extensions_startup();
         Ok(())
     }
 }
@@ -2129,6 +2135,11 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.quit_requested {
                         event_loop.exit();
                     }
+                }
+            }
+            UserEvent::ExtensionWake => {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
                 }
             }
             UserEvent::ExtensionsInstalled(report) => {

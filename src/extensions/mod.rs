@@ -22,7 +22,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::app::App;
 use crate::config::Config;
 use crate::pty::UserEvent;
-use crate::renderer::{lin_rgba, Frame, UiInstance};
+use crate::renderer::{lin_rgba, Frame, ImageDraw, UiInstance};
 use crate::term::Terminal;
 
 use abi::*;
@@ -56,6 +56,7 @@ pub struct ExtensionKeyEvent {
     pub keypad: bool,
     pub key: String,
     pub text: Option<String>,
+    pub keycode: u32,
 }
 
 struct HostBridge {
@@ -63,6 +64,8 @@ struct HostBridge {
     frame: *mut Frame,
     start: Instant,
     current_extension: *const c_char,
+    proxy: EventLoopProxy<UserEvent>,
+    shell_env: Vec<(String, String)>,
 }
 
 struct LoadedExtension {
@@ -96,12 +99,14 @@ impl std::fmt::Debug for ExtensionManager {
 }
 
 impl ExtensionManager {
-    pub fn new() -> Self {
+    pub fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
         let bridge = Box::new(HostBridge {
             app: std::ptr::null_mut(),
             frame: std::ptr::null_mut(),
             start: Instant::now(),
             current_extension: std::ptr::null(),
+            proxy,
+            shell_env: Vec::new(),
         });
         let ctx = (&*bridge as *const HostBridge).cast_mut().cast::<c_void>();
         let host_api = Box::new(RskoHostApi {
@@ -125,6 +130,11 @@ impl ExtensionManager {
             copy_clipboard: Some(host_copy_clipboard),
             draw_rect: Some(host_draw_rect),
             draw_text: Some(host_draw_text),
+            set_shell_env: Some(host_set_shell_env),
+            wake: Some(host_wake),
+            image_upload: Some(host_image_upload),
+            image_remove: Some(host_image_remove),
+            image_draw: Some(host_image_draw),
         });
         Self {
             loaded: Vec::new(),
@@ -143,6 +153,13 @@ impl ExtensionManager {
             bridge: None,
             host_api: None,
         }
+    }
+
+    pub fn shell_env_pairs(&self) -> Vec<(String, String)> {
+        self.bridge
+            .as_ref()
+            .map(|b| b.shell_env.clone())
+            .unwrap_or_default()
     }
 
     fn bind_app(&mut self, app: *mut App) {
@@ -374,6 +391,21 @@ impl ExtensionManager {
         }
         let loaded = result?;
         self.loaded.push(loaded);
+        let idx = self.loaded.len() - 1;
+        let (name_ptr, cb, user_data) = {
+            let ext = &self.loaded[idx];
+            (ext.name.as_ptr(), ext.hooks.on_early_init, ext.user_data)
+        };
+        if let Some(cb) = cb {
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = name_ptr;
+            }
+            // SAFETY: callback belongs to the loaded library kept in `self.loaded`.
+            unsafe { cb(user_data) };
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = std::ptr::null();
+            }
+        }
         Ok(())
     }
 
@@ -477,6 +509,7 @@ impl ExtensionManager {
                 .as_ref()
                 .map(|c| c.as_ptr())
                 .unwrap_or(std::ptr::null()),
+            keycode: event.keycode,
         };
         let count = self.loaded.len();
         for i in 0..count {
@@ -489,6 +522,72 @@ impl ExtensionManager {
                 bridge.current_extension = name_ptr;
             }
             let consumed = unsafe { cb(user_data, &raw) } != 0;
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = std::ptr::null();
+            }
+            if consumed {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn call_mouse_move(&mut self, x: f32, y: f32, mods: u32) -> bool {
+        let count = self.loaded.len();
+        for i in 0..count {
+            let (name_ptr, cb, user_data) = {
+                let ext = &self.loaded[i];
+                (ext.name.as_ptr(), ext.hooks.on_mouse_move, ext.user_data)
+            };
+            let Some(cb) = cb else { continue };
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = name_ptr;
+            }
+            let consumed = unsafe { cb(user_data, x, y, mods) } != 0;
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = std::ptr::null();
+            }
+            if consumed {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn call_mouse_button(&mut self, x: f32, y: f32, button: i32, pressed: bool, mods: u32) -> bool {
+        let count = self.loaded.len();
+        for i in 0..count {
+            let (name_ptr, cb, user_data) = {
+                let ext = &self.loaded[i];
+                (ext.name.as_ptr(), ext.hooks.on_mouse_button, ext.user_data)
+            };
+            let Some(cb) = cb else { continue };
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = name_ptr;
+            }
+            let consumed = unsafe { cb(user_data, x, y, button, pressed as i32, mods) } != 0;
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = std::ptr::null();
+            }
+            if consumed {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn call_mouse_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool {
+        let count = self.loaded.len();
+        for i in 0..count {
+            let (name_ptr, cb, user_data) = {
+                let ext = &self.loaded[i];
+                (ext.name.as_ptr(), ext.hooks.on_mouse_wheel, ext.user_data)
+            };
+            let Some(cb) = cb else { continue };
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.current_extension = name_ptr;
+            }
+            let consumed = unsafe { cb(user_data, x, y, dx, dy, mods) } != 0;
             if let Some(bridge) = self.bridge.as_mut() {
                 bridge.current_extension = std::ptr::null();
             }
@@ -558,12 +657,6 @@ impl ExtensionManager {
         });
         self.loaded.clear();
         self.pending.clear();
-    }
-}
-
-impl Default for ExtensionManager {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -1056,6 +1149,131 @@ unsafe extern "C" fn host_draw_text(
     );
 }
 
+unsafe extern "C" fn host_set_shell_env(
+    ctx: *mut c_void,
+    key: *const c_char,
+    value: *const c_char,
+) -> i32 {
+    let Some(key) = cstr_arg(key, "env key") else {
+        return 0;
+    };
+    let Some(value) = cstr_arg(value, "env value") else {
+        return 0;
+    };
+    if key.is_empty() {
+        return 0;
+    }
+    let Some(bridge) = bridge_mut(ctx) else {
+        return 0;
+    };
+    if let Some(slot) = bridge.shell_env.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = value.to_string();
+    } else {
+        bridge.shell_env.push((key.to_string(), value.to_string()));
+    }
+    1
+}
+
+unsafe extern "C" fn host_wake(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // `host_wake` may be called from extension worker threads while the main
+    // thread mutates other bridge fields. Read only the immutable proxy field
+    // through raw pointer projection (no reference to the whole bridge).
+    let bridge_ptr = ctx as *const HostBridge;
+    let proxy_ptr = std::ptr::addr_of!((*bridge_ptr).proxy);
+    let _ = (*proxy_ptr).send_event(UserEvent::ExtensionWake);
+}
+
+unsafe extern "C" fn host_image_upload(
+    ctx: *mut c_void,
+    id: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixels: *const u8,
+    format: i32,
+) -> i32 {
+    if pixels.is_null() {
+        return 0;
+    }
+    let Some(app) = app_from_ctx(ctx) else {
+        return 0;
+    };
+    let Some(st) = app.state.as_mut() else {
+        return 0;
+    };
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || stride < width.saturating_mul(4)
+    {
+        return 0;
+    }
+    let Some(need) = (stride as usize).checked_mul(height as usize) else {
+        return 0;
+    };
+    if need > 64 * 1024 * 1024 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pixels, need) };
+    if st
+        .renderer
+        .set_extension_image(id, width, height, stride, format, slice)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+unsafe extern "C" fn host_image_remove(ctx: *mut c_void, id: u64) {
+    let Some(app) = app_from_ctx(ctx) else {
+        return;
+    };
+    if let Some(st) = app.state.as_mut() {
+        st.renderer.remove_extension_image(id);
+    }
+}
+
+unsafe extern "C" fn host_image_draw(
+    ctx: *mut c_void,
+    id: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    alpha: f32,
+) -> i32 {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return 0;
+    }
+    let Some(bridge) = bridge_mut(ctx) else {
+        return 0;
+    };
+    if bridge.frame.is_null() || bridge.app.is_null() {
+        return 0;
+    }
+    let frame = unsafe { &mut *bridge.frame };
+    let app = unsafe { &mut *bridge.app };
+    let Some(st) = app.state.as_ref() else {
+        return 0;
+    };
+    let Some(image) = st.renderer.extension_image(id) else {
+        return 0;
+    };
+    frame.overlay_images.push(ImageDraw {
+        image,
+        rect: [x, y, w, h],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        alpha: alpha.clamp(0.0, 1.0),
+    });
+    1
+}
+
 // ---------------------------------------------------------------------------
 // App glue
 // ---------------------------------------------------------------------------
@@ -1098,7 +1316,7 @@ impl App {
         }
     }
 
-    pub(crate) fn init_extensions(&mut self) {
+    pub(crate) fn init_extensions_early(&mut self) {
         let config_path = self.config_path.clone();
         let proxy = self.proxy.clone();
         let mut manager = std::mem::replace(&mut self.extensions, ExtensionManager::placeholder());
@@ -1109,6 +1327,11 @@ impl App {
         self.extensions
             .pending
             .extend(placeholder.pending.drain(..));
+        self.extensions.bind_app(app_ptr);
+    }
+
+    pub(crate) fn finish_extensions_startup(&mut self) {
+        let app_ptr: *mut App = self;
         self.queue_extension_event(HookEvent::Startup);
         self.extensions.bind_app(app_ptr);
     }
@@ -1140,6 +1363,72 @@ impl App {
             .extend(placeholder.pending.drain(..));
         self.flush_extension_events();
         consumed
+    }
+
+    pub(crate) fn extension_on_mouse_move(&mut self, x: f32, y: f32, mods: u32) -> bool {
+        if self.extensions.loaded.is_empty() {
+            return false;
+        }
+        let mut manager = std::mem::replace(&mut self.extensions, ExtensionManager::placeholder());
+        let app_ptr: *mut App = self;
+        manager.bind_app(app_ptr);
+        let consumed = manager.call_mouse_move(x, y, mods);
+        let mut placeholder = std::mem::replace(&mut self.extensions, manager);
+        self.extensions
+            .pending
+            .extend(placeholder.pending.drain(..));
+        self.flush_extension_events();
+        consumed
+    }
+
+    pub(crate) fn extension_on_mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: i32,
+        pressed: bool,
+        mods: u32,
+    ) -> bool {
+        if self.extensions.loaded.is_empty() {
+            return false;
+        }
+        let mut manager = std::mem::replace(&mut self.extensions, ExtensionManager::placeholder());
+        let app_ptr: *mut App = self;
+        manager.bind_app(app_ptr);
+        let consumed = manager.call_mouse_button(x, y, button, pressed, mods);
+        let mut placeholder = std::mem::replace(&mut self.extensions, manager);
+        self.extensions
+            .pending
+            .extend(placeholder.pending.drain(..));
+        self.flush_extension_events();
+        consumed
+    }
+
+    pub(crate) fn extension_on_mouse_wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        mods: u32,
+    ) -> bool {
+        if self.extensions.loaded.is_empty() {
+            return false;
+        }
+        let mut manager = std::mem::replace(&mut self.extensions, ExtensionManager::placeholder());
+        let app_ptr: *mut App = self;
+        manager.bind_app(app_ptr);
+        let consumed = manager.call_mouse_wheel(x, y, dx, dy, mods);
+        let mut placeholder = std::mem::replace(&mut self.extensions, manager);
+        self.extensions
+            .pending
+            .extend(placeholder.pending.drain(..));
+        self.flush_extension_events();
+        consumed
+    }
+
+    pub(crate) fn shell_env_pairs(&self) -> Vec<(String, String)> {
+        self.extensions.shell_env_pairs()
     }
 
     /// Run the raw PTY output filter chain. Returns `false` if an extension
@@ -1179,6 +1468,7 @@ impl App {
             return;
         };
         let (width, height) = st.renderer.size();
+        let scissor = frame.scissor;
         let info = RskoRenderInfo {
             struct_size: std::mem::size_of::<RskoRenderInfo>() as u32,
             width,
@@ -1188,6 +1478,10 @@ impl App {
             scale_factor: st.scale_factor,
             overview_open: (self.cube.open || self.cube.anim > 0.001) as i32,
             active_tab_id: self.active_tab,
+            grid_x: scissor[0] as f32,
+            grid_y: scissor[1] as f32,
+            grid_width: scissor[2] as f32,
+            grid_height: scissor[3] as f32,
         };
         let frame_ptr: *mut Frame = frame;
         let mut manager = std::mem::replace(&mut self.extensions, ExtensionManager::placeholder());

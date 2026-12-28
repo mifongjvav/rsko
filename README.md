@@ -212,11 +212,11 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 - 任何下载、构建、sha256 校验失败都只会记录警告并跳过该扩展，不影响 rsko 其余功能。
 - 扩展与 rsko **同进程运行**，拥有完整进程权限（可读写文件、网络等）；请只启用可信扩展。扩展崩溃也可能带走 rsko。
 
-扩展 API（ABI v1）：
+扩展 API（ABI v2）：
 
-- 动态库导出 `const RskoExtensionInfo *rsko_extension_entry(const RskoHostApi *host)`，返回 ABI 版本（必须为 `1`）、名称和回调表 `RskoExtensionHooks`；宿主加载时校验 ABI 版本与表大小。
-- 回调（均为可选）：`on_startup`、`on_shutdown`、`on_config_loaded`、`on_frame`、`on_render`（通过宿主 `draw_rect`/`draw_text` 在全窗口 UI 层绘制覆盖层，不经 FXAA/TAA 模糊）、`on_key`（返回非零可拦截任意按键）、`on_pty_output`（可就地修改/缩短或丢弃 PTY 输出块）、`on_tab_created`、`on_tab_closed`、`on_tab_activated`、`on_title_changed`、`on_cwd_changed`。
-- 宿主服务：日志、`config_get`/`config_set`（点分键名如 `window.title`、`font.size`、`colors.background`，自动解析校验并热应用配置）、标签页数量/列表/信息/创建/关闭/切换、向活动或指定标签页 PTY 写入原始输入、设置窗口标题、请求重绘、写剪贴板、覆盖层圆角矩形与文本绘制。
+- 动态库导出 `const RskoExtensionInfo *rsko_extension_entry(const RskoHostApi *host)`，返回 ABI 版本（必须为 `2`）、名称和回调表 `RskoExtensionHooks`；宿主加载时校验 ABI 版本与表大小。ABI v2 与 v1 不兼容，旧版示例 `.so` 需重新构建（`cargo build --release -p extension-demo -p extension-notify -p extension-wayland-wm`）。
+- 回调（均为可选）：`on_early_init`（扩展加载后、首个 PTY shell 启动前调用；可安全调用 `log`/`config_*`/`set_shell_env`/`wake`）、`on_startup`、`on_shutdown`、`on_config_loaded`、`on_frame`、`on_render`（通过宿主 `draw_rect`/`draw_text` 在全窗口 UI 层绘制覆盖层，不经 FXAA/TAA 模糊；`image_draw` 在终端网格内绘制图像）、`on_key`（返回非零可拦截任意按键；`KeyEvent.keycode` 提供 Linux evdev 键码）、`on_mouse_move`/`on_mouse_button`/`on_mouse_wheel`（坐标物理像素；返回非零可消费鼠标移动/按键/滚轮，阻止终端选区、鼠标上报与滚动）、`on_pty_output`（可就地修改/缩短或丢弃 PTY 输出块）、`on_tab_created`、`on_tab_closed`、`on_tab_activated`、`on_title_changed`、`on_cwd_changed`。`RenderInfo` 还包含活动网格裁剪矩形 `grid_x/grid_y/grid_width/grid_height`（物理像素）。
+- 宿主服务：日志、`config_get`/`config_set`（点分键名如 `window.title`、`font.size`、`colors.background`，自动解析校验并热应用配置）、标签页数量/列表/信息/创建/关闭/切换、向活动或指定标签页 PTY 写入原始输入、设置窗口标题、请求重绘、写剪贴板、覆盖层圆角矩形与文本绘制；新增 `set_shell_env`（为当前及后续新建标签页的 PTY shell 设置环境变量覆盖）、`wake`（可从扩展后台线程安全唤醒主事件循环）、`image_upload`/`image_remove`/`image_draw`（注册 straight-alpha RGBA/BGRA 图像并在终端网格裁剪的 overlay 层绘制，位于终端文字/光标之上、rsko 自带 UI 之下；单张不超过 8192×8192 / 64MB）。
 - Rust 扩展使用 SDK [`sdk/rsko-ext`](sdk/rsko-ext/src/lib.rs)（提供安全 trait 与 `export_extension!` 宏），C 扩展使用头文件 [`include/rsko_ext.h`](include/rsko_ext.h)；完整示例见 [`examples/extension-demo`](examples/extension-demo/src/lib.rs)。Rust 扩展仓库可在 `Cargo.toml` 中设置 `crate-type = ["cdylib"]` 并依赖 `rsko-ext`（可写 `rsko-ext = { git = "https://github.com/mifongjvav/rsko", package = "rsko-ext" }` 或本地 path）。构建示例：`cargo build --release -p extension-demo`，产物为 `target/release/librsko_demo_extension.so`（可用于 `get.binary` 的 base64 配置测试，默认快捷键 `Ctrl+Alt+F2` 切换窗口标题，并在右上角绘制 `EXT` 覆盖层）。
 - **测试插件（启动时发送 XDG 通知）**：[`examples/extension-notify`](examples/extension-notify/src/lib.rs) 在 `on_startup` 中调用 `notify-send`，通过会话 D-Bus 的 XDG Desktop Notifications 接口（`org.freedesktop.Notifications.Notify`）发送“rsko 扩展测试通知”。构建：`cargo build --release -p extension-notify`，产物为 `target/release/librsko_notify_extension.so`（需要系统安装 `notify-send`/libnotify 以及运行中的通知守护进程）。在 `rsko.toml` 同目录创建 `extensions.toml` 即可测试（把路径换成实际仓库路径）：
 
@@ -233,6 +233,22 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
   ```
 
   `get.path` 不需要复制/编译，重启 rsko 后加载插件即直接发送测试通知，不会弹出重启确认框。
+
+- **嵌套 Wayland 合成器 / 窗口管理器插件**：[`examples/extension-wayland-wm`](examples/extension-wayland-wm/src/lib.rs) 把当前终端网格变成最小嵌套 Wayland 合成器/WM，让 Wayland 程序以浮动窗口形式渲染在终端文字上方，并让 `fastfetch` 把 WM 识别为 `rsko`。
+  - 原理：插件在 `on_early_init` 中创建符号链接 `$XDG_RUNTIME_DIR/rsko-wm-<pid>`，默认指向进入 rsko 前的宿主 `WAYLAND_DISPLAY` socket，并把 shell 的 `WAYLAND_DISPLAY` 设为这个符号链接。收到启用命令时把符号链接原子切换到插件进程内嵌套 socket，关闭时切回宿主 socket；之后在 shell 中启动的所有进程（包括已有 shell 的子进程）无需重新注入环境变量即可切换目标。嵌套 socket 由 rsko 进程监听，`SO_PEERCRED` 的 peer PID 对应 `rsko`，因此 `fastfetch` 报告 WM 为 `rsko`。
+  - 构建：`cargo build --release -p extension-wayland-wm`，产物 `target/release/librsko_wayland_wm.so`。在 `extensions.toml` 中启用（路径替换为实际仓库路径）：
+
+    ```toml
+    [[extensions]]
+    name = "wayland-wm"
+    enabled = true
+    get = { path = "/mnt/XFS/rsko/target/release/librsko_wayland_wm.so" }
+    ```
+
+    重启 rsko（使用服务端时先 `pkill -f 'rsko --server'`）后，新 shell 会自动带有指向宿主的 `WAYLAND_DISPLAY` 符号链接。
+  - 开关：通过 PTY DCS 序列控制（插件会从输出中剥离该序列）：`on` = `printf '\033P+rsko-wm;on\033\\'`，以及 `off` / `toggle`。启用后运行 `foot &` 等 Wayland 客户端，其窗口会浮在终端网格内；此时运行 `fastfetch` 会显示 `WM: rsko`。`off` 后新启动的程序回到宿主合成器，已运行窗口保留在嵌套合成器中，再次 `on` 可恢复显示。
+  - 交互：支持 xdg-shell toplevel、`wl_shm`（ARGB8888/XRGB8888）、`wl_seat` 指针/键盘（xkbcommon 键位映射）、`wl_output`、server-side 标题栏（标题、聚焦高亮、关闭 `×`）以及 `wl_subcompositor` 占位。点击窗口聚焦并置顶；点击窗口外的终端区域把键盘焦点还给终端；标题栏拖动移动；左右/下边缘外侧约 6px（随 UI 缩放）与顶边拖动缩放；滚轮与键盘事件转发给焦点客户端（按键重复由客户端按 `repeat_info` 自行处理）。窗口与输入裁剪在当前活动标签页的终端网格内。
+  - 限制：仅支持 `wl_shm` 软件缓冲（无 dmabuf/GPU 加速）；未实现 xdg-popup、text-input/IME、剪贴板/拖放同步（`wl_data_device_manager` 为空实现，仅用于满足 foot 等客户端启动检查）、layer-shell、工作区；不绘制客户端自定义光标（宿主文字光标仍可见）；嵌套客户端按 1x 逻辑像素渲染，标题栏/按钮随宿主 UI 缩放；概览打开时隐藏窗口与输入。仅支持 Unix。
 
 ### 快捷键
 
@@ -347,7 +363,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试脚本：`./tools/ansi-test.sh`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退）。
 
-当前包含 110 个单元测试，覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 110 个单元测试（根包），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 
@@ -361,7 +377,7 @@ src/
   extensions/
     mod.rs         扩展加载（dlopen/LoadLibrary）、ABI 校验、宿主 API、hooks 与事件队列
     manifest.rs    extensions.toml 解析、get.binary/command/git 安装与缓存
-    abi.rs         C ABI v1 结构体与常量（与 include/rsko_ext.h、sdk/rsko-ext 对应）
+    abi.rs         C ABI v2 结构体与常量（与 include/rsko_ext.h、sdk/rsko-ext 对应）
   term/
     cell.rs        16 字节 Cell、Row、稀疏行扩展数据（grapheme/下划线色/链接）
     mod.rs         Terminal 核心：网格、光标、滚动、备用屏、模式、resize/reflow
@@ -382,6 +398,7 @@ include/
 sdk/rsko-ext/      Rust 扩展 SDK（安全 trait + export_extension! 宏）
 examples/extension-demo/  可编译的示例 cdylib 扩展
 examples/extension-notify/ 启动时发送 XDG 测试通知的测试插件
+examples/extension-wayland-wm/ 终端网格内嵌套 Wayland 合成器/WM 插件（DCS 开关 + WAYLAND_DISPLAY 符号链接）
 shaders/
   ui.wgsl          圆角矩形、描边、渐变、柔光/阴影 SDF
   glyph.wgsl       字形图集采样（灰度文字 + 彩色 Emoji）

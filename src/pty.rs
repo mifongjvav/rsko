@@ -25,6 +25,7 @@ pub enum UserEvent {
     PtyOutput(u64, Vec<u8>),
     PtyEof(u64),
     ExtensionsInstalled(crate::extensions::ExtensionInstallReport),
+    ExtensionWake,
 }
 
 #[cfg(unix)]
@@ -168,6 +169,7 @@ impl PtySession {
         cwd: Option<&Path>,
         tab_id: u64,
         proxy: EventLoopProxy<UserEvent>,
+        extra_env: &[(String, String)],
     ) -> Result<Self> {
         let (program, args) = resolve_command(shell, cli_command);
         let pty_system = native_pty_system();
@@ -187,10 +189,10 @@ impl PtySession {
         if let Some(dir) = cwd {
             cmd.cwd(dir);
         }
-        configure_shell_env(&mut cmd);
+        configure_shell_env(&mut cmd, extra_env);
 
         #[cfg(windows)]
-        let cmd = match conpty_helper::wrap_command(&program, &args, cwd)? {
+        let cmd = match conpty_helper::wrap_command(&program, &args, cwd, extra_env)? {
             Some(helper) => helper,
             None => cmd,
         };
@@ -597,7 +599,7 @@ impl Child for DetachedChild {
     }
 }
 
-fn configure_shell_env(cmd: &mut CommandBuilder) {
+fn configure_shell_env(cmd: &mut CommandBuilder, extra_env: &[(String, String)]) {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "rsko");
@@ -605,6 +607,9 @@ fn configure_shell_env(cmd: &mut CommandBuilder) {
     // Some tools probe these for richer terminal integration.
     cmd.env("TERM_PROGRAM_VERSION_MAJOR", "0");
     cmd.env("TERM_PROGRAM_VERSION_MINOR", "1");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 }
 
 /// On Wine 10.0 (before the upstream fix), a ConPTY child with
@@ -705,6 +710,7 @@ mod conpty_helper {
         program: &str,
         args: &[String],
         cwd: Option<&Path>,
+        extra_env: &[(String, String)],
     ) -> Result<Option<CommandBuilder>> {
         if !running_under_wine() {
             return Ok(None);
@@ -718,7 +724,7 @@ mod conpty_helper {
         if let Some(dir) = cwd {
             helper.cwd(dir);
         }
-        super::configure_shell_env(&mut helper);
+        super::configure_shell_env(&mut helper, extra_env);
         helper.env(HELPER_ENV, encode_command_line(program, args));
         Ok(Some(helper))
     }
