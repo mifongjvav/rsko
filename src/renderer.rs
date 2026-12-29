@@ -19,23 +19,34 @@ pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Offscreen tab preview format: sRGB so sampling in the cube shader yields
 /// linear light automatically, and 8-bit RGBA keeps many-tab memory small.
 pub const PREVIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const ATLAS_SIZE: u32 = 2048;
+/// Glyph atlas starts at 1024x1024 (4 MiB) and only grows to 2048x2048
+/// (16 MiB) if a terminal with many distinct glyphs actually fills it.
+const ATLAS_INITIAL_SIZE: u32 = 1024;
+const ATLAS_MAX_SIZE: u32 = 2048;
 
-/// Allocate a glyph slot in the atlas. Each glyph uploads a `(w + 2) x (h + 2)`
-/// texture (1px transparent border on every side) at `(x, y)`, so the copy must
-/// satisfy `x + w + 2 <= ATLAS_SIZE` and `y + h + 2 <= ATLAS_SIZE`. Adjacent
-/// slots share one transparent border column/row; allocations start at 1, so
-/// even an empty atlas needs `w + 3 <= ATLAS_SIZE` and `h + 3 <= ATLAS_SIZE`.
-fn atlas_alloc_in(x: &mut u32, y: &mut u32, row_h: &mut u32, w: u32, h: u32) -> Option<(u32, u32)> {
-    if w > ATLAS_SIZE - 3 || h > ATLAS_SIZE - 3 {
+/// Allocate a glyph slot in a `size x size` atlas. Each glyph uploads a
+/// `(w + 2) x (h + 2)` texture (1px transparent border on every side) at
+/// `(x, y)`, so the copy must satisfy `x + w + 2 <= size` and
+/// `y + h + 2 <= size`. Adjacent slots share one transparent border
+/// column/row; allocations start at 1, so even an empty atlas needs
+/// `w + 3 <= size` and `h + 3 <= size`.
+fn atlas_alloc_in(
+    size: u32,
+    x: &mut u32,
+    y: &mut u32,
+    row_h: &mut u32,
+    w: u32,
+    h: u32,
+) -> Option<(u32, u32)> {
+    if w > size - 3 || h > size - 3 {
         return None;
     }
-    if *x + w + 2 > ATLAS_SIZE {
+    if *x + w + 2 > size {
         *x = 1;
         *y += *row_h + 1;
         *row_h = 0;
     }
-    if *y + h + 2 > ATLAS_SIZE {
+    if *y + h + 2 > size {
         return None;
     }
     let pos = (*x, *y);
@@ -290,6 +301,36 @@ pub struct CubeFaceDraw {
     /// Rounded-card shape: x = corner radius px (0 = regular cube face),
     /// y/z = card width/height px, w = border scale.
     pub shape: [f32; 4],
+}
+
+impl Frame {
+    /// Reset per-frame state and clear all buffers, keeping their allocated
+    /// capacities so continuous animations can reuse the same Frame.
+    pub fn clear(&mut self) {
+        self.clear = [0.0; 4];
+        self.scissor = [0; 4];
+        self.ui_full.clear();
+        self.ui_bg.clear();
+        self.images_under.clear();
+        self.glyphs.clear();
+        self.glyphs_shadow.clear();
+        self.images.clear();
+        self.overlay_images.clear();
+        self.shaders.clear();
+        self.cursor.clear();
+        self.term_fg.clear();
+        self.ui_fg.clear();
+        self.glyphs_ui.clear();
+        self.cube_blur = 0.0;
+        self.cube_ui_bg.clear();
+        self.cube_faces.clear();
+        self.cube_cursor.clear();
+        self.cube_ui.clear();
+        self.cube_glyphs.clear();
+        self.anti_alias = false;
+        self.taa = false;
+        self.taa_reset = false;
+    }
 }
 
 #[derive(Default)]
@@ -705,10 +746,10 @@ pub struct Renderer {
     // Scene target (recreated on resize)
     scene_view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
-    blit_aa_bind_group: wgpu::BindGroup,
+    blit_aa_bind_group: Option<wgpu::BindGroup>,
     preview_blit_bind_group: wgpu::BindGroup,
     fxaa_bind_group: wgpu::BindGroup,
-    taa_bind_group: wgpu::BindGroup,
+    taa_bind_group: Option<wgpu::BindGroup>,
     taa_history_texture: Option<wgpu::Texture>,
     taa_history_view: Option<wgpu::TextureView>,
     taa_history_valid: bool,
@@ -747,13 +788,53 @@ pub struct Renderer {
     shader_failed: HashSet<u64>,
 
     // Glyph atlas
+    atlas_sampler: wgpu::Sampler,
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
+    atlas_size: u32,
     atlas_cache: HashMap<GlyphKey, CachedGlyph>,
     atlas_x: u32,
     atlas_y: u32,
     atlas_row_h: u32,
     atlas_overflowed: bool,
+}
+
+fn create_atlas(
+    device: &wgpu::Device,
+    size: u32,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rsko glyph atlas"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rsko atlas bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, bind_group)
 }
 
 /// Whether the Windows build should use the DX12 DirectComposition
@@ -777,31 +858,22 @@ impl Renderer {
         transparent_requested: bool,
         power_preference: &str,
     ) -> Result<Self> {
-        let default_backends = {
-            #[cfg(target_os = "windows")]
-            {
-                wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                wgpu::Backends::VULKAN | wgpu::Backends::GL
-            }
-        };
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut backend_options = wgpu::BackendOptions::from_env_or_default();
+        // Probe one backend at a time. Creating a single wgpu instance with
+        // Vulkan|GL initializes EGL/Mesa (loading libLLVM, gallium, ...) even
+        // when Vulkan is used, which costs tens of MiB of resident memory and
+        // slows startup. Environment overrides are respected as-is.
         #[cfg(target_os = "windows")]
-        if uses_direct_composition() {
-            backend_options.dx12.presentation_system =
-                wgpu_types::Dx12SwapchainKind::DxgiFromVisual;
-        }
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(default_backends),
-            backend_options,
-            ..Default::default()
-        });
-        let surface = instance
-            .create_surface(window.clone())
-            .context("failed to create wgpu surface for the window")?;
+        let auto_backends = [
+            wgpu::Backends::DX12,
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::GL,
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let auto_backends = [wgpu::Backends::VULKAN, wgpu::Backends::GL];
+        let candidates: Vec<wgpu::Backends> = match wgpu::Backends::from_env() {
+            Some(backends) => vec![backends],
+            None => auto_backends.to_vec(),
+        };
 
         let pref = match power_preference {
             "low" | "low_power" => wgpu::PowerPreference::LowPower,
@@ -815,29 +887,55 @@ impl Renderer {
             wgpu::PowerPreference::LowPower,
             wgpu::PowerPreference::None,
         ];
-        let mut adapter_opt = None;
-        let mut last_err = None;
-        'outer: for p in prefs {
-            for force_fallback in [false, true] {
-                match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: p,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: force_fallback,
-                })) {
-                    Ok(a) => {
-                        adapter_opt = Some(a);
-                        break 'outer;
+        let mut selected: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
+        let mut last_err: Option<String> = None;
+        for backends in candidates {
+            #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+            let mut backend_options = wgpu::BackendOptions::from_env_or_default();
+            #[cfg(target_os = "windows")]
+            if uses_direct_composition() {
+                backend_options.dx12.presentation_system =
+                    wgpu_types::Dx12SwapchainKind::DxgiFromVisual;
+            }
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends,
+                backend_options,
+                ..Default::default()
+            });
+            let surface = match instance.create_surface(window.clone()) {
+                Ok(surface) => surface,
+                Err(err) => {
+                    last_err = Some(format!("{backends:?} surface: {err}"));
+                    continue;
+                }
+            };
+            'adapter: for p in prefs {
+                for force_fallback in [false, true] {
+                    match pollster::block_on(instance.request_adapter(
+                        &wgpu::RequestAdapterOptions {
+                            power_preference: p,
+                            compatible_surface: Some(&surface),
+                            force_fallback_adapter: force_fallback,
+                        },
+                    )) {
+                        Ok(adapter) => {
+                            log::debug!("wgpu backend {:?}: {adapter:?}", backends);
+                            selected = Some((surface, adapter));
+                            break 'adapter;
+                        }
+                        Err(err) => last_err = Some(err.to_string()),
                     }
-                    Err(e) => last_err = Some(e),
                 }
             }
+            if selected.is_some() {
+                break;
+            }
+            log::debug!("wgpu backend {backends:?} unavailable");
         }
-        let adapter = adapter_opt.ok_or_else(|| {
+        let (surface, adapter) = selected.ok_or_else(|| {
             anyhow!(
                 "no compatible GPU adapter found ({})",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "no details".into())
+                last_err.unwrap_or_else(|| "no details".into())
             )
         })?;
         let info = adapter.get_info();
@@ -867,6 +965,10 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rsko device"),
             required_features,
+            // The Vulkan backend defaults to 128 MiB device-memory suballocation
+            // chunks. A terminal maps only a few MiB of textures/buffers, so
+            // prefer the low-memory allocator (8 MiB chunks) instead.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .context("failed to create wgpu device")?;
@@ -1593,21 +1695,6 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         // ---- Glyph atlas ------------------------------------------------
-        let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rsko glyph atlas"),
-            size: wgpu::Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("rsko atlas sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1626,20 +1713,8 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rsko atlas bind group"),
-            layout: &atlas_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
-                },
-            ],
-        });
+        let (atlas_texture, atlas_bind_group) =
+            create_atlas(&device, ATLAS_INITIAL_SIZE, &atlas_layout, &atlas_sampler);
 
         let mut renderer = Self {
             surface,
@@ -1674,12 +1749,12 @@ impl Renderer {
             blit_params_buffer,
             preview_blit_layout,
             blit_layout,
-            scene_view: atlas_view.clone(), // replaced immediately below
+            scene_view: atlas_texture.create_view(&wgpu::TextureViewDescriptor::default()), // replaced immediately below
             blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
-            blit_aa_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            blit_aa_bind_group: None,
             preview_blit_bind_group: atlas_bind_group.clone(), // replaced immediately below
-            fxaa_bind_group: atlas_bind_group.clone(), // replaced immediately below
-            taa_bind_group: atlas_bind_group.clone(), // replaced immediately below
+            fxaa_bind_group: atlas_bind_group.clone(),         // replaced immediately below
+            taa_bind_group: None,
             taa_history_texture: None,
             taa_history_view: None,
             taa_history_valid: false,
@@ -1713,8 +1788,10 @@ impl Renderer {
             shader_layout,
             shader_cache: HashMap::new(),
             shader_failed: HashSet::new(),
+            atlas_sampler,
             atlas_texture,
             atlas_bind_group,
+            atlas_size: ATLAS_INITIAL_SIZE,
             atlas_cache: HashMap::new(),
             atlas_x: 1,
             atlas_y: 1,
@@ -1787,6 +1864,50 @@ impl Renderer {
             ],
         });
 
+        self.fxaa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko fxaa bind group"),
+            layout: &self.fxaa_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.screen_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        // Blur/TAA targets are only needed for the 3D cube overview or tab
+        // rotation. Drop them on resize and recreate lazily on first use so an
+        // ordinary terminal does not pay ~2x full-window RGBA16F VRAM.
+        self.blur_temp_texture = None;
+        self.blur_temp_view = None;
+        self.blur_h_bind = None;
+        self.blur_v_bind = None;
+        self.blit_aa_bind_group = None;
+        self.taa_history_texture = None;
+        self.taa_history_view = None;
+        self.taa_bind_group = None;
+        self.taa_history_valid = false;
+        // Keep old previews around; render_preview recreates each texture at
+        // the new size lazily so resizing never stalls rendering every tab.
+    }
+
+    fn ensure_blur_temp(&mut self) {
+        if self.blur_temp_texture.is_some()
+            && self.blur_temp_view.is_some()
+            && self.blur_h_bind.is_some()
+            && self.blur_v_bind.is_some()
+            && self.blit_aa_bind_group.is_some()
+        {
+            return;
+        }
+        let (w, h) = self.size;
         let temp = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rsko blur temp"),
             size: wgpu::Extent3d {
@@ -1840,7 +1961,7 @@ impl Renderer {
                 },
             ],
         });
-        self.blit_aa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let blit_aa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rsko blit aa bind group"),
             layout: &self.blit_layout,
             entries: &[
@@ -1854,24 +1975,21 @@ impl Renderer {
                 },
             ],
         });
-        self.fxaa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rsko fxaa bind group"),
-            layout: &self.fxaa_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.screen_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        self.blur_temp_texture = Some(temp);
+        self.blur_temp_view = Some(temp_view);
+        self.blur_h_bind = Some(h_bind);
+        self.blur_v_bind = Some(v_bind);
+        self.blit_aa_bind_group = Some(blit_aa_bind_group);
+    }
+
+    fn ensure_taa_history(&mut self) {
+        if self.taa_history_texture.is_some()
+            && self.taa_history_view.is_some()
+            && self.taa_bind_group.is_some()
+        {
+            return;
+        }
+        let (w, h) = self.size;
         let taa_history = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rsko taa history"),
             size: wgpu::Extent3d {
@@ -1887,7 +2005,7 @@ impl Renderer {
             view_formats: &[],
         });
         let taa_history_view = taa_history.create_view(&wgpu::TextureViewDescriptor::default());
-        self.taa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let taa_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rsko taa bind group"),
             layout: &self.taa_layout,
             entries: &[
@@ -1915,13 +2033,8 @@ impl Renderer {
         });
         self.taa_history_texture = Some(taa_history);
         self.taa_history_view = Some(taa_history_view);
+        self.taa_bind_group = Some(taa_bind_group);
         self.taa_history_valid = false;
-        self.blur_temp_texture = Some(temp);
-        self.blur_temp_view = Some(temp_view);
-        self.blur_h_bind = Some(h_bind);
-        self.blur_v_bind = Some(v_bind);
-        // Keep old previews around; render_preview recreates each texture at
-        // the new size lazily so resizing never stalls rendering every tab.
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1988,12 +2101,28 @@ impl Renderer {
 
     fn atlas_alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         atlas_alloc_in(
+            self.atlas_size,
             &mut self.atlas_x,
             &mut self.atlas_y,
             &mut self.atlas_row_h,
             w,
             h,
         )
+    }
+
+    fn grow_atlas(&mut self) -> bool {
+        if self.atlas_size >= ATLAS_MAX_SIZE {
+            return false;
+        }
+        let size = (self.atlas_size * 2).min(ATLAS_MAX_SIZE);
+        let (texture, bind_group) =
+            create_atlas(&self.device, size, &self.atlas_layout, &self.atlas_sampler);
+        self.atlas_texture = texture;
+        self.atlas_bind_group = bind_group;
+        self.atlas_size = size;
+        self.reset_atlas_allocator();
+        log::debug!("glyph atlas grown to {size}x{size}");
+        true
     }
 
     fn ensure_glyph(
@@ -2022,9 +2151,12 @@ impl Renderer {
         let (x, y) = match self.atlas_alloc(w, h) {
             Some(p) => p,
             None => {
-                // Atlas full: reset and retry once. The current frame may have
-                // a few stale glyphs; the app requests a redraw next frame.
-                self.reset_atlas_allocator();
+                // Atlas full: grow to the next size (clearing cached glyphs),
+                // or at the maximum size reset and retry once. The current
+                // frame may have a few stale glyphs; the app redraws next frame.
+                if !self.grow_atlas() {
+                    self.reset_atlas_allocator();
+                }
                 match self.atlas_alloc(w, h) {
                     Some(p) => p,
                     None => return CachedGlyph::empty(),
@@ -2063,7 +2195,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        let s = ATLAS_SIZE as f32;
+        let s = self.atlas_size as f32;
         let gx = (x + 1) as f32;
         let gy = (y + 1) as f32;
         let g = CachedGlyph {
@@ -2867,7 +2999,7 @@ impl Renderer {
     }
 
     /// Present one frame. Returns Ok(true) if a frame was presented.
-    pub fn render(&mut self, frame: Frame) -> Result<bool> {
+    pub fn render(&mut self, frame: &Frame) -> Result<bool> {
         if self.size.0 == 0 || self.size.1 == 0 {
             return Ok(false);
         }
@@ -2890,7 +3022,7 @@ impl Renderer {
 
     /// Render a tab frame into a cached offscreen preview texture. Used by the
     /// cube tab switcher to show each tab's actual rendered terminal content.
-    pub fn render_preview(&mut self, key: u64, frame: Frame) -> Result<()> {
+    pub fn render_preview(&mut self, key: u64, frame: &Frame) -> Result<()> {
         if self.size.0 == 0 || self.size.1 == 0 {
             return Ok(());
         }
@@ -2968,7 +3100,7 @@ impl Renderer {
 
     fn render_frame_to_view(
         &mut self,
-        frame: Frame,
+        frame: &Frame,
         target_view: &wgpu::TextureView,
         preview: bool,
     ) -> Result<()> {
@@ -3070,6 +3202,15 @@ impl Renderer {
                 vp[3] as f32,
             ]),
         );
+
+        // Allocate expensive full-window intermediate targets only when this
+        // frame actually needs them (cube blur / FXAA / TAA).
+        if frame.anti_alias || frame.cube_blur > 0.001 {
+            self.ensure_blur_temp();
+        }
+        if frame.anti_alias && frame.taa {
+            self.ensure_taa_history();
+        }
 
         let mut encoder = self
             .device
@@ -3330,7 +3471,9 @@ impl Renderer {
 
         if frame.anti_alias {
             if frame.taa {
-                if let Some(temp_view) = self.blur_temp_view.as_ref() {
+                if let (Some(temp_view), Some(taa_bind_group)) =
+                    (self.blur_temp_view.as_ref(), self.taa_bind_group.as_ref())
+                {
                     let valid = self.taa_history_valid && !frame.taa_reset;
                     let blend = if valid { 0.16f32 } else { 1.0f32 };
                     self.queue.write_buffer(
@@ -3360,7 +3503,7 @@ impl Renderer {
                             occlusion_query_set: None,
                         });
                         rp.set_pipeline(&self.taa_pipeline);
-                        rp.set_bind_group(0, &self.taa_bind_group, &[]);
+                        rp.set_bind_group(0, taa_bind_group, &[]);
                         rp.draw(0..3, 0..1);
                     }
                     if let (Some(history), Some(temp_tex)) = (
@@ -3479,7 +3622,11 @@ impl Renderer {
                 rp.set_bind_group(0, &self.preview_blit_bind_group, &[]);
             } else if frame.anti_alias {
                 rp.set_pipeline(&self.blit_pipeline);
-                rp.set_bind_group(0, &self.blit_aa_bind_group, &[]);
+                if let Some(bind_group) = self.blit_aa_bind_group.as_ref() {
+                    rp.set_bind_group(0, bind_group, &[]);
+                } else {
+                    rp.set_bind_group(0, &self.blit_bind_group, &[]);
+                }
             } else {
                 rp.set_pipeline(&self.blit_pipeline);
                 rp.set_bind_group(0, &self.blit_bind_group, &[]);
@@ -3507,46 +3654,74 @@ pub fn premul(c: [f32; 4]) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{atlas_alloc_in, ATLAS_SIZE};
+    use super::{atlas_alloc_in, Frame, ATLAS_INITIAL_SIZE, ATLAS_MAX_SIZE};
+
+    #[test]
+    fn frame_clear_resets_and_keeps_capacity() {
+        let mut frame = Frame::default();
+        frame.glyphs.reserve(100);
+        frame.ui_bg.reserve(50);
+        let glyph_cap = frame.glyphs.capacity();
+        let bg_cap = frame.ui_bg.capacity();
+        frame.clear = [1.0, 0.5, 0.25, 1.0];
+        frame.scissor = [1, 2, 3, 4];
+        frame.cube_blur = 0.75;
+        frame.anti_alias = true;
+        frame.taa = true;
+        frame.taa_reset = true;
+        frame.clear();
+        assert_eq!(frame.clear, [0.0; 4]);
+        assert_eq!(frame.scissor, [0; 4]);
+        assert_eq!(frame.cube_blur, 0.0);
+        assert!(!frame.anti_alias);
+        assert!(!frame.taa);
+        assert!(!frame.taa_reset);
+        assert!(frame.glyphs.is_empty());
+        assert_eq!(frame.glyphs.capacity(), glyph_cap);
+        assert_eq!(frame.ui_bg.capacity(), bg_cap);
+    }
 
     #[test]
     fn atlas_alloc_stays_inside_texture() {
         // Exercise row wrapping and bottom exhaustion with typical glyph sizes
         // (the final upload must include the 1px border on every side).
-        let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
-        let mut allocations = 0usize;
-        while let Some((ax, ay)) = atlas_alloc_in(&mut x, &mut y, &mut row_h, 14, 18) {
-            assert!(ax + 14 + 2 <= ATLAS_SIZE, "x overflow at {ax},{ay}");
-            assert!(ay + 18 + 2 <= ATLAS_SIZE, "y overflow at {ax},{ay}");
-            allocations += 1;
-            assert!(allocations < 1_000_000);
+        for size in [ATLAS_INITIAL_SIZE, ATLAS_MAX_SIZE] {
+            let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
+            let mut allocations = 0usize;
+            while let Some((ax, ay)) = atlas_alloc_in(size, &mut x, &mut y, &mut row_h, 14, 18) {
+                assert!(ax + 14 + 2 <= size, "x overflow at {ax},{ay}");
+                assert!(ay + 18 + 2 <= size, "y overflow at {ax},{ay}");
+                allocations += 1;
+                assert!(allocations < 1_000_000);
+            }
+            assert!(allocations > 100);
+            assert!(atlas_alloc_in(size, &mut x, &mut y, &mut row_h, 14, 18).is_none());
         }
-        assert!(allocations > 100);
-        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, 14, 18).is_none());
     }
 
     #[test]
     fn atlas_alloc_boundary_and_oversized_glyphs() {
+        const SIZE: u32 = ATLAS_MAX_SIZE;
         // Regression: x=2033 + glyph width 14 + 2px border ended at 2049 on a
         // 2048-wide atlas (Queue::write_texture validation panic).
         let (mut x, mut y, mut row_h) = (2033u32, 1u32, 18u32);
-        let (ax, ay) = atlas_alloc_in(&mut x, &mut y, &mut row_h, 14, 18).unwrap();
+        let (ax, ay) = atlas_alloc_in(SIZE, &mut x, &mut y, &mut row_h, 14, 18).unwrap();
         assert_eq!((ax, ay), (1, 20));
-        assert!(ax + 14 + 2 <= ATLAS_SIZE);
+        assert!(ax + 14 + 2 <= SIZE);
 
         // Max useful glyph leaves room for both borders starting at x=1.
         let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
-        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, ATLAS_SIZE - 3, 8).is_some());
+        assert!(atlas_alloc_in(SIZE, &mut x, &mut y, &mut row_h, SIZE - 3, 8).is_some());
         let (mut x, mut y, mut row_h) = (1u32, 1u32, 0u32);
-        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, ATLAS_SIZE - 2, 8).is_none());
+        assert!(atlas_alloc_in(SIZE, &mut x, &mut y, &mut row_h, SIZE - 2, 8).is_none());
 
         // Same off-by-one check for the bottom edge.
         let (mut x, mut y, mut row_h) = (1u32, 2033, 0u32);
-        assert!(atlas_alloc_in(&mut x, &mut y, &mut row_h, 8, 14).is_none());
+        assert!(atlas_alloc_in(SIZE, &mut x, &mut y, &mut row_h, 8, 14).is_none());
         let (mut x, mut y, mut row_h) = (1u32, 2033, 0u32);
-        let (_, ay) = atlas_alloc_in(&mut x, &mut y, &mut row_h, 8, 13).unwrap();
+        let (_, ay) = atlas_alloc_in(SIZE, &mut x, &mut y, &mut row_h, 8, 13).unwrap();
         assert_eq!(ay, 2033);
-        assert!(ay + 13 + 2 <= ATLAS_SIZE);
+        assert!(ay + 13 + 2 <= SIZE);
     }
 
     #[test]

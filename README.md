@@ -20,11 +20,12 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 
 ### 渲染与字体
 
-- **GPU 渲染**：`wgpu`（Linux/BSD 用 Vulkan，回退 OpenGL ES；Windows 优先 Direct3D 12，回退 Vulkan / OpenGL），场景渲染在线性光 `Rgba16Float` HDR 目标里，所有混合在线性光下完成（和 Kitty / Neovide 一样），最后统一做 sRGB 编码输出。这样文字边缘更干净，发光与渐变不会出现 sRGB 空间混合的灰边。
+- **GPU 渲染**：`wgpu`（Linux/BSD 用 Vulkan，回退 OpenGL ES；Windows 优先 Direct3D 12，回退 Vulkan / OpenGL），场景渲染在线性光 `Rgba16Float` HDR 目标里，所有混合在线性光下完成（和 Kitty / Neovide 一样），最后统一做 sRGB 编码输出。这样文字边缘更干净，发光与渐变不会出现 sRGB 空间混合的灰边。启动时按顺序逐个探测后端、只初始化实际使用的那个（Linux 先 Vulkan 后 GLES，Windows 先 DX12 后 Vulkan/GL），避免同时拉起 GL/Mesa 共享库；Vulkan 使用低内存分配策略（8 MiB 子分配块，替代默认 128 MiB 块），显著降低常驻内存。
 - **FreeType 清晰字体**：
   - 默认使用 `light` 微调（slight hinting），并可通过 `font.hinting = "none" | "slight" | "normal"` 调整；
   - 真实 Bold / Italic 字体优先，缺失时自动合成粗体与斜体；
-  - 字体数据通过 `mmap` 共享，不再整份复制，降低常驻内存。
+  - 字体数据通过 fontdb 的共享 `mmap` 按文件映射后交给 FreeType 与 rustybuzz，多个字重/变体复用同一映射，不再整份复制到堆，降低常驻内存。
+- **显存与帧开销**：字形图集从 1024²（4 MiB）起步，需要时自动增长到 2048²；立方体概览/标签旋转用的全窗口模糊与 TAA 中间纹理、标签页预览纹理都只在需要时创建；每帧的 `Frame` 顶点缓冲在帧之间复用容量。
 - **Nerd Font 图标**：Linux 默认主字体是 Nerd Font 变体 `Cascadia Code NF`，因此 fish/tide、starship 等提示符里的 Powerline 分隔符、文件夹、时钟等图标与正文用同一套字体和度量渲染，不会错位或变成奇怪的替代字形；Windows 默认使用 `Consolas`，需要 Nerd Font 图标可自行改成已安装的 Nerd Font。即使主字体配成普通 `Cascadia Code`，也会自动优先寻找已安装的 `Cascadia Code NF` / `... Nerd Font Mono` 等同族变体作为图标回退。
 - **字体回退**：Linux 下中文默认回退到 `Noto Sans Mono CJK SC`，Emoji 回退到 `Noto Color Emoji`，其它符号回退到 `DejaVu Sans Mono`；Windows 下默认主字体为 `Consolas`，默认回退链为 `Microsoft YaHei UI` → `Microsoft YaHei` → `Segoe UI Emoji`；主字体缺失时优先尝试系统等宽字体再任意兜底；Emoji 位图会自动做面积重采样到两格宽；还内置全系统字体扫描作为最后兜底。
 - **方块元素与制表符**：U+2580–U+259F 方块元素与 U+2500–U+257F 制表符（细/粗/双线、圆角、虚线）按像素网格程序化绘制，跨行跨列无缝衔接，不受 1.3 倍行高留下的字体行间隙影响；圆角 `╭╮╯╰` 由 GPU shader 用抗锯齿的四分之一圆弧 SDF 绘制（不再堆叠小方块，因此没有毛边或台阶）；斜线等少数符号回退到字体字形。
@@ -362,7 +363,7 @@ Windows 构建已接入：winit + wgpu DX12、portable-pty ConPTY、原生 Win32
 - 配置路径：`%APPDATA%\rsko\rsko.toml`（若没有 APPDATA 则回退 `%USERPROFILE%\.config\rsko\rsko.toml`）。
 - 字体：Windows 默认配置为 `family = "Consolas"`，回退列表为 `["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Emoji"]`；首次启动生成的 `%APPDATA%\rsko\rsko.toml` 会直接写入这套 Windows 默认值。
 - 背景材质：Windows 默认 `opacity = 0.5`、`backdrop = "mica"`（首次生成的配置自动写入）。`[window] backdrop` 支持 `none` / `mica` / `mica_alt`（Mica Alt）/ `acrylic`（亚克力）；Windows 11 22H2+ 由 DWM 系统背景材质渲染 Mica / Mica Alt / Acrylic，标题栏同步使用同一套材质并保持深色模糊；**Windows 10（1809+）自动回退到 Acrylic 亚克力模糊**（通过 `SetWindowCompositionAttribute` 的 `ACCENT_ENABLE_ACRYLICBLURBEHIND`，Mica/Mica Alt/Acrylic 均回退为亚克力客户区模糊）；由于 Windows 10 的 Acrylic 在标准原生窗口边框下会向窗口外阴影区域溢出，此时 `decorations = true` 会自动改用无边框窗口 + 内置客户端标题栏（可拖动、双击最大化、最小化/最大化/关闭按钮），使客户区覆盖整个窗口从而消除溢出；`decorations = false` 则完全隐藏标题栏；更老系统或失败时退化为普通半透明。通过 DX12 DirectComposition 透明交换链显示（默认 DX12 后端；强制 `WGPU_BACKEND=vulkan/gl` 时不支持该系统背景）。已存在的旧 Windows 配置需要手动加 `backdrop = "mica"` 并把 `opacity` 改为 `0.5`（或删除旧配置让它重新生成）。
-- GPU 后端：默认 `dx12 | vulkan | gl`，优先 Direct3D 12；可用环境变量 `WGPU_BACKEND=dx12` / `vulkan` / `gl` 强制指定。
+- GPU 后端：默认按 DX12 → Vulkan → GL 顺序逐个探测，只初始化可用后端；可用环境变量 `WGPU_BACKEND=dx12` / `vulkan` / `gl` 强制指定。
 - 自定义 GLSL shader：完整 GLSL 450 编译依赖 `glslangValidator.exe`。安装 Vulkan SDK（或 `glslang`），或把 `glslangValidator.exe` 放在 `rsko.exe` 同目录，或设置环境变量 `RSKO_GLSLANG` 指向它；没有时回退到 naga 自带 GLSL 前端（Shadertoy 与较基础的 GLSL）。
 - 已知限制：DWM Mica / Mica Alt / Acrylic 需要 Windows 11 22H2+，Windows 10 1809+ 自动回退为 Acrylic 客户区模糊（标题栏不模糊）；两者都需要默认 DX12 DirectComposition 后端。ConPTY 在部分 Windows 版本会过滤未知 DCS 序列，可能影响 Sixel / 终端内自定义 GLSL shader 注入（普通 VT/OSC/真彩色/Kitty 键盘/鼠标不受影响）；字体/输入法/ConPTY/剪贴板为实验性适配，如遇问题请带 `RUST_LOG=rsko=debug` 日志反馈。
 
@@ -401,7 +402,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 114 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 119 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 115 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 120 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、字形图集分配边界与 `Frame` 复用清理、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 
@@ -450,14 +451,15 @@ shaders/
 - `Cell` 固定 16 字节：`char` 4 + `fg` 4 + `bg` 4 + `meta`(属性/宽度) 4；颜色使用打包的 RGB / 调色板索引 / 默认色，调色板变化能立即反映到已有内容。
 - 组合字符、显式下划线颜色、OSC 8 链接 ID 等罕见数据放在每行的稀疏 `RowExtras` 里，不拖累普通单元格。
 - 滚动历史是 `Vec<Row>`，不封顶；清空历史（`CSI 3 J` 或菜单“清除回滚历史”）会 `shrink_to_fit()`。
-- 字体文件用 `mmap` 共享给 FreeType 与 rustybuzz，避免整份字体复制。
-- 在 NVIDIA 驱动上 RSS 的大头是 `nvidiactl` 映射（约 130 MB）与驱动库；rsko 自身的匿名内存基线约 25–30 MB（其中堆约 10 MB），2 万行输出约增加 20 MB。
+- 字体文件用 `mmap` 共享给 FreeType 与 rustybuzz，多个字重/变体共享映射，服务端与窗口进程共享文件页缓存，避免整份字体复制到堆。
+- 渲染侧内存：Vulkan 使用 `MemoryHints::MemoryUsage`（8 MiB 设备内存子分配块，替代默认 128 MiB 块）；只初始化选中的 wgpu 后端；字形图集默认 1024²、满时增长到 2048²；全窗口 blur/TAA 纹理仅在 3D 立方体概览或标签旋转时创建，标签页预览纹理仅在概览打开时存在；`Frame` 顶点缓冲跨帧复用。
+- Linux + NVIDIA Vulkan（默认配置 954×1034 空闲窗口）实测：窗口 PSS 约 47–54 MiB（随系统其他进程共享驱动库略有波动；RSS 约 113–118 MiB），其中 `nvidiactl` 约 15 MiB、NVIDIA 驱动共享库约 15–20 MiB、heap 约 9 MiB（其中约 5–6 MiB 也是驱动宿主分配）、rsko 二进制约 7 MiB；`rsko --server` PSS 约 3.5 MiB。优化前同一场景窗口 PSS 约 219 MiB（128 MiB 来自 Vulkan 默认分配块，另约 34 MiB 来自提前初始化 GL/Mesa）。匿名内存约 15 MiB，2 万行输出约增加 20 MB。
 
 ### 渲染与字形缓存
 
 - 每个可见行按「字体选择 + 前景色」划分 run，用 rustybuzz 形状化后把整段缩放到精确的单元格宽度；Cascadia Code 这类把连字拆成「主字形 + 空 LIG 占位字形」的字体也能正确铺满 N 格。
 - **形状结果缓存**：按 `(字体, 单元格数, 文本)` 缓存 rustybuzz 结果（每项上限 1024 条，超出自动清空）。像 `fastfetch | lolcat` 这样每个字符颜色都不同的彩虹输出，每字符都会单独成 run；命中缓存后不再重复解析字体/跑 HarfBuzz，帧时间从数百毫秒降回几毫秒。
-- 字形经 FreeType 光栅化后写入一个 2048² 的 `Rgba8UnormSrgb` 图集；每个字形四周保留 1px 透明边距防止线性采样渗色；图集满时自动重置并在下一帧重建（不丢字）。
+- 字形经 FreeType 光栅化后写入 `Rgba8UnormSrgb` 图集（初始 1024²，满时自动增长到 2048² 并清空缓存重绘）；每个字形四周保留 1px 透明边距防止线性采样渗色；2048² 也满时重置并在下一帧重建（不丢字）。
 - 颜色 Emoji 位图（如 Noto Color Emoji 固定 136×128 点阵）在 CPU 端用预乘面积滤波缩到 2 格宽，再进图集，避免巨大 Emoji 或硬缩锯齿。
 
 ---

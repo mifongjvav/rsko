@@ -866,7 +866,7 @@ impl App {
             1.0,
         );
         super::render::draw_custom_titlebar(st, &cfg, &mut frame);
-        if let Err(e) = st.renderer.render(frame) {
+        if let Err(e) = st.renderer.render(&frame) {
             log::error!("render error: {e:#}");
         }
         if let Some(w) = &self.window {

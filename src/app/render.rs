@@ -780,9 +780,11 @@ impl App {
             self.taa_frame = 0;
             self.taa_reset_pending = false;
         }
-        let Some(mut frame) = self.build_frame(true) else {
+        let mut frame = self.frame_scratch.take().unwrap_or_default();
+        if !self.fill_frame(&mut frame, true) {
+            self.frame_scratch = Some(frame);
             return;
-        };
+        }
         if cube_visible {
             frame.anti_alias = cube_style;
             frame.taa = taa_active;
@@ -794,7 +796,7 @@ impl App {
         self.render_restart_prompt(&mut frame);
         let mut continue_animating = false;
         if let Some(st) = self.state.as_mut() {
-            if let Err(e) = st.renderer.render(frame) {
+            if let Err(e) = st.renderer.render(&frame) {
                 log::error!("render error: {e:#}");
             }
             if st.renderer.take_atlas_overflow() {
@@ -834,6 +836,7 @@ impl App {
                 w.request_redraw();
             }
         }
+        self.frame_scratch = Some(frame);
     }
 
     /// Draw the modal "restart rsko to apply extension changes?" prompt into
@@ -1096,7 +1099,7 @@ impl App {
         };
         if let Some(frame) = frame {
             if let Some(st) = self.state.as_mut() {
-                if let Err(e) = st.renderer.render_preview(id, frame) {
+                if let Err(e) = st.renderer.render_preview(id, &frame) {
                     log::error!("render preview failed for tab {id}: {e:#}");
                 } else if self.cube.open {
                     self.taa_reset_pending = true;
@@ -1110,8 +1113,20 @@ impl App {
     }
 
     pub(super) fn build_frame(&mut self, draw_chrome: bool) -> Option<Frame> {
-        let cfg = self.config.clone();
-        let st = self.state.as_mut()?;
+        let mut frame = Frame::default();
+        if self.fill_frame(&mut frame, draw_chrome) {
+            Some(frame)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn fill_frame(&mut self, frame: &mut Frame, draw_chrome: bool) -> bool {
+        frame.clear();
+        let cfg = &self.config;
+        let Some(st) = self.state.as_mut() else {
+            return false;
+        };
         let now = st.now;
         let text_blink_slow = st.text_blink_phase(now, false);
         let text_blink_fast = st.text_blink_phase(now, true);
@@ -1150,7 +1165,6 @@ impl App {
         let vp_right = pad_x + vp_w;
         let vp_bottom = pad_y + vp_h;
 
-        let mut frame = Frame::default();
         frame.scissor = [
             pad_x.floor().max(0.0) as u32,
             pad_y.floor().max(0.0) as u32,
@@ -1197,7 +1211,7 @@ impl App {
         // Blink animation: `expand` breathes both opacity and vertical size
         // around the cursor's centre (VS Code's expand style), `smooth` fades
         // opacity only, `blink` is the classic hard toggle.
-        let blink_pulse = st.cursor_blink_pulse(&cfg, now);
+        let blink_pulse = st.cursor_blink_pulse(cfg, now);
         let (blink_alpha, cursor_scale_y) = match cfg.cursor.blink_style {
             CursorBlinkStyle::Blink => {
                 let a = if blink_pulse > 0.5 { 1.0 } else { 0.0 };
@@ -1260,7 +1274,7 @@ impl App {
         // Optional afterimage ghosts (disabled when trail_length = 0). The
         // default Neovide-style trail comes from the corner springs instead.
         if cfg.cursor.trail && cfg.cursor.trail_length > 0 && cursor_in_view {
-            let life = CursorAnim::ghost_life_secs(&cfg);
+            let life = CursorAnim::ghost_life_secs(cfg);
             for g in st.cursor.ghosts() {
                 let age = now.duration_since(g.born).as_secs_f32();
                 if age >= life {
@@ -1371,13 +1385,15 @@ impl App {
             }
             under.sort_by_key(|(z, _)| *z);
             over.sort_by_key(|(z, _)| *z);
-            frame.images_under = under.into_iter().map(|(_, d)| d).collect();
-            frame.images = over.into_iter().map(|(_, d)| d).collect();
+            frame.images_under.clear();
+            frame.images_under.extend(under.into_iter().map(|(_, d)| d));
+            frame.images.clear();
+            frame.images.extend(over.into_iter().map(|(_, d)| d));
         }
 
         // ---- Custom GLSL shader placements ------------------------------
         {
-            let mut draws = Vec::new();
+            frame.shaders.clear();
             for p in st.term.shaders.placements() {
                 if p.alt != alt {
                     continue;
@@ -1390,7 +1406,7 @@ impl App {
                     continue;
                 }
                 let elapsed = now.saturating_duration_since(p.created).as_secs_f32();
-                draws.push(ShaderDraw {
+                frame.shaders.push(ShaderDraw {
                     uid: p.uid,
                     compiled: p.shader.clone(),
                     rect: [x, y, w, hgt],
@@ -1398,7 +1414,6 @@ impl App {
                     frame: (elapsed * 60.0).floor(),
                 });
             }
-            frame.shaders = draws;
         }
 
         // Newly displayed output text fades in (active-grid rows at live
@@ -1792,7 +1807,7 @@ impl App {
         // ---- Cursor VFX (Neovide-style highlight pulses and particles) ---
         if cursor_visible_now && !cfg.cursor.vfx.is_empty() {
             render_cursor_vfx(
-                st, &cfg, &theme, &mut frame, pad_x, pad_y, cw, ch, v_off, vp_w, vp_h,
+                st, cfg, &theme, frame, pad_x, pad_y, cw, ch, v_off, vp_w, vp_h,
             );
         }
 
@@ -1831,24 +1846,24 @@ impl App {
 
         // ---- Overlays: IME preedit, find bar, context menu --------------
         if !st.ime_preedit.is_empty() && !st.search.open {
-            render_preedit_overlay(st, &cfg, &mut frame, cursor_px_x, cursor_px_y, v_off);
+            render_preedit_overlay(st, cfg, frame, cursor_px_x, cursor_px_y, v_off);
         }
-        render_search_overlay(st, &cfg, &mut frame, now);
-        render_menu_overlay(st, &cfg, &mut frame);
+        render_search_overlay(st, cfg, frame, now);
+        render_menu_overlay(st, cfg, frame);
 
         // Remember the blink phases actually drawn so the event loop can
         // trigger a redraw at the next blink boundary.
         st.last_cursor_phase = blink_on;
         st.last_search_phase = if st.search.open {
-            st.search_caret_visible(&cfg, now)
+            st.search_caret_visible(cfg, now)
         } else {
             true
         };
         if draw_chrome && st.titlebar_h > 0.0 {
-            draw_custom_titlebar(st, &cfg, &mut frame);
+            draw_custom_titlebar(st, cfg, frame);
         }
 
-        Some(frame)
+        true
     }
 }
 

@@ -482,34 +482,46 @@ impl FontEngine {
         if let Some(&idx) = self.loaded_by_id.get(&id) {
             return Ok(idx);
         }
+        // Memory-map font files instead of copying them into the heap; fonts
+        // like Cascadia Code NF are ~2.5 MiB each and several faces/variants
+        // are typically loaded. SAFETY: font files on disk are not modified
+        // while rsko runs (same assumption as fontdb's mmap cache).
+        let shared = unsafe { self.db.make_shared_face_data(id) };
         let info = self
             .db
             .face(id)
             .cloned()
             .ok_or_else(|| anyhow!("font face metadata unavailable"))?;
         let face_index = info.index;
-        // Share fontdb's memory mapping instead of copying the whole font file.
-        let (data, ptr, len) = match &info.source {
-            fontdb::Source::SharedFile(_, arc) => {
-                let arc = arc.clone();
-                let (ptr, len) = {
-                    let bytes: &[u8] = arc.as_ref().as_ref();
-                    (bytes.as_ptr(), bytes.len())
-                };
-                (FaceData::Shared(arc), ptr, len)
-            }
-            fontdb::Source::File(path) => {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| anyhow!("cannot read font {}: {e}", path.display()))?;
-                let ptr = bytes.as_ptr();
-                let len = bytes.len();
-                (FaceData::Owned(bytes), ptr, len)
-            }
-            fontdb::Source::Binary(arc) => {
-                let bytes: Vec<u8> = arc.as_ref().as_ref().to_vec();
-                let ptr = bytes.as_ptr();
-                let len = bytes.len();
-                (FaceData::Owned(bytes), ptr, len)
+        let (data, ptr, len) = if let Some((arc, _)) = shared {
+            let (ptr, len) = {
+                let bytes: &[u8] = arc.as_ref().as_ref();
+                (bytes.as_ptr(), bytes.len())
+            };
+            (FaceData::Shared(arc), ptr, len)
+        } else {
+            match &info.source {
+                fontdb::Source::SharedFile(_, arc) => {
+                    let arc = arc.clone();
+                    let (ptr, len) = {
+                        let bytes: &[u8] = arc.as_ref().as_ref();
+                        (bytes.as_ptr(), bytes.len())
+                    };
+                    (FaceData::Shared(arc), ptr, len)
+                }
+                fontdb::Source::File(path) => {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| anyhow!("cannot read font {}: {e}", path.display()))?;
+                    let ptr = bytes.as_ptr();
+                    let len = bytes.len();
+                    (FaceData::Owned(bytes), ptr, len)
+                }
+                fontdb::Source::Binary(arc) => {
+                    let bytes: Vec<u8> = arc.as_ref().as_ref().to_vec();
+                    let ptr = bytes.as_ptr();
+                    let len = bytes.len();
+                    (FaceData::Owned(bytes), ptr, len)
+                }
             }
         };
         let mut face: ft::FT_Face = std::ptr::null_mut();

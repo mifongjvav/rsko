@@ -675,6 +675,8 @@ pub struct App {
     pub next_frame_at: Option<Instant>,
     pub frame_requested: bool,
     pub frame_dirty: bool,
+    /// Reusable Frame buffers (avoids reallocating vertex vectors per frame).
+    pub frame_scratch: Option<crate::renderer::Frame>,
     /// Current monitor refresh rate in millihertz for `frame_rate = "display"`.
     pub display_refresh_mhz: Option<u32>,
     /// Latest window size waiting to be applied to the active tab after the
@@ -743,6 +745,7 @@ impl App {
             next_frame_at: None,
             frame_requested: false,
             frame_dirty: false,
+            frame_scratch: None,
             display_refresh_mhz: None,
             pending_window_size: None,
             active_resize_due: None,
