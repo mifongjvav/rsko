@@ -663,6 +663,10 @@ pub struct App {
     pub taa_frame: u32,
     pub taa_was_moving: bool,
     pub taa_reset_pending: bool,
+    /// Fixed-cadence frame pacing state (see `[ui] frame_pacing/frame_rate`).
+    pub next_frame_at: Option<Instant>,
+    pub frame_requested: bool,
+    pub frame_dirty: bool,
     /// Latest window size waiting to be applied to the active tab after the
     /// interactive resize settles.
     pub pending_window_size: Option<(u32, u32)>,
@@ -726,6 +730,9 @@ impl App {
             taa_frame: 0,
             taa_was_moving: false,
             taa_reset_pending: false,
+            next_frame_at: None,
+            frame_requested: false,
+            frame_dirty: false,
             pending_window_size: None,
             active_resize_due: None,
             inactive_resize_due: None,
@@ -1310,8 +1317,22 @@ impl App {
         }
     }
 
+    fn frame_interval(&self) -> Duration {
+        let fps = self.config.ui.frame_rate.clamp(1, 1000) as f64;
+        Duration::from_secs_f64(1.0 / fps)
+    }
+
+    pub(super) fn advance_frame_deadline(&mut self, now: Instant) {
+        let interval = self.frame_interval();
+        self.next_frame_at = Some(next_paced_deadline(self.next_frame_at, now, interval));
+    }
+
     pub(crate) fn apply_config(&mut self, new_cfg: Config, now: Instant) {
         let old_cfg = std::mem::replace(&mut self.config, new_cfg);
+        // Re-align the pacing phase when pacing settings or any config changed.
+        self.next_frame_at = None;
+        self.frame_requested = false;
+        self.frame_dirty = true;
         let cfg = self.config.clone();
         let window = self.window.clone();
         // The layout is recomputed below with the current window size.
@@ -2207,6 +2228,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.process_inactive_resize(now);
         }
         let poll_at = self.next_config_poll;
+        let pacing = self.config.ui.frame_pacing;
         let cube_animating = self.cube_animating();
         let rotate_animating = self.tab_rotate.is_some();
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
@@ -2221,7 +2243,9 @@ impl ApplicationHandler<UserEvent> for App {
         let mut wake_cap = poll_at;
         if preview_pending {
             if now >= preview_due {
-                if let Some(w) = &self.window {
+                if pacing {
+                    self.frame_dirty = true;
+                } else if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             } else {
@@ -2273,16 +2297,45 @@ impl ApplicationHandler<UserEvent> for App {
             let active = self.active_tab;
             self.preview_dirty.insert(active);
         }
-        if st.has_frame_animations(&self.config, now)
+        let animations_active = st.has_frame_animations(&self.config, now)
             || blink_due
             || cube_animating
-            || rotate_animating
-        {
+            || rotate_animating;
+        let next_wake = st.next_wake_time(&self.config, now);
+        if animations_active && pacing {
+            self.frame_dirty = true;
+        }
+        if pacing {
+            if self.frame_dirty {
+                if self.next_frame_at.is_none() {
+                    self.next_frame_at = Some(now);
+                }
+                let due = self.next_frame_at.unwrap_or(now);
+                if !self.frame_requested && now >= due {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    self.frame_requested = true;
+                }
+                let mut wake = wake_cap;
+                if !self.frame_requested {
+                    wake = wake.min(due);
+                }
+                if let Some(t) = next_wake {
+                    wake = wake.min(t);
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+            } else if let Some(t) = next_wake {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(t.min(wake_cap)));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(wake_cap));
+            }
+        } else if animations_active {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::Wait);
-        } else if let Some(t) = st.next_wake_time(&self.config, now) {
+        } else if let Some(t) = next_wake {
             event_loop.set_control_flow(ControlFlow::WaitUntil(t.min(wake_cap)));
         } else {
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake_cap));
@@ -2772,9 +2825,31 @@ fn smooth_output_scroll(
     (visual + added_lines).min(max_lag)
 }
 
+/// Next fixed-cadence frame deadline: preserve the phase from the previous
+/// deadline; after a stall/suspend skip missed slots instead of bursting
+/// catch-up frames.
+fn next_paced_deadline(prev: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    match prev {
+        Some(prev) => {
+            let mut candidate = prev.checked_add(interval).unwrap_or(now);
+            if candidate <= now {
+                let behind = now.saturating_duration_since(candidate);
+                let step_ns = interval.as_nanos().max(1);
+                let steps = ((behind.as_nanos() / step_ns) + 1).min(u32::MAX as u128) as u32;
+                candidate = candidate
+                    .checked_add(interval.saturating_mul(steps))
+                    .unwrap_or_else(|| now + interval);
+            }
+            candidate
+        }
+        None => now + interval,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{smooth_output_scroll, zoomed_font_size};
+    use super::{next_paced_deadline, smooth_output_scroll, zoomed_font_size};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn font_zoom_steps_and_clamps() {
@@ -2782,6 +2857,29 @@ mod tests {
         assert_eq!(zoomed_font_size(14.0, -1.0), 13.0);
         assert_eq!(zoomed_font_size(71.5, 2.0), 72.0);
         assert_eq!(zoomed_font_size(6.5, -2.0), 6.0);
+    }
+
+    #[test]
+    fn frame_pacing_keeps_phase_and_skips_missed_frames() {
+        let t0 = Instant::now();
+        let interval = Duration::from_nanos(1_000_000_000 / 60);
+        let first = next_paced_deadline(None, t0, interval);
+        assert_eq!(first, t0 + interval);
+        // On time: advance exactly one interval from the previous deadline.
+        let second = next_paced_deadline(Some(first), first + Duration::from_millis(1), interval);
+        assert_eq!(second, first + interval);
+        // Early/just-before-deadline updates still target the same next slot.
+        let same = next_paced_deadline(
+            Some(first),
+            first.checked_sub(Duration::from_millis(1)).unwrap(),
+            interval,
+        );
+        assert_eq!(same, first + interval);
+        // A long stall skips missed slots and lands strictly in the future.
+        let late = second + interval * 5 + Duration::from_millis(3);
+        let next = next_paced_deadline(Some(second), late, interval);
+        assert!(next > late);
+        assert!(next - late <= interval);
     }
 
     #[test]

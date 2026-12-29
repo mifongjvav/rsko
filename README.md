@@ -129,6 +129,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 - **自动淡出滚动条**：滚动时显示，停留约 0.45 秒后渐隐；仅查看实时输出时不显示。
 - **查找栏 / 上下文菜单**：淡入 + 轻微下滑的动画。
 - **背景渐变与窗口透明度**：`window.background_gradient = ["#2b303b", "#15171c"]` 与 `window.opacity = 0.86`（Linux 透明需要合成器支持，不支持时自动回退不透明；Windows 默认 `opacity = 0.5` 并启用 DWM `backdrop = "mica"`）。
+- **固定节奏提交帧**：`[ui] frame_pacing = true`（默认开启）时，动画、平滑滚动、光标移动和连续输出期间按固定阶段节拍提交帧（`frame_rate` 默认 `60`，范围 15–240）：事件只合并状态/dirty，`about_to_wait` 用 `WaitUntil` 在下一次 `next_frame_at` 请求重绘，不阻塞渲染线程；落后时跳过错过的帧槽而不补帧，空闲时停止定时重绘。这样动画期间帧间隔保持稳定，不再一会快一会慢。设为 `frame_pacing = false` 可恢复按事件/vsync 尽快提交（输入回显延迟最低但节奏随事件突发波动）。
 - **低空闲负载**：光标常亮、失焦或使用传统 `blink` 时只在闪烁边界触发重绘；`expand` / `smooth` 呼吸动画激活期间需要连续帧保持平滑（光标不可见或窗口失焦时自动停止重绘）。
 
 ### 配置（TOML）与热重载
@@ -144,7 +145,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[colors]` | 可选的 One Half Dark 覆盖项：背景/前景/光标/选区/匹配高亮/UI 颜色，以及 16 色 `palette` |
 | `[cursor]` | `style`（默认 `bar`，可选 `block`/`underline`）、`blink`、`blink_style`（`expand` 默认 / `smooth` / `blink`）、`blink_interval_ms`、`smooth`、`duration_ms`（长动画，默认 90）、`short_duration_ms`（短跳，默认 45）、`trail`、`trail_size`（Neovide 式前/后角滞后，默认 0.8）、`trail_length`（额外残影个数，默认 0 关闭）、`glow`、`glow_intensity`、`vfx`（粒子模式列表，默认开启全部三种：`["railgun", "torpedo", "pixiedust"]`）、`vfx_opacity`、`vfx_particle_lifetime`、`vfx_particle_density`、`vfx_particle_speed`、`vfx_particle_phase`、`vfx_particle_curl` |
 | `[scrolling]` | `smooth`、`duration_ms`、`wheel_lines` |
-| `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms` |
+| `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率，默认 60，范围 15–240） |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
 
@@ -392,7 +393,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 111 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 116 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 112 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 117 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 

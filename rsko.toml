@@ -120,6 +120,11 @@ text_shadow = true
 # 滚动时在右侧显示一条自动淡出的滚动条
 scrollbar = true
 scrollbar_fade_ms = 650
+# 固定节奏提交帧（默认开启）：动画/平滑滚动/连续输出期间按固定帧率均匀提交，
+# 合并突发重绘，避免帧间隔一会快一会慢；关闭后按事件与 vsync 尽快提交
+frame_pacing = true
+# 固定节奏的目标帧率（15-240，默认 60）
+frame_rate = 60
 
 [shell]
 # 留空则使用默认 shell：Unix 使用 $SHELL，Windows 优先 pwsh/powershell，回退 cmd.exe

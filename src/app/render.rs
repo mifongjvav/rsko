@@ -670,10 +670,26 @@ fn emit_box_drawing(
 impl App {
     pub(super) fn render(&mut self) {
         let now = Instant::now();
+        self.frame_requested = false;
         if let Some(st) = self.state.as_ref() {
             if st.sync_output_blocking(now) {
+                self.frame_dirty = true;
                 return;
             }
+        }
+        let pacing = self.config.ui.frame_pacing;
+        if pacing {
+            if let Some(next) = self.next_frame_at {
+                if now < next {
+                    self.frame_dirty = true;
+                    return;
+                }
+            }
+            self.frame_dirty = false;
+            self.advance_frame_deadline(now);
+        } else {
+            self.frame_dirty = false;
+            self.next_frame_at = None;
         }
         self.update_cube(now);
         self.update_tab_rotate(now);
@@ -807,10 +823,14 @@ impl App {
             }
             continue_animating |= st.has_frame_animations(&self.config, Instant::now());
         }
-        // Schedule the next animation frame from within RedrawRequested (the
+        // Schedule the next animation frame. With fixed-cadence pacing the
+        // redraw is requested by `about_to_wait` at the next frame deadline;
+        // otherwise request immediately from within RedrawRequested (the
         // reliable place on Wayland; request_redraw() is throttled by vsync).
         if continue_animating || self.cube_animating() || preview_redraw {
-            if let Some(w) = &self.window {
+            if pacing {
+                self.frame_dirty = true;
+            } else if let Some(w) = &self.window {
                 w.request_redraw();
             }
         }

@@ -214,6 +214,10 @@ pub struct UiConfig {
     pub text_shadow: bool,
     pub scrollbar: bool,
     pub scrollbar_fade_ms: u64,
+    /// Submit active frames on a fixed cadence instead of bursting with events.
+    pub frame_pacing: bool,
+    /// Target frame submission rate in frames per second when `frame_pacing` is on.
+    pub frame_rate: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +360,8 @@ impl Default for UiConfig {
             text_shadow: true,
             scrollbar: true,
             scrollbar_fade_ms: 650,
+            frame_pacing: true,
+            frame_rate: 60,
         }
     }
 }
@@ -532,6 +538,9 @@ impl Config {
         if self.ui.text_fade_ms > 2000 {
             bail!("ui.text_fade_ms must be at most 2000");
         }
+        if !(15..=240).contains(&self.ui.frame_rate) {
+            bail!("ui.frame_rate must be between 15 and 240");
+        }
         if !(0.5..=20.0).contains(&self.scrolling.wheel_lines) {
             bail!("scrolling.wheel_lines must be between 0.5 and 20");
         }
@@ -555,10 +564,18 @@ mod tests {
         assert!(cfg.ui.text_fade);
         assert!(cfg.ui.text_fade_ms > 0);
         assert!(!cfg.ui.text_blink_fade);
-        let overridden = Config::parse_text("[ui]\ntext_fade = false\ntext_blink_fade = true\n")
-            .expect("ui fade overrides parse");
+        assert!(cfg.ui.frame_pacing);
+        assert_eq!(cfg.ui.frame_rate, 60);
+        let overridden = Config::parse_text(
+            "[ui]\ntext_fade = false\ntext_blink_fade = true\nframe_pacing = false\nframe_rate = 120\n",
+        )
+        .expect("ui fade overrides parse");
         assert!(!overridden.ui.text_fade);
         assert!(overridden.ui.text_blink_fade);
+        assert!(!overridden.ui.frame_pacing);
+        assert_eq!(overridden.ui.frame_rate, 120);
+        assert!(Config::parse_text("[ui]\nframe_rate = 5\n").is_err());
+        assert!(Config::parse_text("[ui]\nframe_rate = 1000\n").is_err());
         assert!(Config::parse_text("[ui]\ntext_fade_ms = 70\n").is_ok());
         assert!(Config::parse_text("[cursor]\nblink_interval_ms = 10\n").is_err());
         assert!(Config::parse_text("not valid toml =").is_err());
