@@ -148,7 +148,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率：15–240 的数字或 `"display"` 跟随当前显示器刷新率，默认 60） |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
-| `[keybindings]` | `style`（快捷键风格：`windows` 默认 / `linux`）、所有应用级快捷键（`overview`、`copy`、`paste`、`select_all`、`find`、`menu`、`prev_tab`、`next_tab`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`prompt_prev`、`prompt_next`、`new_tab`、`close_tab`）；每个动作可写单个按键字符串或字符串数组，`""`/`[]` 禁用；重复绑定或非法键名会报错 |
+| `[keybindings]` | `style`（快捷键风格：`linux` 默认 / `windows`）、所有应用级快捷键（`overview`、`copy`、`paste`、`select_all`、`find`、`menu`、`prev_tab`、`next_tab`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`prompt_prev`、`prompt_next`、`new_tab`、`close_tab`）；每个动作可写单个按键字符串或字符串数组，`""`/`[]` 禁用；重复绑定或非法键名会报错 |
 
 保存配置文件后约 0.4 秒内自动热重载，无需重启：颜色主题、字体/字号/行高、内边距、光标样式与闪烁、滚动与各项动画、查找栏/菜单、VFX、透明度（仅窗口本来就是透明模式时）等即时生效；TOML 解析或校验失败时保留旧配置并在日志里报错，不会崩溃。`shell` 配置（启动的命令/shell）不会影响已运行的进程，需重启 rsko 生效；不透明启动的窗口无法在运行中切换为透明。
 
@@ -253,8 +253,8 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 
 应用级快捷键可在 `rsko.toml` 的 `[keybindings]` 中完全重映射（单个字符串或数组，`""`/`[]` 禁用），并支持两种快捷风格：
 
-- **Windows 风格（`style = "windows"`，默认）**：选中文本时 `Ctrl+C` 复制选区并消费按键；没有选区时 `Ctrl+C` 不拦截，正常发送给终端作为中断（SIGINT）。
-- **Linux 风格（`style = "linux"`）**：`Ctrl+C` 始终作为终端中断，复制使用 `copy` 绑定（默认 `Ctrl+Shift+C` / `Ctrl+Shift+Insert`）。
+- **Linux 风格（`style = "linux"`，默认）**：传统终端习惯，`Ctrl+C` 始终作为终端中断，复制使用 `copy` 绑定（默认 `Ctrl+Shift+C` / `Ctrl+Shift+Insert`）。
+- **Windows 风格（`style = "windows"`）**：选中文本时 `Ctrl+C` 复制选区并消费按键；没有选区时 `Ctrl+C` 不拦截，正常发送给终端作为中断（SIGINT）。
 
 `new_tab` / `close_tab` 默认不绑定（配置中为空），可按需设置例如 `"Ctrl+Shift+T"` / `"Ctrl+Shift+W"`；重复绑定、未知修饰键或键名会在配置校验时报错。重构后右键菜单里的快捷键提示也会跟随 `[keybindings]` 更新。
 
@@ -265,7 +265,7 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 | `Enter` / `Shift+Enter`（查找栏内） | 下一个 / 上一个匹配 |
 | `Ctrl+Shift+O`（可改） | 打开/关闭概览（默认堆叠卡片，可切换 3D 立方体样式） |
 | `Ctrl+Shift+←` / `Ctrl+Shift+→` | 直接旋转当前标签页内容切换到上一个 / 下一个标签页（不打开立方体） |
-| `Ctrl+C`（Windows 风格，需有选区）/ `Ctrl+Shift+C` / `Ctrl+Shift+Insert` | 复制选区到剪贴板 |
+| `Ctrl+Shift+C` / `Ctrl+Shift+Insert`（Windows 风格额外支持有选区时 `Ctrl+C`） | 复制选区到剪贴板 |
 | `Ctrl+Shift+V`（可改） | 从剪贴板粘贴（遵循括号粘贴模式） |
 | `Ctrl+Shift+A`（可改） | 全选当前屏幕 |
 | 鼠标中键 | 粘贴 primary 选区 |

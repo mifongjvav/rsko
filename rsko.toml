@@ -144,9 +144,9 @@ open_urls = true
 
 [keybindings]
 # 快捷键风格：
-# windows（默认）：选中文本时 Ctrl+C 复制选区；未选中时 Ctrl+C 仍发送中断 (SIGINT)
-# linux：Ctrl+C 始终发送中断；复制使用 copy 中配置的按键（默认 Ctrl+Shift+C / Ctrl+Shift+Insert）
-style = "windows"
+# linux（默认）：传统终端习惯，Ctrl+C 始终发送中断；复制使用 copy 中配置的按键
+# windows：选中文本时 Ctrl+C 复制选区；未选中时 Ctrl+C 仍发送中断 (SIGINT)
+style = "linux"
 # 每个动作可绑定一个按键字符串，或多个按键的数组；"" 或 [] 表示禁用。
 # 修饰键：Ctrl/Shift/Alt/Super（也接受 Control/Option/Meta/Win/Cmd）。
 # 键名：字母/数字/符号、F1-F24、Left/Right/Up/Down、Home/End、PageUp/PageDown、

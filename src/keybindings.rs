@@ -14,10 +14,12 @@ use crate::term::input::Mods;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ShortcutStyle {
+    /// Traditional terminal style (default): Ctrl+C always interrupts; copy
+    /// uses the configured `copy` bindings (Ctrl+Shift+C)/Ctrl+Shift+Insert).
+    #[default]
     Linux,
     /// Windows Terminal style: plain Ctrl+C copies when there is a selection,
     /// otherwise it falls through to the terminal as an interrupt.
-    #[default]
     Windows,
 }
 
@@ -137,7 +139,7 @@ impl KeyAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeybindingsConfig {
-    /// `windows` (default) or `linux`; see [`ShortcutStyle`].
+    /// `linux` (default) or `windows`; see [`ShortcutStyle`].
     pub style: ShortcutStyle,
     pub overview: KeyList,
     pub copy: KeyList,
@@ -161,7 +163,7 @@ impl Default for KeybindingsConfig {
     fn default() -> Self {
         let list = |s: &[&str]| KeyList::from_strings(s.iter().map(|s| (*s).to_string()));
         Self {
-            style: ShortcutStyle::Windows,
+            style: ShortcutStyle::Linux,
             overview: list(&["Ctrl+Shift+O"]),
             copy: list(&["Ctrl+Shift+C", "Ctrl+Shift+Insert"]),
             paste: list(&["Ctrl+Shift+V"]),
@@ -482,7 +484,7 @@ mod tests {
     #[test]
     fn defaults_validate_and_detect_duplicates() {
         let cfg = KeybindingsConfig::default();
-        assert_eq!(cfg.style, ShortcutStyle::Windows);
+        assert_eq!(cfg.style, ShortcutStyle::Linux);
         assert!(cfg.validate().is_ok());
         let mut bad = cfg.clone();
         bad.find = KeyList::from_strings(["Ctrl+Shift+C".to_string()]);

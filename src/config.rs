@@ -649,7 +649,7 @@ mod tests {
         assert!(Config::parse_text("[ui]\nframe_rate = \"bogus\"\n").is_err());
         assert_eq!(
             cfg.keybindings.style,
-            crate::keybindings::ShortcutStyle::Windows
+            crate::keybindings::ShortcutStyle::Linux
         );
         assert_eq!(
             cfg.keybindings.copy.0,
