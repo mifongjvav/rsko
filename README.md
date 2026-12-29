@@ -129,7 +129,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 - **自动淡出滚动条**：滚动时显示，停留约 0.45 秒后渐隐；仅查看实时输出时不显示。
 - **查找栏 / 上下文菜单**：淡入 + 轻微下滑的动画。
 - **背景渐变与窗口透明度**：`window.background_gradient = ["#2b303b", "#15171c"]` 与 `window.opacity = 0.86`（Linux 透明需要合成器支持，不支持时自动回退不透明；Windows 默认 `opacity = 0.5` 并启用 DWM `backdrop = "mica"`）。
-- **固定节奏提交帧**：`[ui] frame_pacing = true`（默认开启）时，动画、平滑滚动、光标移动和连续输出期间按固定阶段节拍提交帧（`frame_rate` 默认 `60`，范围 15–240）：事件只合并状态/dirty，`about_to_wait` 用 `WaitUntil` 在下一次 `next_frame_at` 请求重绘，不阻塞渲染线程；落后时跳过错过的帧槽而不补帧，空闲时停止定时重绘。这样动画期间帧间隔保持稳定，不再一会快一会慢。设为 `frame_pacing = false` 可恢复按事件/vsync 尽快提交（输入回显延迟最低但节奏随事件突发波动）。
+- **固定节奏提交帧**：`[ui] frame_pacing = true`（默认开启）时，动画、平滑滚动、光标移动和连续输出期间按固定阶段节拍提交帧（`frame_rate` 默认 `60`，可设 15–240 的数字或 `"display"` 跟随当前显示器刷新率；未知刷新率时回退 60Hz）：事件只合并状态/dirty，`about_to_wait` 用 `WaitUntil` 在下一次 `next_frame_at` 请求重绘，不阻塞渲染线程；落后时跳过错过的帧槽而不补帧，空闲时停止定时重绘。这样动画期间帧间隔保持稳定，不再一会快一会慢。设为 `frame_pacing = false` 可恢复按事件/vsync 尽快提交（输入回显延迟最低但节奏随事件突发波动）。
 - **低空闲负载**：光标常亮、失焦或使用传统 `blink` 时只在闪烁边界触发重绘；`expand` / `smooth` 呼吸动画激活期间需要连续帧保持平滑（光标不可见或窗口失焦时自动停止重绘）。
 
 ### 配置（TOML）与热重载
@@ -145,7 +145,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[colors]` | 可选的 One Half Dark 覆盖项：背景/前景/光标/选区/匹配高亮/UI 颜色，以及 16 色 `palette` |
 | `[cursor]` | `style`（默认 `bar`，可选 `block`/`underline`）、`blink`、`blink_style`（`expand` 默认 / `smooth` / `blink`）、`blink_interval_ms`、`smooth`、`duration_ms`（长动画，默认 90）、`short_duration_ms`（短跳，默认 45）、`trail`、`trail_size`（Neovide 式前/后角滞后，默认 0.8）、`trail_length`（额外残影个数，默认 0 关闭）、`glow`、`glow_intensity`、`vfx`（粒子模式列表，默认开启全部三种：`["railgun", "torpedo", "pixiedust"]`）、`vfx_opacity`、`vfx_particle_lifetime`、`vfx_particle_density`、`vfx_particle_speed`、`vfx_particle_phase`、`vfx_particle_curl` |
 | `[scrolling]` | `smooth`、`duration_ms`、`wheel_lines` |
-| `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率，默认 60，范围 15–240） |
+| `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率：15–240 的数字或 `"display"` 跟随当前显示器刷新率，默认 60） |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
 

@@ -31,7 +31,9 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{CursorIcon, Icon as WinitIcon, Theme as WinitTheme, Window};
 
-use crate::config::{Config, CursorBlinkStyle, CursorShapeConfig, OverviewStyle, WindowBackdrop};
+use crate::config::{
+    Config, CursorBlinkStyle, CursorShapeConfig, FrameRate, OverviewStyle, WindowBackdrop,
+};
 use crate::font::FontEngine;
 use crate::pty::{PtySession, UserEvent};
 use crate::renderer::Renderer;
@@ -667,6 +669,8 @@ pub struct App {
     pub next_frame_at: Option<Instant>,
     pub frame_requested: bool,
     pub frame_dirty: bool,
+    /// Current monitor refresh rate in millihertz for `frame_rate = "display"`.
+    pub display_refresh_mhz: Option<u32>,
     /// Latest window size waiting to be applied to the active tab after the
     /// interactive resize settles.
     pub pending_window_size: Option<(u32, u32)>,
@@ -733,6 +737,7 @@ impl App {
             next_frame_at: None,
             frame_requested: false,
             frame_dirty: false,
+            display_refresh_mhz: None,
             pending_window_size: None,
             active_resize_due: None,
             inactive_resize_due: None,
@@ -1318,8 +1323,24 @@ impl App {
     }
 
     fn frame_interval(&self) -> Duration {
-        let fps = self.config.ui.frame_rate.clamp(1, 1000) as f64;
-        Duration::from_secs_f64(1.0 / fps)
+        frame_interval_for(self.config.ui.frame_rate, self.display_refresh_mhz)
+    }
+
+    fn refresh_display_rate(&mut self) {
+        let mhz = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&mhz| (1000..=1_000_000).contains(&mhz));
+        if let Some(mhz) = mhz {
+            if self.display_refresh_mhz != Some(mhz) {
+                self.display_refresh_mhz = Some(mhz);
+                if matches!(self.config.ui.frame_rate, FrameRate::Display) {
+                    self.next_frame_at = None;
+                }
+            }
+        }
     }
 
     pub(super) fn advance_frame_deadline(&mut self, now: Instant) {
@@ -1333,6 +1354,7 @@ impl App {
         self.next_frame_at = None;
         self.frame_requested = false;
         self.frame_dirty = true;
+        self.refresh_display_rate();
         let cfg = self.config.clone();
         let window = self.window.clone();
         // The layout is recomputed below with the current window size.
@@ -1478,6 +1500,10 @@ impl App {
             }
         };
         let window = Arc::new(event_loop.create_window(attrs)?);
+        self.display_refresh_mhz = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&mhz| (1000..=1_000_000).contains(&mhz));
         #[cfg(windows)]
         win_backdrop::apply(&window, cfg.window.backdrop);
         let sf = window.scale_factor() as f32;
@@ -2047,9 +2073,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Resized(size) => {
                 self.handle_resize(size.width, size.height);
+                self.refresh_display_rate();
+            }
+            WindowEvent::Moved(_) => {
+                self.refresh_display_rate();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.handle_scale_factor(scale_factor);
+                self.refresh_display_rate();
             }
             WindowEvent::Focused(focused) => {
                 if let Some(st) = self.state.as_mut() {
@@ -2203,6 +2234,7 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         if now >= self.next_config_poll {
             self.next_config_poll = now + Duration::from_millis(400);
+            self.refresh_display_rate();
             self.reload_config_if_changed(now);
         }
         if self.quit_requested {
@@ -2825,6 +2857,20 @@ fn smooth_output_scroll(
     (visual + added_lines).min(max_lag)
 }
 
+fn frame_interval_for(rate: FrameRate, display_refresh_mhz: Option<u32>) -> Duration {
+    match rate {
+        FrameRate::Fixed(fps) => {
+            Duration::from_nanos((1_000_000_000u64 / fps.clamp(1, 1000) as u64).max(1))
+        }
+        FrameRate::Display => {
+            let mhz = display_refresh_mhz
+                .filter(|&m| (1000..=1_000_000).contains(&m))
+                .unwrap_or(60_000);
+            Duration::from_nanos((1_000_000_000_000u64 / mhz as u64).max(1))
+        }
+    }
+}
+
 /// Next fixed-cadence frame deadline: preserve the phase from the previous
 /// deadline; after a stall/suspend skip missed slots instead of bursting
 /// catch-up frames.
@@ -2848,7 +2894,8 @@ fn next_paced_deadline(prev: Option<Instant>, now: Instant, interval: Duration) 
 
 #[cfg(test)]
 mod tests {
-    use super::{next_paced_deadline, smooth_output_scroll, zoomed_font_size};
+    use super::{frame_interval_for, next_paced_deadline, smooth_output_scroll, zoomed_font_size};
+    use crate::config::FrameRate;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2880,6 +2927,23 @@ mod tests {
         let next = next_paced_deadline(Some(second), late, interval);
         assert!(next > late);
         assert!(next - late <= interval);
+        // Display-refresh mode uses monitor millihertz and falls back to 60Hz.
+        assert_eq!(
+            frame_interval_for(FrameRate::Fixed(60), Some(144_000)),
+            interval
+        );
+        assert_eq!(
+            frame_interval_for(FrameRate::Display, Some(144_000)),
+            Duration::from_nanos(1_000_000_000_000 / 144_000)
+        );
+        assert_eq!(
+            frame_interval_for(FrameRate::Display, Some(60_000)),
+            frame_interval_for(FrameRate::Fixed(60), None)
+        );
+        assert_eq!(
+            frame_interval_for(FrameRate::Display, None),
+            frame_interval_for(FrameRate::Fixed(60), None)
+        );
     }
 
     #[test]

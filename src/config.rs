@@ -180,6 +180,59 @@ pub struct ScrollingConfig {
     pub wheel_lines: f32,
 }
 
+/// Target frame rate for fixed-cadence frame pacing: either a fixed integer
+/// FPS or follow the current display's refresh rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRate {
+    Fixed(u32),
+    Display,
+}
+
+impl Default for FrameRate {
+    fn default() -> Self {
+        Self::Fixed(60)
+    }
+}
+
+impl Serialize for FrameRate {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match *self {
+            Self::Fixed(fps) => serializer.serialize_u32(fps),
+            Self::Display => serializer.serialize_str("display"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FrameRateRepr {
+    Fixed(u32),
+    Mode(String),
+}
+
+impl<'de> Deserialize<'de> for FrameRate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match FrameRateRepr::deserialize(deserializer)? {
+            FrameRateRepr::Fixed(fps) => Ok(Self::Fixed(fps)),
+            FrameRateRepr::Mode(mode) => {
+                if mode.eq_ignore_ascii_case("display") {
+                    Ok(Self::Display)
+                } else {
+                    Err(serde::de::Error::custom(format!(
+                        "ui.frame_rate must be a number (15-240) or \"display\", got {mode:?}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OverviewStyle {
@@ -216,8 +269,9 @@ pub struct UiConfig {
     pub scrollbar_fade_ms: u64,
     /// Submit active frames on a fixed cadence instead of bursting with events.
     pub frame_pacing: bool,
-    /// Target frame submission rate in frames per second when `frame_pacing` is on.
-    pub frame_rate: u32,
+    /// Target frame submission rate when `frame_pacing` is on: a fixed FPS
+    /// (15-240) or `FrameRate::Display` to follow the monitor refresh rate.
+    pub frame_rate: FrameRate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,7 +415,7 @@ impl Default for UiConfig {
             scrollbar: true,
             scrollbar_fade_ms: 650,
             frame_pacing: true,
-            frame_rate: 60,
+            frame_rate: FrameRate::Fixed(60),
         }
     }
 }
@@ -538,8 +592,11 @@ impl Config {
         if self.ui.text_fade_ms > 2000 {
             bail!("ui.text_fade_ms must be at most 2000");
         }
-        if !(15..=240).contains(&self.ui.frame_rate) {
-            bail!("ui.frame_rate must be between 15 and 240");
+        match self.ui.frame_rate {
+            FrameRate::Fixed(fps) if !(15..=240).contains(&fps) => {
+                bail!("ui.frame_rate must be between 15 and 240, or \"display\"");
+            }
+            _ => {}
         }
         if !(0.5..=20.0).contains(&self.scrolling.wheel_lines) {
             bail!("scrolling.wheel_lines must be between 0.5 and 20");
@@ -565,7 +622,7 @@ mod tests {
         assert!(cfg.ui.text_fade_ms > 0);
         assert!(!cfg.ui.text_blink_fade);
         assert!(cfg.ui.frame_pacing);
-        assert_eq!(cfg.ui.frame_rate, 60);
+        assert_eq!(cfg.ui.frame_rate, FrameRate::Fixed(60));
         let overridden = Config::parse_text(
             "[ui]\ntext_fade = false\ntext_blink_fade = true\nframe_pacing = false\nframe_rate = 120\n",
         )
@@ -573,9 +630,18 @@ mod tests {
         assert!(!overridden.ui.text_fade);
         assert!(overridden.ui.text_blink_fade);
         assert!(!overridden.ui.frame_pacing);
-        assert_eq!(overridden.ui.frame_rate, 120);
+        assert_eq!(overridden.ui.frame_rate, FrameRate::Fixed(120));
+        let display = Config::parse_text("[ui]\nframe_rate = \"display\"\n").unwrap();
+        assert_eq!(display.ui.frame_rate, FrameRate::Display);
+        assert_eq!(
+            toml::to_string(&display)
+                .unwrap()
+                .contains("frame_rate = \"display\""),
+            true
+        );
         assert!(Config::parse_text("[ui]\nframe_rate = 5\n").is_err());
         assert!(Config::parse_text("[ui]\nframe_rate = 1000\n").is_err());
+        assert!(Config::parse_text("[ui]\nframe_rate = \"bogus\"\n").is_err());
         assert!(Config::parse_text("[ui]\ntext_fade_ms = 70\n").is_ok());
         assert!(Config::parse_text("[cursor]\nblink_interval_ms = 10\n").is_err());
         assert!(Config::parse_text("not valid toml =").is_err());
