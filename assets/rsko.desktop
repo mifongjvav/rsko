@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rsko
+GenericName=Terminal
+Comment=A modern, GPU-accelerated terminal emulator for Wayland and Windows
+Exec=rsko
+Icon=rsko
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;terminal;console;command;
+StartupNotify=true
+StartupWMClass=rsko

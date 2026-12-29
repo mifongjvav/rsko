@@ -4,6 +4,8 @@
 
 mod app;
 mod config;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod extensions;
 mod font;
 mod pty;

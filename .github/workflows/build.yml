@@ -39,12 +39,18 @@ jobs:
         run: |
           set -euo pipefail
           stage="dist/rsko-linux-x86_64"
-          mkdir -p "$stage/examples" "$stage/tools"
+          mkdir -p "$stage/examples" "$stage/tools" \
+            "$stage/share/applications" \
+            "$stage/share/icons/hicolor/scalable/apps" \
+            "$stage/share/icons/hicolor/256x256/apps"
           cp target/release/rsko "$stage/rsko"
           cp target/release/rsko-cli "$stage/rsko-cli"
           cp README.md LICENSE "$stage/"
           cp examples/*.glsl "$stage/examples/"
           cp tools/rsko-shader.py "$stage/tools/"
+          cp assets/rsko.desktop "$stage/share/applications/rsko.desktop"
+          cp assets/icon.svg "$stage/share/icons/hicolor/scalable/apps/rsko.svg"
+          cp assets/icon.png "$stage/share/icons/hicolor/256x256/apps/rsko.png"
           tar -C dist -czf rsko-linux-x86_64.tar.gz rsko-linux-x86_64
 
       - name: Upload artifact

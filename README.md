@@ -283,6 +283,7 @@ sudo pacman -S --needed base-devel rustup pkgconf \
 - 编译器：Rust 1.88+（edition 2021）。
 - 系统库：FreeType 2、fontconfig、Wayland 客户端库（winit 自行加载）、Vulkan 或 OpenGL ES 驱动。
 - 字体：默认配置假设系统装有 `Cascadia Code NF`（Nerd Font 版）、`Noto Sans Mono CJK SC`、`Noto Color Emoji`、`DejaVu Sans Mono`；缺字体时会自动回退到系统等宽字体并记录一条日志。
+- 桌面图标：Linux/Wayland 下客户端不能直接设置任务栏图标，rsko 启动时会自动在 `$XDG_DATA_HOME`（默认 `~/.local/share`）写入 `applications/rsko.desktop` 与 `icons/hicolor/{scalable,256x256}/apps/rsko.{svg,png}`（带 `X-Rsko-Managed=true` 标记，不覆盖发行版/用户自定义的 desktop 文件），供面板按 `app_id=rsko` 显示内置 Logo；设置环境变量 `RSKO_NO_DESKTOP_INTEGRATION=1` 可禁用。Release 包也附带 `share/` 下相同文件。
 
 ### 编译
 
@@ -383,7 +384,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 110 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 115 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 111 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 116 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 

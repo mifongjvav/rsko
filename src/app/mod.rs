@@ -1418,6 +1418,15 @@ impl App {
     }
 
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        match crate::desktop::ensure_desktop_integration() {
+            Ok(written) if !written.is_empty() => log::debug!(
+                "desktop integration: installed {} metadata file(s)",
+                written.len()
+            ),
+            Ok(_) => {}
+            Err(e) => log::debug!("desktop integration skipped: {e:#}"),
+        }
         let cfg = self.config.clone();
         let theme = Theme::from_config(&cfg.colors)?;
         let transparent_requested = cfg.window.opacity < 1.0
