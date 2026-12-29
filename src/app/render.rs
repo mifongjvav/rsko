@@ -1592,7 +1592,7 @@ impl App {
                             width.round(),
                             ch.round(),
                             sc,
-                            &mut frame.ui_fg,
+                            &mut frame.term_fg,
                         );
                     }
                     emit_block_element(
@@ -1602,7 +1602,7 @@ impl App {
                         width.round(),
                         ch.round(),
                         fg_lin,
-                        &mut frame.ui_fg,
+                        &mut frame.term_fg,
                     );
                 } else if grapheme.is_none() && is_box_drawing(cell.ch) {
                     // Box-drawing lines/corners are drawn procedurally so
@@ -1627,7 +1627,7 @@ impl App {
                             width.round(),
                             ch.round(),
                             sc,
-                            &mut frame.ui_fg,
+                            &mut frame.term_fg,
                         );
                     }
                     drawn_box = emit_box_drawing(
@@ -1637,14 +1637,14 @@ impl App {
                         width.round(),
                         ch.round(),
                         fg_lin,
-                        &mut frame.ui_fg,
+                        &mut frame.term_fg,
                     );
                 }
 
                 // Text decorations.
                 if ul_style != UNDERLINE_NONE {
                     push_underline(
-                        &mut frame.ui_fg,
+                        &mut frame.term_fg,
                         ul_style,
                         x,
                         width,
@@ -1655,7 +1655,7 @@ impl App {
                     );
                 }
                 if strike {
-                    frame.ui_fg.push(UiInstance::rounded(
+                    frame.term_fg.push(UiInstance::rounded(
                         x,
                         baseline_y - st.font.strike_offset,
                         width,
@@ -1666,7 +1666,7 @@ impl App {
                 }
                 if overline {
                     let oy = y + (1.6 * scale).clamp(1.0, 3.0);
-                    frame.ui_fg.push(UiInstance::rounded(
+                    frame.term_fg.push(UiInstance::rounded(
                         x,
                         oy,
                         width,
@@ -1678,7 +1678,7 @@ impl App {
                 // Hovered link underline.
                 if let Some(hv) = &st.hover_url {
                     if hv.line == abs && col < hv.end_col && col + span > hv.start_col {
-                        frame.ui_fg.push(UiInstance::rounded(
+                        frame.term_fg.push(UiInstance::rounded(
                             x,
                             ul_y,
                             width,
@@ -1962,7 +1962,7 @@ fn render_cursor_vfx(
                 super::vfx::ParticleKind::Railgun | super::vfx::ParticleKind::Torpedo => {
                     let diameter = cw * 0.5 * frac;
                     if diameter > 0.2 {
-                        frame.ui_fg.push(UiInstance::fx_border(
+                        frame.term_fg.push(UiInstance::fx_border(
                             x - diameter * 0.5,
                             y - diameter * 0.5,
                             diameter,
@@ -1976,7 +1976,7 @@ fn render_cursor_vfx(
                 }
                 super::vfx::ParticleKind::Pixiedust => {
                     let size = (cw * 0.2).max(1.2);
-                    frame.ui_fg.push(UiInstance::fx_rounded(
+                    frame.term_fg.push(UiInstance::fx_rounded(
                         x - size * 0.5,
                         y - size * 0.5,
                         size,

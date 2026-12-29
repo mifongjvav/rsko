@@ -244,7 +244,7 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 
     重启 rsko（使用服务端时先 `pkill -f 'rsko --server'`）后，新 shell 会自动带有指向宿主的 `WAYLAND_DISPLAY` 符号链接。
   - 开关：通过 PTY DCS 序列控制（插件会从输出中剥离该序列）：`rsko-cli wm on|off|toggle`（等价于 `printf '\033P+rsko-wm;on\033\\'` 等）。启用后运行 `foot &` 等 Wayland 客户端，其窗口会浮在终端网格内；此时运行 `fastfetch` 会显示 `WM: rsko`。`off` 后新启动的程序回到宿主合成器，已运行窗口保留在嵌套合成器中，再次 `on` 可恢复显示。
-  - 交互：支持 xdg-shell toplevel、`wl_shm`（ARGB8888/XRGB8888）、`wl_seat` 指针/键盘（xkbcommon 键位映射）、`wl_output`、server-side 标题栏（标题、聚焦高亮、关闭 `×`）以及 `wl_subcompositor` 占位。点击窗口聚焦并置顶；点击窗口外的终端区域把键盘焦点还给终端；标题栏拖动移动；左右/下边缘外侧约 6px（随 UI 缩放）与顶边拖动缩放；滚轮与键盘事件转发给焦点客户端（按键重复由客户端按 `repeat_info` 自行处理）。窗口与输入裁剪在当前活动标签页的终端网格内。
+  - 交互：支持 xdg-shell toplevel、`wl_shm`（ARGB8888/XRGB8888）、`wl_seat` 指针/键盘（xkbcommon 键位映射）、`wl_output`、server-side 标题栏（标题、聚焦高亮、关闭 `×`）以及 `wl_subcompositor` 占位。点击窗口聚焦并置顶；点击窗口外的终端区域把键盘焦点还给终端；标题栏拖动移动；左右/下边缘外侧约 6px（随 UI 缩放）与顶边拖动缩放；滚轮与键盘事件转发给焦点客户端（按键重复由客户端按 `repeat_info` 自行处理）。窗口与输入裁剪在当前活动标签页的终端网格内。窗口图像位于宿主终端普通文字以及方块/象限/制表等程序化字符之上（`Frame::term_fg` 先于 `overlay_images` 绘制），而搜索栏、右键菜单、滚动条等 rsko UI 仍绘制在窗口之上。
   - 限制：仅支持 `wl_shm` 软件缓冲（无 dmabuf/GPU 加速）；未实现 xdg-popup、text-input/IME、剪贴板/拖放同步（`wl_data_device_manager` 为空实现，仅用于满足 foot 等客户端启动检查）、layer-shell、工作区；不绘制客户端自定义光标（宿主文字光标仍可见）；嵌套客户端按 1x 逻辑像素渲染，标题栏/按钮随宿主 UI 缩放；窗口透明区域会先合成到不透明深色背景（不保留半透明穿透终端文字/模糊效果）；概览打开时隐藏窗口与输入。仅支持 Unix。
 
 ### 快捷键

@@ -318,8 +318,12 @@ pub struct Frame {
     /// Cursor quads (Neovide-style four-corner spring shape) and optional
     /// afterimage ghosts, drawn after terminal text and before overlays.
     pub cursor: Vec<CursorInstance>,
-    /// Underlines, cursor glow decorations, overlays (panel backgrounds,
-    /// borders, scrollbar).
+    /// Terminal foreground decorations (procedural block/box glyphs, SGR
+    /// underlines/strike/overline, hovered link underline, cursor VFX), drawn
+    /// after the cursor but below extension overlay images (nested WM windows).
+    pub term_fg: Vec<UiInstance>,
+    /// rsko UI overlays (search bar, IME preedit, menus, scrollbar, panel
+    /// backgrounds and borders), drawn above extension overlay images.
     pub ui_fg: Vec<UiInstance>,
     /// Overlay / UI text (find bar, menu, preedit).
     pub glyphs_ui: Vec<GlyphInstance>,
@@ -722,6 +726,7 @@ pub struct Renderer {
     buf_glyphs_shadow: DynamicBuffer,
     buf_glyphs_ui: DynamicBuffer,
     buf_cursor: DynamicBuffer,
+    buf_term_fg: DynamicBuffer,
     buf_images_under: DynamicBuffer,
     buf_images: DynamicBuffer,
     buf_images_overlay: DynamicBuffer,
@@ -1690,6 +1695,7 @@ impl Renderer {
             buf_glyphs_shadow: DynamicBuffer::new("rsko glyphs shadow"),
             buf_glyphs_ui: DynamicBuffer::new("rsko glyphs ui"),
             buf_cursor: DynamicBuffer::new("rsko cursor"),
+            buf_term_fg: DynamicBuffer::new("rsko term fg"),
             buf_images_under: DynamicBuffer::new("rsko images under"),
             buf_images: DynamicBuffer::new("rsko images"),
             buf_images_overlay: DynamicBuffer::new("rsko images overlay"),
@@ -2980,6 +2986,8 @@ impl Renderer {
             .write(&self.device, &self.queue, &frame.glyphs_ui);
         self.buf_cursor
             .write(&self.device, &self.queue, &frame.cursor);
+        self.buf_term_fg
+            .write(&self.device, &self.queue, &frame.term_fg);
         self.buf_cube_cursor
             .write(&self.device, &self.queue, &frame.cube_cursor);
         self.buf_cube_ui_bg
@@ -3195,6 +3203,12 @@ impl Renderer {
                 rp.set_bind_group(0, &self.screen_bind_group, &[]);
                 rp.set_vertex_buffer(0, self.buf_cursor.buffer.as_ref().unwrap().slice(..));
                 rp.draw(0..4, 0..self.buf_cursor.len);
+            }
+            if self.buf_term_fg.len > 0 {
+                rp.set_pipeline(&self.ui_pipeline);
+                rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                rp.set_vertex_buffer(0, self.buf_term_fg.buffer.as_ref().unwrap().slice(..));
+                rp.draw(0..4, 0..self.buf_term_fg.len);
             }
             if !overlay_groups.is_empty() {
                 rp.set_pipeline(&self.image_pipeline);
