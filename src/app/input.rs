@@ -10,6 +10,7 @@ use winit::window::CursorIcon;
 
 use super::*;
 use crate::extensions::ExtensionKeyEvent;
+use crate::keybindings::{normalize_winit_key, KeyAction, ShortcutStyle};
 use crate::search::word_span;
 use crate::term::cell::cell_width;
 use crate::term::input::{encode_key, EventKind, Key as TermKey, KeyInput, SpecialKey};
@@ -42,6 +43,10 @@ fn ext_mouse_button(button: MouseButton) -> i32 {
         MouseButton::Forward => 4,
         _ => 5,
     }
+}
+
+fn is_plain_ctrl_c(mods: Mods, key: &str) -> bool {
+    mods.ctrl && !mods.shift && !mods.alt && !mods.super_key && key.eq_ignore_ascii_case("c")
 }
 
 /// Map winit physical key codes to Linux evdev keycodes (for nested Wayland
@@ -238,6 +243,97 @@ impl App {
     // Keyboard
     // ---------------------------------------------------------------------
 
+    fn dispatch_key_action(
+        &mut self,
+        action: KeyAction,
+        mods: Mods,
+        key: &str,
+        now: Instant,
+    ) -> bool {
+        match action {
+            KeyAction::Copy => {
+                let plain_ctrl_c = is_plain_ctrl_c(mods, key);
+                let copied = self.copy_selection();
+                if plain_ctrl_c && !copied {
+                    return false;
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                true
+            }
+            KeyAction::Overview => {
+                self.toggle_cube(now);
+                true
+            }
+            KeyAction::Paste => {
+                self.paste_clipboard(false);
+                true
+            }
+            KeyAction::SelectAll => {
+                self.close_find();
+                if let Some(st) = self.state.as_mut() {
+                    st.select_all();
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                true
+            }
+            KeyAction::Find => {
+                self.toggle_find(now);
+                true
+            }
+            KeyAction::Menu => {
+                self.open_menu_at_cursor(now);
+                true
+            }
+            KeyAction::PrevTab => {
+                self.switch_tab_rotate(-1);
+                true
+            }
+            KeyAction::NextTab => {
+                self.switch_tab_rotate(1);
+                true
+            }
+            KeyAction::PageUp => {
+                self.scroll_page(-1.0, now);
+                true
+            }
+            KeyAction::PageDown => {
+                self.scroll_page(1.0, now);
+                true
+            }
+            KeyAction::ScrollTop => {
+                self.scroll_to_edge(true, now);
+                true
+            }
+            KeyAction::ScrollBottom => {
+                self.scroll_to_edge(false, now);
+                true
+            }
+            KeyAction::PromptPrev => {
+                self.jump_to_prompt(false, now);
+                true
+            }
+            KeyAction::PromptNext => {
+                self.jump_to_prompt(true, now);
+                true
+            }
+            KeyAction::NewTab => {
+                if let Some(id) = self.create_tab() {
+                    self.activate_tab(id);
+                }
+                true
+            }
+            KeyAction::CloseTab => {
+                let id = self.active_tab;
+                self.close_tab(id);
+                true
+            }
+        }
+    }
+
     pub(super) fn handle_keyboard(&mut self, event: KeyEvent, _event_loop: &ActiveEventLoop) {
         let Some(mods) = self.state.as_ref().map(|st| st.mods) else {
             return;
@@ -255,6 +351,8 @@ impl App {
         };
         let active = kind != EventKind::Release;
         let logical = event.logical_key.clone();
+        let base_key = event.key_without_modifiers();
+        let event_key = normalize_winit_key(&base_key).or_else(|| normalize_winit_key(&logical));
 
         // Modifier-only keys never reach the terminal encoder.
         let is_modifier_key = matches!(
@@ -335,34 +433,17 @@ impl App {
             return;
         }
 
-        // Overview / tab shortcuts (Ctrl+Shift+O opens the overview;
-        // Ctrl+Shift+Left/Right rotates tabs; Ctrl+Shift+C / Insert copies).
+        // Global configurable shortcuts (overview / copy / tab rotation).
         if active {
-            let ctrl_shift = mods.ctrl && mods.shift && !mods.alt && !mods.super_key;
-            if ctrl_shift {
-                if let Some(ch) = key_char_lower(&logical) {
-                    if ch == 'o' {
-                        self.toggle_cube(now);
+            if let Some(key_name) = event_key.as_deref() {
+                if let Some(action) = self.config.keybindings.action_for(mods, key_name, true) {
+                    if self.dispatch_key_action(action, mods, key_name, now) {
                         return;
                     }
-                    if ch == 'c' {
-                        self.copy_selection();
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
-                        return;
-                    }
-                }
-                if is_named(&logical, NamedKey::ArrowLeft) {
-                    self.switch_tab_rotate(-1);
-                    return;
-                }
-                if is_named(&logical, NamedKey::ArrowRight) {
-                    self.switch_tab_rotate(1);
-                    return;
-                }
-                if is_named(&logical, NamedKey::Insert) {
-                    self.copy_selection();
+                } else if self.config.keybindings.style == ShortcutStyle::Windows
+                    && is_plain_ctrl_c(mods, key_name)
+                    && self.copy_selection()
+                {
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -426,73 +507,19 @@ impl App {
             }
         }
 
-        // App-level shortcuts (only on press/repeat).
+        // App-level configurable shortcuts (find / paste / menu / scroll / tabs).
         if active {
-            let ctrl_shift = mods.ctrl && mods.shift && !mods.alt && !mods.super_key;
-            if ctrl_shift {
-                if let Some(ch) = key_char_lower(&logical) {
-                    match ch {
-                        'f' => {
-                            self.toggle_find(now);
-                            return;
-                        }
-                        'v' => {
-                            self.paste_clipboard(false);
-                            return;
-                        }
-                        'a' => {
-                            self.close_find();
-                            if let Some(st) = self.state.as_mut() {
-                                st.select_all();
-                                if let Some(w) = &self.window {
-                                    w.request_redraw();
-                                }
-                            }
-                            return;
-                        }
-                        _ => {}
+            if let Some(key_name) = event_key.as_deref() {
+                if let Some(action) = self.config.keybindings.action_for(mods, key_name, false) {
+                    if self.dispatch_key_action(action, mods, key_name, now) {
+                        return;
                     }
-                }
-                if is_named(&logical, NamedKey::ArrowUp) {
-                    self.jump_to_prompt(false, now);
-                    return;
-                }
-                if is_named(&logical, NamedKey::ArrowDown) {
-                    self.jump_to_prompt(true, now);
-                    return;
-                }
-                if is_named(&logical, NamedKey::Home) {
-                    self.scroll_to_edge(true, now);
-                    return;
-                }
-                if is_named(&logical, NamedKey::End) {
-                    self.scroll_to_edge(false, now);
-                    return;
-                }
-            }
-            // Shift+F10 / ContextMenu opens the context menu at the cursor.
-            if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
-                if is_named(&logical, NamedKey::F10) {
-                    self.open_menu_at_cursor(now);
-                    return;
-                }
-            }
-            if is_named(&logical, NamedKey::ContextMenu) {
-                self.open_menu_at_cursor(now);
-                return;
-            }
-            // Shift+PageUp/PageDown and Shift+Home/End scroll local scrollback.
-            if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
-                if is_named(&logical, NamedKey::PageUp) {
-                    self.scroll_page(-1.0, now);
-                    return;
-                }
-                if is_named(&logical, NamedKey::PageDown) {
-                    self.scroll_page(1.0, now);
-                    return;
                 }
             }
         }
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
 
         // Find bar text input captures all remaining keys.
         if st.search.open {
@@ -524,7 +551,6 @@ impl App {
             return;
         };
 
-        let base_key = event.key_without_modifiers();
         let base_char = match &base_key {
             WinitKey::Character(s) => s.chars().next().map(|c| {
                 if c.is_ascii_alphabetic() {
@@ -864,7 +890,7 @@ impl App {
         st.menu = Some(ContextMenu {
             anchor_x: x,
             anchor_y: y,
-            entries: menu_entries(has_sel),
+            entries: menu_entries(has_sel, &self.config.keybindings),
             hover: None,
             rects: Vec::new(),
         });

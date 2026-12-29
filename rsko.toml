@@ -141,3 +141,32 @@ bold_brightens = false
 osc52 = true
 # Ctrl + 单击打开链接
 open_urls = true
+
+[keybindings]
+# 快捷键风格：
+# windows（默认）：选中文本时 Ctrl+C 复制选区；未选中时 Ctrl+C 仍发送中断 (SIGINT)
+# linux：Ctrl+C 始终发送中断；复制使用 copy 中配置的按键（默认 Ctrl+Shift+C / Ctrl+Shift+Insert）
+style = "windows"
+# 每个动作可绑定一个按键字符串，或多个按键的数组；"" 或 [] 表示禁用。
+# 修饰键：Ctrl/Shift/Alt/Super（也接受 Control/Option/Meta/Win/Cmd）。
+# 键名：字母/数字/符号、F1-F24、Left/Right/Up/Down、Home/End、PageUp/PageDown、
+#       Insert/Delete/Backspace/Tab/Enter/Escape/Space、ContextMenu(Menu)、PrintScreen、Pause。
+overview = "Ctrl+Shift+O"
+copy = ["Ctrl+Shift+C", "Ctrl+Shift+Insert"]
+paste = "Ctrl+Shift+V"
+select_all = "Ctrl+Shift+A"
+find = "Ctrl+Shift+F"
+menu = ["Shift+F10", "ContextMenu"]
+prev_tab = "Ctrl+Shift+Left"
+next_tab = "Ctrl+Shift+Right"
+page_up = "Shift+PageUp"
+page_down = "Shift+PageDown"
+scroll_top = "Ctrl+Shift+Home"
+scroll_bottom = "Ctrl+Shift+End"
+prompt_prev = "Ctrl+Shift+Up"
+prompt_next = "Ctrl+Shift+Down"
+# 新增标签页 / 关闭标签页默认不绑定，可按需设置，例如：
+# new_tab = "Ctrl+Shift+T"
+# close_tab = "Ctrl+Shift+W"
+new_tab = ""
+close_tab = ""

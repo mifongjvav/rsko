@@ -2484,7 +2484,7 @@ fn render_menu_overlay(st: &mut State, cfg: &Config, frame: &mut Frame) {
             );
         }
         if !entry.shortcut.is_empty() {
-            let sw = ui_text_width(&st.font, entry.shortcut);
+            let sw = ui_text_width(&st.font, &entry.shortcut);
             let sx = x + menu_w - 16.0 * scale - sw;
             let sc = if entry.enabled {
                 lin_rgba(theme.muted, 0.92 * alpha)
@@ -2496,7 +2496,7 @@ fn render_menu_overlay(st: &mut State, cfg: &Config, frame: &mut Frame) {
                 &mut frame.glyphs_ui,
                 sx,
                 baseline_y,
-                entry.shortcut,
+                &entry.shortcut,
                 sc,
                 false,
                 false,

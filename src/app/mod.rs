@@ -35,6 +35,7 @@ use crate::config::{
     Config, CursorBlinkStyle, CursorShapeConfig, FrameRate, OverviewStyle, WindowBackdrop,
 };
 use crate::font::FontEngine;
+use crate::keybindings::{KeybindingsConfig, ShortcutStyle};
 use crate::pty::{PtySession, UserEvent};
 use crate::renderer::Renderer;
 use crate::search::SearchState;
@@ -151,52 +152,57 @@ pub enum MenuAction {
 #[derive(Debug, Clone)]
 pub struct MenuEntry {
     pub label: &'static str,
-    pub shortcut: &'static str,
+    pub shortcut: String,
     pub action: Option<MenuAction>,
     pub enabled: bool,
 }
 
-pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
+pub fn menu_entries(has_selection: bool, keybinds: &KeybindingsConfig) -> Vec<MenuEntry> {
+    let copy_shortcut = if keybinds.style == ShortcutStyle::Windows {
+        "Ctrl+C".to_string()
+    } else {
+        keybinds.copy.first().to_string()
+    };
     vec![
         MenuEntry {
             label: "复制",
-            shortcut: "Ctrl+Shift+C",
+            shortcut: copy_shortcut,
             action: Some(MenuAction::Copy),
             enabled: has_selection,
         },
         MenuEntry {
             label: "粘贴",
-            shortcut: "Ctrl+Shift+V",
+            shortcut: keybinds.paste.first().to_string(),
             action: Some(MenuAction::Paste),
             enabled: true,
         },
         MenuEntry {
             label: "全选",
-            shortcut: "Ctrl+Shift+A",
+            shortcut: keybinds.select_all.first().to_string(),
             action: Some(MenuAction::SelectAll),
             enabled: true,
         },
         MenuEntry {
             label: "查找…",
-            shortcut: "Ctrl+Shift+F",
+            shortcut: keybinds.find.first().to_string(),
             action: Some(MenuAction::Find),
             enabled: true,
         },
         MenuEntry {
             label: "概览…",
-            shortcut: "Ctrl+Shift+O",
+            shortcut: keybinds.overview.first().to_string(),
             action: Some(MenuAction::Overview),
             enabled: true,
         },
         MenuEntry {
             label: "",
-            shortcut: "",
+            shortcut: String::new(),
             action: None,
             enabled: false,
         },
         MenuEntry {
             label: "清除回滚历史",
-            shortcut: "",
+            shortcut: String::new(),
             action: Some(MenuAction::ClearScrollback),
             enabled: true,
         },

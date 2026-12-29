@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::keybindings::KeybindingsConfig;
+
 pub const DEFAULT_CONFIG: &str = include_str!("../rsko.toml");
 
 /// Text written to a newly created default config file. On Windows, override
@@ -44,6 +46,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub shell: ShellConfig,
     pub behavior: BehaviorConfig,
+    pub keybindings: KeybindingsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,6 +304,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             shell: ShellConfig::default(),
             behavior: BehaviorConfig::default(),
+            keybindings: KeybindingsConfig::default(),
         }
     }
 }
@@ -606,6 +610,7 @@ impl Config {
                 bail!("colors.palette must contain exactly 16 colors");
             }
         }
+        self.keybindings.validate()?;
         Ok(())
     }
 }
@@ -642,6 +647,29 @@ mod tests {
         assert!(Config::parse_text("[ui]\nframe_rate = 5\n").is_err());
         assert!(Config::parse_text("[ui]\nframe_rate = 1000\n").is_err());
         assert!(Config::parse_text("[ui]\nframe_rate = \"bogus\"\n").is_err());
+        assert_eq!(
+            cfg.keybindings.style,
+            crate::keybindings::ShortcutStyle::Windows
+        );
+        assert_eq!(
+            cfg.keybindings.copy.0,
+            ["Ctrl+Shift+C", "Ctrl+Shift+Insert"]
+        );
+        let keys = Config::parse_text(
+            "[keybindings]\nstyle = \"linux\"\ncopy = \"Ctrl+Alt+C\"\nnew_tab = \"Ctrl+Shift+T\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            keys.keybindings.style,
+            crate::keybindings::ShortcutStyle::Linux
+        );
+        assert_eq!(keys.keybindings.copy.0, ["Ctrl+Alt+C"]);
+        assert_eq!(keys.keybindings.new_tab.0, ["Ctrl+Shift+T"]);
+        assert!(Config::parse_text("[keybindings]\ncopy = \"Ctrl+NotAKey\"\n").is_err());
+        assert!(Config::parse_text(
+            "[keybindings]\nfind = \"Ctrl+Shift+C\"\ncopy = \"Ctrl+Shift+C\"\n"
+        )
+        .is_err());
         assert!(Config::parse_text("[ui]\ntext_fade_ms = 70\n").is_ok());
         assert!(Config::parse_text("[cursor]\nblink_interval_ms = 10\n").is_err());
         assert!(Config::parse_text("not valid toml =").is_err());

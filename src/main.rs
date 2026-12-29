@@ -8,6 +8,7 @@ mod config;
 mod desktop;
 mod extensions;
 mod font;
+mod keybindings;
 mod pty;
 mod renderer;
 mod search;

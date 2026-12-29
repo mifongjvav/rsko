@@ -148,6 +148,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率：15–240 的数字或 `"display"` 跟随当前显示器刷新率，默认 60） |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
+| `[keybindings]` | `style`（快捷键风格：`windows` 默认 / `linux`）、所有应用级快捷键（`overview`、`copy`、`paste`、`select_all`、`find`、`menu`、`prev_tab`、`next_tab`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`prompt_prev`、`prompt_next`、`new_tab`、`close_tab`）；每个动作可写单个按键字符串或字符串数组，`""`/`[]` 禁用；重复绑定或非法键名会报错 |
 
 保存配置文件后约 0.4 秒内自动热重载，无需重启：颜色主题、字体/字号/行高、内边距、光标样式与闪烁、滚动与各项动画、查找栏/菜单、VFX、透明度（仅窗口本来就是透明模式时）等即时生效；TOML 解析或校验失败时保留旧配置并在日志里报错，不会崩溃。`shell` 配置（启动的命令/shell）不会影响已运行的进程，需重启 rsko 生效；不透明启动的窗口无法在运行中切换为透明。
 
@@ -250,22 +251,29 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 
 ### 快捷键
 
-| 快捷键 | 功能 |
+应用级快捷键可在 `rsko.toml` 的 `[keybindings]` 中完全重映射（单个字符串或数组，`""`/`[]` 禁用），并支持两种快捷风格：
+
+- **Windows 风格（`style = "windows"`，默认）**：选中文本时 `Ctrl+C` 复制选区并消费按键；没有选区时 `Ctrl+C` 不拦截，正常发送给终端作为中断（SIGINT）。
+- **Linux 风格（`style = "linux"`）**：`Ctrl+C` 始终作为终端中断，复制使用 `copy` 绑定（默认 `Ctrl+Shift+C` / `Ctrl+Shift+Insert`）。
+
+`new_tab` / `close_tab` 默认不绑定（配置中为空），可按需设置例如 `"Ctrl+Shift+T"` / `"Ctrl+Shift+W"`；重复绑定、未知修饰键或键名会在配置校验时报错。重构后右键菜单里的快捷键提示也会跟随 `[keybindings]` 更新。
+
+| 默认快捷键 | 功能 |
 | --- | --- |
-| `Ctrl+Shift+F` | 打开/关闭查找栏 |
+| `Ctrl+Shift+F`（可改） | 打开/关闭查找栏 |
 | `Ctrl+滚轮` | 放大 / 缩小字体（6–72pt，实时重建字体与网格） |
 | `Enter` / `Shift+Enter`（查找栏内） | 下一个 / 上一个匹配 |
-| `Ctrl+Shift+O` | 打开/关闭概览（默认堆叠卡片，可切换 3D 立方体样式） |
+| `Ctrl+Shift+O`（可改） | 打开/关闭概览（默认堆叠卡片，可切换 3D 立方体样式） |
 | `Ctrl+Shift+←` / `Ctrl+Shift+→` | 直接旋转当前标签页内容切换到上一个 / 下一个标签页（不打开立方体） |
-| `Ctrl+Shift+C` / `Ctrl+Shift+Insert` | 复制选区到剪贴板 |
-| `Ctrl+Shift+V` | 从剪贴板粘贴（遵循括号粘贴模式） |
-| `Ctrl+Shift+A` | 全选当前屏幕 |
+| `Ctrl+C`（Windows 风格，需有选区）/ `Ctrl+Shift+C` / `Ctrl+Shift+Insert` | 复制选区到剪贴板 |
+| `Ctrl+Shift+V`（可改） | 从剪贴板粘贴（遵循括号粘贴模式） |
+| `Ctrl+Shift+A`（可改） | 全选当前屏幕 |
 | 鼠标中键 | 粘贴 primary 选区 |
-| 鼠标右键 / `Shift+F10` | 打开上下文菜单（含“查找…”与“清除回滚历史”） |
+| 鼠标右键 / `Shift+F10` / `ContextMenu`（可改） | 打开上下文菜单（含“查找…”与“清除回滚历史”） |
 | `Ctrl+单击` 链接 | 用 `xdg-open` 打开 |
-| `Shift+PageUp` / `Shift+PageDown` | 向上/向下翻一页历史 |
-| `Ctrl+Shift+Home` / `Ctrl+Shift+End` | 跳到历史最顶端 / 回到实时底部 |
-| `Ctrl+Shift+↑` / `Ctrl+Shift+↓` | 跳到上一个 / 下一个 OSC 133 提示符标记 |
+| `Shift+PageUp` / `Shift+PageDown`（可改） | 向上/向下翻一页历史 |
+| `Ctrl+Shift+Home` / `Ctrl+Shift+End`（可改） | 跳到历史最顶端 / 回到实时底部 |
+| `Ctrl+Shift+↑` / `Ctrl+Shift+↓`（可改） | 跳到上一个 / 下一个 OSC 133 提示符标记 |
 
 ---
 
@@ -393,7 +401,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 112 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 117 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 114 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 119 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 
@@ -404,6 +412,7 @@ src/
   main.rs          CLI、日志、事件循环启动
   bin/rsko-cli/    rsko-cli 辅助工具（Sixel 图片、GLSL shader DCS、ANSI 测试、WM 开关）
   config.rs        TOML 配置结构、默认值、校验与首次生成
+  keybindings.rs   快捷键解析/匹配与 Linux/Windows 风格配置
   theme.rs         One Half Dark、颜色打包（RGB/调色板/默认色）、sRGB ↔ 线性光
   extensions/
     mod.rs         扩展加载（dlopen/LoadLibrary）、ABI 校验、宿主 API、hooks 与事件队列
