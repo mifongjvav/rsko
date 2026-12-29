@@ -47,7 +47,7 @@ jobs:
           cp target/release/rsko-cli "$stage/rsko-cli"
           cp README.md LICENSE "$stage/"
           cp examples/*.glsl "$stage/examples/"
-          cp tools/rsko-shader.py "$stage/tools/"
+          cp tools/rsko-shader.py tools/rsko-cli.fish "$stage/tools/"
           cp assets/rsko.desktop "$stage/share/applications/rsko.desktop"
           cp assets/icon.svg "$stage/share/icons/hicolor/scalable/apps/rsko.svg"
           cp assets/icon.png "$stage/share/icons/hicolor/256x256/apps/rsko.png"

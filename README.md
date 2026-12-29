@@ -316,6 +316,14 @@ cargo build --release
 
 - **嵌套 Wayland WM 开关**：`rsko-cli wm on|off|toggle`，直接发送 `rsko-wm` DCS 序列（等价于 `printf '\033P+rsko-wm;on\033\\'`）。
 - **ANSI/SGR 可视测试**：`rsko-cli ansi-test`（原 `tools/ansi-test.sh` 已移入 CLI），覆盖 16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150 ms 超时回退；`--no-animation` 可跳过休眠与动画。
+- **Fish 补全**：仓库提供 `tools/rsko-cli.fish`（子命令、选项说明、`wm on/off/toggle`、`shader --mode auto/full/shadertoy`、图片/shader 文件路径补全）：
+
+  ```bash
+  mkdir -p ~/.config/fish/completions
+  ln -sf "$PWD/tools/rsko-cli.fish" ~/.config/fish/completions/rsko-cli.fish
+  ```
+
+  新开 fish 或直接按 Tab 即可看到补全提示；Release 压缩包也会附带该文件。
 
 ### Windows（实验性）
 

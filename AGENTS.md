@@ -40,7 +40,7 @@
 - `src/term/`：终端核心；`parser.rs` 用 vte 解析 VT/OSC/DCS（Sixel DCS、自定义 shader DCS `ESC P + s ... ESC \`）；`shaders.rs` 负责 GLSL→SPIR-V（优先 `glslangValidator -V -R --amb --aml --quiet -S frag`）→naga `spv-in`→WGSL，回退 naga `glsl-in`，并做源码重写/自动绑定/内置 uniforms，失败结果会缓存；`mod.rs` 的 `Terminal::resize`/`reflow_main` 在行数或列宽重排时会用 `Row::is_blank` 去掉光标下方的空白填充行，避免把真实行误推入回滚历史；`tests.rs` 单测。
 - `src/search.rs` / `src/theme.rs`：增量查找、One Half Dark 主题与调色板。
 - `assets/`：Logo 源文件（`icon.svg`、`logo.svg`、`logo-wide.svg`、`icon-wide.svg`）及生成的 `icon.png`/`icon.ico`、Windows 资源 `rsko.rc`。
-- `examples/*.glsl`：自定义着色器示例；`shaders/*.wgsl`：内置 WGSL；`tools/rsko-shader.py` 与 `tools/rsko-shader.ps1`：通过 DCS 发送 shader 的旧脚本（保留兼容，CLI 用 `rsko-cli shader`；原 `tools/ansi-test.sh` 已移入 `rsko-cli ansi-test`）；`README.md` 顶部引用 Logo。
+- `examples/*.glsl`：自定义着色器示例；`shaders/*.wgsl`：内置 WGSL；`tools/rsko-shader.py` 与 `tools/rsko-shader.ps1`：通过 DCS 发送 shader 的旧脚本（保留兼容，CLI 用 `rsko-cli shader`；原 `tools/ansi-test.sh` 已移入 `rsko-cli ansi-test`）；`tools/rsko-cli.fish`：`rsko-cli` 的 fish Tab 补全（本机已软链到 `~/.config/fish/completions/rsko-cli.fish`，改选项时同步更新该文件）；`README.md` 顶部引用 Logo。
 - `vendor/portable-pty/`：仅有一处必要的 Wine 兼容补丁（`src/win/psuedocon.rs` 中 Wine 下不传 `PSUEDOCONSOLE_INHERIT_CURSOR`，因为 Wine conhost 不认识 `--inheritcursor` 会立刻退出），通过 `[patch.crates-io]` 引入；不要随意改动或删除。
 
 ## 关键实现细节 / 坑
