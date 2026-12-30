@@ -4,6 +4,14 @@
 
 # rsko
 
+中文 | [English](README.en.md)
+
+[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.2.1-informational.svg)](Cargo.toml)
+![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20WebGPU-lightgrey.svg)
+[![Build](https://img.shields.io/github/actions/workflow/status/mifongjvav/rsko/build.yml?branch=main&label=build)](https://github.com/mifongjvav/rsko/actions/workflows/build.yml)
+
 rsko 是一个用 Rust + wgpu 编写的 GPU 终端模拟器，主要面向 Linux/Wayland，并实验性支持 Windows 与浏览器（WebGPU / wasm32）。支持单窗口多标签页、卡片/3D 立方体概览、无限回滚、查找、Sixel、终端内 GLSL 着色器与原生扩展。
 
 ## 功能

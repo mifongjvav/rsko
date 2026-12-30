@@ -1,5 +1,7 @@
 # 终端内 GLSL shader
 
+[中文](custom-shaders.md) | [English](en/custom-shaders.md)
+
 通过自定义 DCS `ESC P + s <header>\n<GLSL 源码> ESC \` 可以在终端网格中嵌入并实时渲染 GLSL fragment shader。
 
 ## 协议

@@ -1,5 +1,7 @@
 # 扩展
 
+[中文](extensions.md) | [English](en/extensions.md)
+
 rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库），扩展通过宿主 API 可以修改配置、拦截键盘与 PTY 输出、操作标签页/窗口/剪贴板、绘制 UI 覆盖层等。
 
 `extensions.toml` 与 `rsko.toml` 位于同一目录（默认 `~/.config/rsko/extensions.toml`）。文件内容是一个扩展对象数组，支持三种等价写法：顶层数组 `[ { ... } ]`、`extensions = [...]` 或 `[[extensions]]` 表。

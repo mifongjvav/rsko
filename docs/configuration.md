@@ -1,5 +1,7 @@
 # 配置
 
+[中文](configuration.md) | [English](en/configuration.md)
+
 首次运行且未指定 `--config` 时，会在 Unix 的 `$XDG_CONFIG_HOME/rsko/rsko.toml`（默认 `~/.config/rsko/rsko.toml`）或 Windows 的 `%APPDATA%\rsko\rsko.toml` 生成一份带中文注释的默认配置。仓库根目录的 [`rsko.toml`](../rsko.toml) 即该模板。
 
 ## 配置项

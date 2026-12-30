@@ -1,5 +1,7 @@
 # 架构概览
 
+[中文](architecture.md) | [English](en/architecture.md)
+
 ```text
 src/
   main.rs          CLI、日志、事件循环启动；wasm 入口（#[wasm_bindgen(start)]）

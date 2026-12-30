@@ -7,7 +7,7 @@
 - rsko 是一个 Rust + wgpu 的 GPU 加速终端模拟器（单窗口多标签页 + 概览切换器：默认 iOS 堆叠卡片样式，可切换 3D 立方体样式，MPL-2.0）。
 - 主平台 Linux/Wayland（niri 配合透明模糊窗口规则），并实验性支持 Windows（DX12、ConPTY、DWM Mica/Acrylic、原生剪贴板、IME、Windows 默认配置）与浏览器（wasm32-unknown-unknown + WebGPU + winit web，整机复用 App/Renderer/Terminal）。
 - 用户通常在真实桌面上自行测试 GUI；不要主动做 headed 桌面自动化操作。
-- 代码或行为改动后同步更新 `README.md`。
+- 代码或行为改动后同步更新 `README.md` 与英文版 `README.en.md`、`docs/*.md` 与 `docs/en/*.md`（中文为默认版本，两种语言保持一致）。
 - **每次任务完成必须 `git commit`**（用户明确要求），不要留下未提交的改动。
 
 ## 版本号（语义化版本 / SemVer）
@@ -25,7 +25,7 @@
   - `Cargo.lock` 中根包 `rsko` 的 `version`（由 `cargo check`/`cargo build` 更新，并纳入同一提交）
   - `man/rsko.1`、`man/rsko-cli.1` 的 `.TH ... "rsko X.Y.Z"`
   - `web/serve.py` 的 `RSKO_VERSION`（写入 shell 的 `TERM_PROGRAM_VERSION`，供 fastfetch 等终端识别）
-  - `README.md` 中写明的具体版本号（如有）
+  - `README.md` / `README.en.md` 的 shields.io 版本徽章及文档中写明的具体版本号（如有）
   - Release tag 使用 `vX.Y.Z`，与根包版本保持一致
 - 扩展 ABI 版本（`extensions` 的 ABI 版本 / `include/rsko_ext.h`）与产品 SemVer 独立，仅在 ABI 不兼容变更时递增；`sdk/rsko-ext` 与 `examples/*` 的 crate 版本也按各自需要独立管理，不与根包强绑。
 
