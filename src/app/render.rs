@@ -142,8 +142,8 @@ fn push_underline(
                 y_line + t * 0.5,
                 width,
                 t,
-                (t * 0.9).max(0.9),
-                (t * 5.2).max(4.8),
+                (t * 1.0).max(1.0),
+                (t * 9.0).max(10.0),
                 color,
             ));
         }
