@@ -167,6 +167,8 @@ scroll_top = "Ctrl+Shift+Home"
 scroll_bottom = "Ctrl+Shift+End"
 prompt_prev = "Ctrl+Shift+Up"
 prompt_next = "Ctrl+Shift+Down"
+command_prev = "Ctrl+Shift+PageUp"
+command_next = "Ctrl+Shift+PageDown"
 # 新增标签页 / 关闭标签页默认不绑定，可按需设置，例如：
 # new_tab = "Ctrl+Shift+T"
 # close_tab = "Ctrl+Shift+W"

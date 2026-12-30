@@ -320,6 +320,14 @@ impl App {
                 self.jump_to_prompt(true, now);
                 true
             }
+            KeyAction::CommandPrev => {
+                self.jump_to_command_block(false, now);
+                true
+            }
+            KeyAction::CommandNext => {
+                self.jump_to_command_block(true, now);
+                true
+            }
             KeyAction::NewTab => {
                 if let Some(id) = self.create_tab() {
                     self.activate_tab(id);
@@ -653,6 +661,30 @@ impl App {
             }
             WinitKey::Character(c) if ctrl && c.as_str().eq_ignore_ascii_case("e") => {
                 st.search.move_end();
+            }
+            WinitKey::Character(c)
+                if mods.alt && !ctrl && !mods.super_key && c.eq_ignore_ascii_case("r") =>
+            {
+                st.search.regex = !st.search.regex;
+                query_changed = true;
+            }
+            WinitKey::Character(c)
+                if mods.alt && !ctrl && !mods.super_key && c.eq_ignore_ascii_case("c") =>
+            {
+                st.search.case_sensitive = !st.search.case_sensitive;
+                query_changed = true;
+            }
+            WinitKey::Character(c)
+                if mods.alt && !ctrl && !mods.super_key && c.eq_ignore_ascii_case("w") =>
+            {
+                st.search.whole_word = !st.search.whole_word;
+                query_changed = true;
+            }
+            WinitKey::Character(c)
+                if mods.alt && !ctrl && !mods.super_key && c.eq_ignore_ascii_case("f") =>
+            {
+                st.search.scope = st.search.scope.next();
+                query_changed = true;
             }
             WinitKey::Named(NamedKey::Backspace) => {
                 if ctrl {
@@ -1045,6 +1077,41 @@ impl App {
         self.set_scroll_target(offset, now, true);
     }
 
+    /// Jump to the previous/next OSC 133 command block. Prefers the output
+    /// start (C marker), then the command input (B) or prompt (A); falls back
+    /// to plain prompt marks when the shell emits only `133;A`.
+    pub(super) fn jump_to_command_block(&mut self, forward: bool, now: Instant) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let h = st.term.history.len();
+        let mut targets: Vec<usize> = st
+            .term
+            .command_blocks
+            .iter()
+            .map(|b| b.output_line.or(b.command_line).unwrap_or(b.prompt_line))
+            .collect();
+        if targets.is_empty() {
+            targets = st.term.prompt_marks.clone();
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            return;
+        }
+        let top_abs = h.saturating_sub(st.term.display_offset);
+        let target = if forward {
+            targets.iter().copied().find(|&m| m > top_abs)
+        } else {
+            targets.iter().rev().copied().find(|&m| m < top_abs)
+        };
+        let Some(mark) = target else {
+            return;
+        };
+        let offset = if mark >= h { 0.0 } else { (h - mark) as f32 };
+        self.set_scroll_target(offset, now, true);
+    }
+
     // ---------------------------------------------------------------------
     // Mouse
     // ---------------------------------------------------------------------
@@ -1345,6 +1412,36 @@ impl App {
                                 }
                                 SearchHover::Close => {
                                     self.close_find();
+                                    return;
+                                }
+                                SearchHover::Regex
+                                | SearchHover::Case
+                                | SearchHover::WholeWord
+                                | SearchHover::Scope => {
+                                    if let Some(st) = self.state.as_mut() {
+                                        match hit {
+                                            SearchHover::Regex => {
+                                                st.search.regex = !st.search.regex;
+                                            }
+                                            SearchHover::Case => {
+                                                st.search.case_sensitive =
+                                                    !st.search.case_sensitive;
+                                            }
+                                            SearchHover::WholeWord => {
+                                                st.search.whole_word = !st.search.whole_word;
+                                            }
+                                            SearchHover::Scope => {
+                                                st.search.scope = st.search.scope.next();
+                                            }
+                                            _ => {}
+                                        }
+                                        st.search.recompute(&st.term, true);
+                                        st.search_blink_origin = now;
+                                    }
+                                    self.jump_to_search_match(now);
+                                    if let Some(w) = &self.window {
+                                        w.request_redraw();
+                                    }
                                     return;
                                 }
                                 SearchHover::None => {

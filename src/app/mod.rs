@@ -102,6 +102,10 @@ pub enum SearchHover {
     Prev,
     Next,
     Close,
+    Regex,
+    Case,
+    WholeWord,
+    Scope,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -109,6 +113,10 @@ pub struct SearchHits {
     pub prev: [f32; 4],
     pub next: [f32; 4],
     pub close: [f32; 4],
+    pub regex: [f32; 4],
+    pub case: [f32; 4],
+    pub whole_word: [f32; 4],
+    pub scope: [f32; 4],
     pub bar: [f32; 4],
 }
 
@@ -128,6 +136,14 @@ impl SearchHits {
             Some(SearchHover::Prev)
         } else if Self::contains(self.next, x, y) {
             Some(SearchHover::Next)
+        } else if Self::contains(self.regex, x, y) {
+            Some(SearchHover::Regex)
+        } else if Self::contains(self.case, x, y) {
+            Some(SearchHover::Case)
+        } else if Self::contains(self.whole_word, x, y) {
+            Some(SearchHover::WholeWord)
+        } else if Self::contains(self.scope, x, y) {
+            Some(SearchHover::Scope)
         } else if Self::contains(self.bar, x, y) {
             Some(SearchHover::None)
         } else {

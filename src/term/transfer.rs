@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use super::cell::{Cell, Row, RowExtras};
 use super::*;
 
-const MAGIC: &[u8] = b"RTAB1";
+const MAGIC: &[u8] = b"RTAB2";
 
 struct Writer {
     out: Vec<u8>,
@@ -522,6 +522,13 @@ impl Terminal {
         for &m in &self.prompt_marks {
             w.u32(m as u32);
         }
+        w.u32(self.command_blocks.len() as u32);
+        for b in &self.command_blocks {
+            w.u32(b.prompt_line as u32);
+            w.opt_u32(b.command_line.map(|v| v as u32));
+            w.opt_u32(b.output_line.map(|v| v as u32));
+            w.opt_u32(b.end_line.map(|v| v as u32));
+        }
         w.bytes(&self.main_kitty_saved);
         w.bytes(&self.alt_kitty_saved);
         w.u32(self.key_serial);
@@ -611,6 +618,19 @@ impl Terminal {
         term.prompt_marks.clear();
         for _ in 0..nprompts {
             term.prompt_marks.push(r.u32()? as usize);
+        }
+        let nblocks = r.u32()? as usize;
+        if nblocks > 1_000_000 {
+            bail!("snapshot command block list too large");
+        }
+        term.command_blocks.clear();
+        for _ in 0..nblocks {
+            term.command_blocks.push(CommandBlock {
+                prompt_line: r.u32()? as usize,
+                command_line: r.opt_u32()?.map(|v| v as usize),
+                output_line: r.opt_u32()?.map(|v| v as usize),
+                end_line: r.opt_u32()?.map(|v| v as usize),
+            });
         }
         term.main_kitty_saved = r.bytes()?;
         term.alt_kitty_saved = r.bytes()?;

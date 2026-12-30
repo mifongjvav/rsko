@@ -4,8 +4,42 @@
 
 use std::collections::HashMap;
 
+use regex::RegexBuilder;
+
 use crate::term::cell::{cell_width, Row};
 use crate::term::Terminal;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchScope {
+    #[default]
+    All,
+    /// Only lines inside OSC 133 command output ranges (`C` .. `D`).
+    Output,
+    /// Only lines from OSC 133 prompt/command start up to output start.
+    Command,
+}
+
+impl SearchScope {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Output,
+            Self::Output => Self::Command,
+            Self::Command => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Output => "输出",
+            Self::Command => "命令",
+        }
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Match {
@@ -31,6 +65,16 @@ pub struct SearchState {
     pub anchor: Option<(usize, usize)>,
     by_line: HashMap<usize, Vec<usize>>,
     pub dirty: bool,
+    /// Interpret the query as a Rust `regex` pattern.
+    pub regex: bool,
+    /// Case-sensitive matching (default is case-insensitive).
+    pub case_sensitive: bool,
+    /// Require matches not to touch word characters on either side.
+    pub whole_word: bool,
+    /// Restrict search to OSC 133 command blocks.
+    pub scope: SearchScope,
+    /// True when the current regex query failed to compile.
+    pub regex_error: bool,
 }
 
 impl SearchState {
@@ -75,27 +119,61 @@ impl SearchState {
         let old_current = self.current.and_then(|i| self.matches.get(i).copied());
         self.matches.clear();
         self.by_line.clear();
-        let query: Vec<char> = self.query.chars().flat_map(|c| c.to_lowercase()).collect();
-        if query.is_empty() {
+        self.regex_error = false;
+        if self.query.is_empty() {
             self.current = None;
             self.dirty = false;
             return;
         }
-        let qlen = query.len();
+        let pattern = if self.regex {
+            self.query.clone()
+        } else {
+            regex::escape(&self.query)
+        };
+        let regex = match RegexBuilder::new(&pattern)
+            .case_insensitive(!self.case_sensitive)
+            .build()
+        {
+            Ok(regex) => regex,
+            Err(_) => {
+                self.regex_error = true;
+                self.current = None;
+                self.dirty = false;
+                return;
+            }
+        };
 
         let (start_line, end_line) = if term.alt_active {
             (term.screen_start(), term.screen_start() + term.rows)
         } else {
             (0, term.line_count())
         };
+        let scope_ranges = if self.scope == SearchScope::All || term.alt_active {
+            Vec::new()
+        } else {
+            command_scope_ranges(term, self.scope, end_line)
+        };
+        let mut scope_idx = 0usize;
 
         for line in start_line..end_line {
+            if self.scope != SearchScope::All {
+                while scope_idx < scope_ranges.len() && scope_ranges[scope_idx].1 < line {
+                    scope_idx += 1;
+                }
+                match scope_ranges.get(scope_idx) {
+                    Some(&(start, end)) if line >= start && line <= end => {}
+                    Some(&(start, _)) if line < start => continue,
+                    _ => continue,
+                }
+            }
             let Some(row) = term.row_abs(line) else {
                 continue;
             };
             let cols = row.cells.len();
-            // Lowercased characters with their source cell column and width.
-            let mut chars: Vec<(char, u16, u8)> = Vec::with_capacity(cols);
+            // Line text plus each cell's byte range and column span. Building
+            // one string per line lets regex match Unicode text directly.
+            let mut text = String::with_capacity(cols);
+            let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(cols);
             let mut col = 0usize;
             while col < cols {
                 let w = cell_width(&row.cells[col]);
@@ -103,42 +181,51 @@ impl SearchState {
                     col += 1;
                     continue;
                 }
-                let span = if w >= 2 { 2u8 } else { 1u8 };
-                let text = row.cell_text(col);
-                for ch in text.chars() {
-                    for lc in ch.to_lowercase() {
-                        chars.push((lc, col as u16, span));
-                    }
+                let span = if w >= 2 { 2 } else { 1 };
+                let cell_text = row.cell_text(col);
+                let start = text.len();
+                text.push_str(&cell_text);
+                if text.len() > start {
+                    spans.push((start, text.len(), col, span));
                 }
                 col += 1;
             }
-            if chars.len() < qlen {
+            // Trim trailing blank padding so `$` anchors match the last
+            // visible character instead of the window edge.
+            while text.ends_with(' ') {
+                text.pop();
+            }
+            if text.is_empty() {
                 continue;
             }
-            let mut i = 0usize;
-            while i + qlen <= chars.len() {
-                let mut ok = true;
-                for k in 0..qlen {
-                    if chars[i + k].0 != query[k] {
-                        ok = false;
-                        break;
+            for m in regex.find_iter(&text) {
+                if m.start() == m.end() {
+                    continue;
+                }
+                if self.whole_word {
+                    let before = text[..m.start()].chars().next_back();
+                    let after = text[m.end()..].chars().next();
+                    if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
+                        continue;
                     }
                 }
-                if ok {
-                    let start_col = chars[i].1 as usize;
-                    let last = chars[i + qlen - 1];
-                    let end_col = (last.1 as usize + last.2 as usize).min(cols);
-                    let idx = self.matches.len();
-                    self.matches.push(Match {
-                        line,
-                        start_col,
-                        end_col,
-                    });
-                    self.by_line.entry(line).or_default().push(idx);
-                    i += qlen;
-                } else {
-                    i += 1;
+                let first = spans.partition_point(|s| s.1 <= m.start());
+                if first >= spans.len() {
+                    continue;
                 }
+                let last = spans.partition_point(|s| s.0 < m.end()).saturating_sub(1);
+                if last < first {
+                    continue;
+                }
+                let start_col = spans[first].2;
+                let end_col = (spans[last].2 + spans[last].3).min(cols);
+                let idx = self.matches.len();
+                self.matches.push(Match {
+                    line,
+                    start_col,
+                    end_col,
+                });
+                self.by_line.entry(line).or_default().push(idx);
             }
         }
 
@@ -218,6 +305,9 @@ impl SearchState {
     pub fn status_text(&self) -> String {
         if self.query.is_empty() {
             return String::new();
+        }
+        if self.regex_error {
+            return "正则错误".into();
         }
         if self.matches.is_empty() {
             return "0/0".into();
@@ -315,6 +405,63 @@ fn anchor_for_terminal(term: &Terminal) -> (usize, usize) {
     } else {
         (term.cursor_abs_line(), term.cursor_col)
     }
+}
+
+/// Inclusive absolute line ranges for OSC 133 command blocks in the requested
+/// scope. Overlapping/adjacent ranges are merged so line filtering is a simple
+/// forward scan.
+fn command_scope_ranges(
+    term: &Terminal,
+    scope: SearchScope,
+    line_count: usize,
+) -> Vec<(usize, usize)> {
+    if line_count == 0 {
+        return Vec::new();
+    }
+    let last_line = line_count - 1;
+    let blocks = &term.command_blocks;
+    let mut ranges = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        let implicit_end = blocks
+            .get(idx + 1)
+            .map(|b| b.prompt_line.saturating_sub(1))
+            .unwrap_or(last_line);
+        let block_end = block.end_line.unwrap_or(implicit_end).min(implicit_end);
+        match scope {
+            SearchScope::All => {}
+            SearchScope::Output => {
+                if let Some(start) = block.output_line {
+                    let start = start.min(block_end);
+                    if start <= block_end {
+                        ranges.push((start, block_end));
+                    }
+                }
+            }
+            SearchScope::Command => {
+                let start = block.prompt_line.min(block_end);
+                let end = block
+                    .output_line
+                    .map(|out| out.saturating_sub(1).max(start))
+                    .unwrap_or(block_end)
+                    .min(block_end);
+                if start <= end {
+                    ranges.push((start, end));
+                }
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 /// Find the cell span of the word under `col` (used by double-click).
@@ -528,6 +675,60 @@ mod tests {
         assert_eq!(s.matches.len(), 1);
         assert_eq!(s.matches[0].line, t.screen_start());
         assert_eq!(s.matches[0].start_col, 4);
+    }
+
+    #[test]
+    fn regex_case_whole_word_and_errors() {
+        let (t, _p) = term_with("Foo foo food foo_bar\r\nfoo1", 40, 4);
+        let mut s = SearchState::new();
+        s.open(&t);
+        s.regex = true;
+        s.insert_str(r"foo\w*");
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 5);
+        s.clear_query();
+        s.regex = false;
+        s.whole_word = true;
+        s.insert_str("foo");
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 2);
+        assert_eq!((s.matches[0].line, s.matches[0].start_col), (0, 0));
+        assert_eq!((s.matches[1].line, s.matches[1].start_col), (0, 4));
+        s.case_sensitive = true;
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 1);
+        assert_eq!((s.matches[0].line, s.matches[0].start_col), (0, 4));
+        s.whole_word = false;
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 4);
+        s.regex = true;
+        s.query = "(".into();
+        s.recompute(&t, true);
+        assert!(s.regex_error);
+        assert!(s.matches.is_empty());
+        assert_eq!(s.status_text(), "正则错误");
+    }
+
+    #[test]
+    fn osc133_scope_filters_output_and_commands() {
+        let (t, _p) = term_with(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo needle\r\n\x1b]133;C\x07needle out\r\nother needle\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+            40,
+            6,
+        );
+        let mut s = SearchState::new();
+        s.open(&t);
+        s.insert_str("needle");
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 3);
+        s.scope = SearchScope::Output;
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 2);
+        assert!(s.matches.iter().all(|m| m.line == 1 || m.line == 2));
+        s.scope = SearchScope::Command;
+        s.recompute(&t, true);
+        assert_eq!(s.matches.len(), 1);
+        assert_eq!(s.matches[0].line, 0);
     }
 
     #[test]

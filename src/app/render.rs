@@ -2145,8 +2145,8 @@ fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: I
     let vp_w = st.term.cols as f32 * cw;
     let scale = (cw / 8.0).clamp(0.7, 2.4);
     let margin = 10.0 * scale;
-    let bar_w = (cw * 38.0 + 14.0 * scale)
-        .max(300.0 * scale)
+    let bar_w = (cw * 50.0 + 18.0 * scale)
+        .max(420.0 * scale)
         .min((vp_w - 2.0 * margin).max(180.0));
     let bar_h = (ch + 14.0 * scale).max(34.0 * scale);
     let bx = pad_x + vp_w - bar_w - margin;
@@ -2230,13 +2230,66 @@ fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: I
         );
     }
 
+    // Filter/mode toggles: regex, case sensitivity, whole word, OSC 133 scope.
+    let toggle_h = (ch + 5.0 * scale).max(22.0 * scale);
+    let toggle_y = by + (bar_h - toggle_h) * 0.5;
+    let toggles: [(SearchHover, &str, bool); 4] = [
+        (SearchHover::Regex, ".*", st.search.regex),
+        (SearchHover::Case, "Aa", st.search.case_sensitive),
+        (SearchHover::WholeWord, "W", st.search.whole_word),
+        (SearchHover::Scope, st.search.scope.label(), true),
+    ];
+    let mut toggle_x = bx + 13.0 * scale;
+    for (kind, label, active) in toggles {
+        let tw = ui_text_width(&st.font, label) + 9.0 * scale;
+        let rect = [toggle_x, toggle_y, tw, toggle_h];
+        match kind {
+            SearchHover::Regex => st.search_hits.regex = rect,
+            SearchHover::Case => st.search_hits.case = rect,
+            SearchHover::WholeWord => st.search_hits.whole_word = rect,
+            _ => st.search_hits.scope = rect,
+        }
+        let hovered = st.search_hover == kind && alpha > 0.05;
+        if active || hovered {
+            let bg_alpha = if active { 0.30 } else { 0.20 };
+            frame.ui_fg.push(UiInstance::rounded(
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                6.0 * scale,
+                lin_rgba(theme.accent, bg_alpha * alpha),
+            ));
+        }
+        let color = if active {
+            lin_rgba(theme.accent, 0.98 * alpha)
+        } else if hovered {
+            lin_rgba(theme.foreground, 0.95 * alpha)
+        } else {
+            lin_rgba(theme.muted, 0.88 * alpha)
+        };
+        st.renderer.push_ui_text(
+            &mut st.font,
+            &mut frame.glyphs_ui,
+            rect[0] + 4.5 * scale,
+            text_mid_y,
+            label,
+            color,
+            false,
+            false,
+        );
+        toggle_x += tw + 3.0 * scale;
+    }
+
     // Result counter.
     let status = st.search.status_text();
     let status_w = ui_text_width(&st.font, &status);
     let status_right = prev_x - 8.0 * scale;
     let status_x = status_right - status_w;
     if !status.is_empty() {
-        let color = if st.search.matches.is_empty() {
+        let color = if st.search.regex_error {
+            lin_rgba(theme.match_bg, 0.95 * alpha)
+        } else if st.search.matches.is_empty() {
             lin_rgba(theme.muted, 0.9 * alpha)
         } else {
             lin_rgba(theme.accent, 0.95 * alpha)
@@ -2254,7 +2307,7 @@ fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: I
     }
 
     // Query field.
-    let field_x = bx + 13.0 * scale;
+    let field_x = toggle_x + 4.0 * scale;
     let field_right = if status.is_empty() {
         prev_x - 8.0 * scale
     } else {
@@ -2264,7 +2317,11 @@ fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: I
 
     let has_text = !st.search.query.is_empty() || !st.search.preedit.is_empty();
     if !has_text {
-        let ph = "查找…";
+        let ph = if st.search.regex {
+            "正则查找…"
+        } else {
+            "查找…"
+        };
         st.renderer.push_ui_text(
             &mut st.font,
             &mut frame.glyphs_ui,

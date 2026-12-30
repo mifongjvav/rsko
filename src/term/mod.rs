@@ -170,6 +170,17 @@ impl Default for Modes {
     }
 }
 
+/// One shell command block announced via OSC 133 (`A` prompt start, `B`
+/// command input start, `C` output start, `D` command finished). All line
+/// indices are absolute (from the top of scrollback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandBlock {
+    pub prompt_line: usize,
+    pub command_line: Option<usize>,
+    pub output_line: Option<usize>,
+    pub end_line: Option<usize>,
+}
+
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
@@ -211,6 +222,8 @@ pub struct Terminal {
     /// Absolute line indices (from top of scrollback) where shells announced a
     /// prompt via OSC 133;A.
     pub prompt_marks: Vec<usize>,
+    /// Command blocks collected from OSC 133 A/B/C/D markers.
+    pub command_blocks: Vec<CommandBlock>,
     /// Bumped whenever existing absolute line indices may change (resize,
     /// scrollback clear, alt-screen switch, reset). Selections/searches use it
     /// to know when to invalidate.
@@ -291,6 +304,7 @@ impl Terminal {
             clipboard_queries: Vec::new(),
             display_offset: 0,
             prompt_marks: Vec::new(),
+            command_blocks: Vec::new(),
             buffer_epoch: 0,
             join_next: false,
             last_char: None,
@@ -957,6 +971,7 @@ impl Terminal {
         self.history.shrink_to_fit();
         self.display_offset = 0;
         self.prompt_marks.clear();
+        self.command_blocks.clear();
         self.images.clear();
         self.shaders.clear();
         self.buffer_epoch = self.buffer_epoch.wrapping_add(1);
@@ -1294,6 +1309,7 @@ impl Terminal {
             }
             self.tabs.truncate(new_cols);
             self.prompt_marks.clear();
+            self.command_blocks.clear();
         } else {
             // Rows-only resize. Ignore empty padding rows below the cursor,
             // then (if the remaining content still doesn't fit) push the
@@ -1546,6 +1562,73 @@ impl Terminal {
         let abs = self.history.len() + self.cursor_row;
         if self.prompt_marks.last() != Some(&abs) {
             self.prompt_marks.push(abs);
+        }
+        if self
+            .command_blocks
+            .last()
+            .is_none_or(|b| b.prompt_line != abs)
+        {
+            self.command_blocks.push(CommandBlock {
+                prompt_line: abs,
+                command_line: None,
+                output_line: None,
+                end_line: None,
+            });
+        }
+    }
+
+    /// Record an OSC 133;B command input start.
+    pub fn mark_command_line(&mut self) {
+        if self.alt_active {
+            return;
+        }
+        let abs = self.history.len() + self.cursor_row;
+        match self.command_blocks.last_mut() {
+            Some(block) => {
+                if block.command_line.is_none() {
+                    block.command_line = Some(abs);
+                }
+            }
+            None => self.command_blocks.push(CommandBlock {
+                prompt_line: abs,
+                command_line: Some(abs),
+                output_line: None,
+                end_line: None,
+            }),
+        }
+    }
+
+    /// Record an OSC 133;C command output start.
+    pub fn mark_command_output(&mut self) {
+        if self.alt_active {
+            return;
+        }
+        let abs = self.history.len() + self.cursor_row;
+        match self.command_blocks.last_mut() {
+            Some(block) => {
+                if block.output_line.is_none() {
+                    block.output_line = Some(abs);
+                }
+            }
+            None => self.command_blocks.push(CommandBlock {
+                prompt_line: abs,
+                command_line: None,
+                output_line: Some(abs),
+                end_line: None,
+            }),
+        }
+    }
+
+    /// Record an OSC 133;D command finished marker.
+    pub fn mark_command_end(&mut self) {
+        if self.alt_active {
+            return;
+        }
+        let abs = self.history.len() + self.cursor_row;
+        if let Some(block) = self.command_blocks.last_mut() {
+            if block.end_line.is_none() {
+                block.end_line = Some(abs);
+            }
         }
     }
 

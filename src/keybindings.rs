@@ -102,6 +102,8 @@ pub enum KeyAction {
     ScrollBottom,
     PromptPrev,
     PromptNext,
+    CommandPrev,
+    CommandNext,
     NewTab,
     CloseTab,
 }
@@ -130,6 +132,8 @@ impl KeyAction {
             Self::ScrollBottom => "scroll_bottom",
             Self::PromptPrev => "prompt_prev",
             Self::PromptNext => "prompt_next",
+            Self::CommandPrev => "command_prev",
+            Self::CommandNext => "command_next",
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
         }
@@ -155,6 +159,8 @@ pub struct KeybindingsConfig {
     pub scroll_bottom: KeyList,
     pub prompt_prev: KeyList,
     pub prompt_next: KeyList,
+    pub command_prev: KeyList,
+    pub command_next: KeyList,
     pub new_tab: KeyList,
     pub close_tab: KeyList,
 }
@@ -178,6 +184,8 @@ impl Default for KeybindingsConfig {
             scroll_bottom: list(&["Ctrl+Shift+End"]),
             prompt_prev: list(&["Ctrl+Shift+Up"]),
             prompt_next: list(&["Ctrl+Shift+Down"]),
+            command_prev: list(&["Ctrl+Shift+PageUp"]),
+            command_next: list(&["Ctrl+Shift+PageDown"]),
             new_tab: KeyList::default(),
             close_tab: KeyList::default(),
         }
@@ -185,7 +193,7 @@ impl Default for KeybindingsConfig {
 }
 
 impl KeybindingsConfig {
-    pub fn bindings(&self) -> [(KeyAction, &KeyList); 16] {
+    pub fn bindings(&self) -> [(KeyAction, &KeyList); 18] {
         [
             (KeyAction::Overview, &self.overview),
             (KeyAction::Copy, &self.copy),
@@ -201,6 +209,8 @@ impl KeybindingsConfig {
             (KeyAction::ScrollBottom, &self.scroll_bottom),
             (KeyAction::PromptPrev, &self.prompt_prev),
             (KeyAction::PromptNext, &self.prompt_next),
+            (KeyAction::CommandPrev, &self.command_prev),
+            (KeyAction::CommandNext, &self.command_next),
             (KeyAction::NewTab, &self.new_tab),
             (KeyAction::CloseTab, &self.close_tab),
         ]

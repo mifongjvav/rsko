@@ -583,11 +583,13 @@ impl Terminal {
             110 => self.theme.foreground = self.base_theme.foreground,
             111 => self.theme.background = self.base_theme.background,
             112 => self.theme.cursor = self.base_theme.cursor,
-            133 => {
-                if params.len() > 1 && params[1].first() == Some(&b'A') {
-                    self.mark_prompt();
-                }
-            }
+            133 => match params.get(1).and_then(|p| p.first()).copied() {
+                Some(b'A') => self.mark_prompt(),
+                Some(b'B') => self.mark_command_line(),
+                Some(b'C') => self.mark_command_output(),
+                Some(b'D') => self.mark_command_end(),
+                _ => {}
+            },
             _ => {}
         }
     }

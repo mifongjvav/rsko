@@ -1872,6 +1872,7 @@ dependencies = [
  "png",
  "pollster",
  "portable-pty",
+ "regex",
  "rustybuzz",
  "serde",
  "serde_json",

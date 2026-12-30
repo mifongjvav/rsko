@@ -348,18 +348,26 @@ fn osc_title_link_clipboard_and_colors() {
 }
 
 #[test]
-fn osc133_prompt_marks() {
+fn osc133_prompt_marks_and_command_blocks() {
     let (mut t, mut p) = new_term(20, 4);
     feed_str(
         &mut t,
         &mut p,
-        "\x1b]133;A\x07$ ls\r\nfile\r\n\x1b]133;A\x07$ ",
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07file\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
     );
     assert_eq!(t.prompt_marks, vec![0, 2]);
+    assert_eq!(t.command_blocks.len(), 2);
+    assert_eq!(t.command_blocks[0].prompt_line, 0);
+    assert_eq!(t.command_blocks[0].command_line, Some(0));
+    assert_eq!(t.command_blocks[0].output_line, Some(1));
+    assert_eq!(t.command_blocks[0].end_line, Some(2));
+    assert_eq!(t.command_blocks[1].prompt_line, 2);
+    assert_eq!(t.command_blocks[1].output_line, None);
     // Scrolling into history keeps the absolute marks valid.
     feed_str(&mut t, &mut p, "\r\na\r\nb\r\nc");
     assert_eq!(t.history.len(), 2);
     assert_eq!(t.prompt_marks, vec![0, 2]);
+    assert_eq!(t.command_blocks.len(), 2);
 }
 
 #[test]

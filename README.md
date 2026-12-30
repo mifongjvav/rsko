@@ -45,7 +45,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
   - Kitty 键盘协议：`CSI > flags u` 压栈、`CSI < n u` 出栈、`CSI = flags ; mode u` 增强、`CSI ? u` 查询；支持消歧、事件上报、备用键值、全键上报、文本上报与序列号；
   - 鼠标上报：X10 / 1000 / 1002 / 1003，编码支持 SGR (1006)、UTF-8 (1005)、urxvt (1015)、X10；备用屏滚轮在没有鼠标上报时会转换为方向键，方便 `less`/`man` 滚动；
   - 括号粘贴（2004）、焦点上报（1004）、同步输出（2026，真正延迟合帧，收到关闭序列或 150ms 安全超时后统一刷新）、修改其他键状态（2048）等；
-  - OSC：标题（0/2）、调色板（4/104）、当前目录（7）、超链接（8）、默认前景/背景/光标颜色与查询（10/11/12/110/111/112）、剪贴板（52，受 `behavior.osc52` 控制）、OSC 133 提示符标记（用于 `Ctrl+Shift+↑/↓` 在提示符间跳转）；
+  - OSC：标题（0/2）、调色板（4/104）、当前目录（7）、超链接（8）、默认前景/背景/光标颜色与查询（10/11/12/110/111/112）、剪贴板（52，受 `behavior.osc52` 控制）、OSC 133 提示符与命令块标记（A/B/C/D，用于查找范围筛选、`Ctrl+Shift+↑/↓` 提示符跳转及 `Ctrl+Shift+PageUp/PageDown` 命令块跳转）；
   - 查询响应：DA1/DA2/DA3、DSR、DECRQM、DECRQSS（SGR / 光标样式 / 滚动区域）、XTWINOPS 14/18/21；
   - DECSCUSR 光标样式（块/下划线/竖线，闪烁或常亮）。
 - **光标与选区**：
@@ -84,10 +84,11 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 
 - **查找栏**（`Ctrl+Shift+F` 或右键菜单“查找…”）：
   - 增量查找整个回滚历史 + 当前屏（备用屏时只查当前备用屏）；
-  - 所有匹配高亮为黄色，当前匹配高亮为强调蓝，右上角显示 `当前/总数`；
+  - 所有匹配高亮为黄色，当前匹配高亮为强调蓝，右上角显示 `当前/总数`；非法正则显示 `正则错误`；
+  - 搜索栏内按钮（也可用键盘切换）：`.*` 正则（Rust regex 语法，`Alt+R`）、`Aa` 区分大小写（`Alt+C`）、`W` 整词匹配（`Alt+W`）、`全部/输出/命令` 范围筛选（`Alt+F` 循环）；按 **OSC 133 A/B/C/D** 命令块范围筛选时，`输出` 只查命令输出（C–D），`命令` 只查提示符/命令行（A–C）；没有 OSC 133 标记时范围筛选为空；
   - `Enter` / `↓` / `Tab` 下一个，`Shift+Enter` / `↑` / `Shift+Tab` 上一个，**自动平滑滚动**到匹配位置；没有匹配时显示 `0/0`；
   - 支持正常文本编辑按键：`←/→`、`Home/End`、`Ctrl+A/E`、`Backspace/Delete`、`Ctrl+W`、`Ctrl+U`，以及 IME 组合输入；
-  - `Esc` 或点击栏外关闭；右上角 `↑` `↓` `×` 按钮可点击并带悬停高亮。
+  - `Esc` 或点击栏外关闭；右上角 `↑` `↓` `×` 与筛选按钮均可点击并带悬停高亮。
 - **右键菜单**（右键或 `Shift+F10` / 菜单键）：
   - 复制（有选区时可用）、粘贴、全选、查找…、清除回滚历史；
   - 支持鼠标悬停点击与键盘 `↑/↓/Enter/Esc` 导航；带圆角、描边、阴影与淡入动画。
@@ -149,7 +150,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_fade_exclude_apps`（这些前台程序内禁用文本淡入，按进程名不区分大小写匹配，默认 `["cava"]`，空列表关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率：15–240 的数字或 `"display"` 跟随当前显示器刷新率，默认 60） |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
 | `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
-| `[keybindings]` | `style`（快捷键风格：`linux` 默认 / `windows`）、所有应用级快捷键（`overview`、`copy`、`paste`、`select_all`、`find`、`menu`、`prev_tab`、`next_tab`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`prompt_prev`、`prompt_next`、`new_tab`、`close_tab`）；每个动作可写单个按键字符串或字符串数组，`""`/`[]` 禁用；重复绑定或非法键名会报错 |
+| `[keybindings]` | `style`（快捷键风格：`linux` 默认 / `windows`）、所有应用级快捷键（`overview`、`copy`、`paste`、`select_all`、`find`、`menu`、`prev_tab`、`next_tab`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`prompt_prev`、`prompt_next`、`command_prev`、`command_next`、`new_tab`、`close_tab`）；每个动作可写单个按键字符串或字符串数组，`""`/`[]` 禁用；重复绑定或非法键名会报错 |
 
 保存配置文件后约 0.4 秒内自动热重载，无需重启：颜色主题、字体/字号/行高、内边距、光标样式与闪烁、滚动与各项动画、查找栏/菜单、VFX、透明度（仅窗口本来就是透明模式时）等即时生效；TOML 解析或校验失败时保留旧配置并在日志里报错，不会崩溃。`shell` 配置（启动的命令/shell）不会影响已运行的进程，需重启 rsko 生效；不透明启动的窗口无法在运行中切换为透明。
 
@@ -275,6 +276,7 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
 | `Shift+PageUp` / `Shift+PageDown`（可改） | 向上/向下翻一页历史 |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End`（可改） | 跳到历史最顶端 / 回到实时底部 |
 | `Ctrl+Shift+↑` / `Ctrl+Shift+↓`（可改） | 跳到上一个 / 下一个 OSC 133 提示符标记 |
+| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown`（可改） | 跳到上一个 / 下一个 OSC 133 命令块（优先命令输出起点 C，无命令块标记时回退到提示符） |
 
 ---
 
@@ -402,7 +404,7 @@ cargo test
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 115 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 120 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、字形图集分配边界与 `Frame` 复用清理、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 117 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 122 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、OSC 133 命令块解析、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中/正则/大小写/整词/命令块范围筛选、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、字形图集分配边界与 `Frame` 复用清理、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 
@@ -497,9 +499,9 @@ niri 会热重载配置，无需重启 rsko；`xray false` 表示模糊窗口后
 - “清除回滚历史”后无法恢复；`Ctrl+Shift+A` 只选当前可见屏，不会把数万行历史全部复制进剪贴板。
 - 光标拖尾在极慢的软件渲染或低帧率环境下会显得更“拖沓”（时间步长有 0.1 秒上限）。
 - 光标在备用屏内不播放拖尾/滚动，因为备用屏没有回滚历史；滚轮会转换成方向键交给程序处理。
-- `OSC 133` 提示符跳转需要 shell 或程序自己发出该标记；rsko 不自动注入 shell 钩子。
+- `OSC 133` 提示符/命令块跳转和范围筛选需要 shell 或程序自己发出 A/B/C/D 标记；rsko 不自动注入 shell 钩子。
 - 极少数冷门 DEC/ANSI 扩展未实现：方框/圆圈（SGR 51/52）、字体选择（SGR 10–19）、比例间距（SGR 26）、双宽/双高行、DEC 矩形区域操作、选择性擦除、DRCS，以及独立的 modifyOtherKeys 2048 按键编码路径。
-- 查找为逐行匹配，不支持跨行正则；不区分大小写（按 Unicode 小写展开）。
+- 查找为逐行匹配，不支持跨行正则；默认不区分大小写（可切换 `Aa`），正则使用 Rust `regex` 语法；命令块范围筛选与跳转依赖 OSC 133 标记。
 - 依赖 `wl-copy` / `wl-paste` 访问剪贴板；若系统只有 X11 工具则回退 `xclip`/`xsel`。
 
 ## 许可证
