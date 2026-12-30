@@ -4,7 +4,7 @@
 
 # rsko
 
-> **rs**（Rust）+ 猫（Ne**ko**）—— 一个以 Wayland 为主、并实验性支持 Windows 的现代 GPU 终端模拟器。
+> **rs**（Rust）+ 猫（Ne**ko**）—— 一个以 Wayland 为主、并实验性支持 Windows 与浏览器（WebGPU / wasm32）的现代 GPU 终端模拟器。
 
 rsko 用 Rust 从零实现，目标是把三件事同时做好：
 
@@ -20,7 +20,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 
 ### 渲染与字体
 
-- **GPU 渲染**：`wgpu`（Linux/BSD 用 Vulkan，回退 OpenGL ES；Windows 优先 Direct3D 12，回退 Vulkan / OpenGL），场景渲染在线性光 `Rgba16Float` HDR 目标里，所有混合在线性光下完成（和 Kitty / Neovide 一样），最后统一做 sRGB 编码输出。这样文字边缘更干净，发光与渐变不会出现 sRGB 空间混合的灰边。启动时按顺序逐个探测后端、只初始化实际使用的那个（Linux 先 Vulkan 后 GLES，Windows 先 DX12 后 Vulkan/GL），避免同时拉起 GL/Mesa 共享库；Vulkan 使用低内存分配策略（8 MiB 子分配块，替代默认 128 MiB 块），显著降低常驻内存。
+- **GPU 渲染**：`wgpu`（Linux/BSD 用 Vulkan，回退 OpenGL ES；Windows 优先 Direct3D 12，回退 Vulkan / OpenGL；浏览器版使用 WebGPU），场景渲染在线性光 `Rgba16Float` HDR 目标里，所有混合在线性光下完成（和 Kitty / Neovide 一样），最后统一做 sRGB 编码输出。这样文字边缘更干净，发光与渐变不会出现 sRGB 空间混合的灰边。启动时按顺序逐个探测后端、只初始化实际使用的那个（Linux 先 Vulkan 后 GLES，Windows 先 DX12 后 Vulkan/GL），避免同时拉起 GL/Mesa 共享库；Vulkan 使用低内存分配策略（8 MiB 子分配块，替代默认 128 MiB 块），显著降低常驻内存。
 - **FreeType 清晰字体**：
   - 默认使用 `light` 微调（slight hinting），并可通过 `font.hinting = "none" | "slight" | "normal"` 调整；
   - 真实 Bold / Italic 字体优先，缺失时自动合成粗体与斜体；
@@ -356,6 +356,35 @@ cargo build --release
 
 - **.desktop**：`assets/rsko.desktop` 供发行版/Release 打包；运行时自动安装的 `~/.local/share/applications/rsko.desktop` 与图标由 `src/desktop.rs` 管理，可用 `desktop-file-validate assets/rsko.desktop` 校验。Release 压缩包对应路径为 `share/applications/rsko.desktop`、`share/icons/hicolor/...`、`share/man/man1/rsko{,-cli}.1`、`share/bash-completion/completions/rsko{,-cli}`、`share/zsh/site-functions/_rsko{,-cli}` 和 `share/fish/vendor_completions.d/rsko{,-cli}.fish`。
 
+### 浏览器（WebGPU / wasm32，实验性）
+
+整机浏览器版把同一套 `App` / `Renderer` / `Terminal` 逻辑编译为 `wasm32-unknown-unknown`，通过 winit web 与 wgpu WebGPU 在浏览器中运行完整终端 UI（标签页、概览、查找、右键菜单、选区、链接等）。
+
+- 浏览器需支持 WebGPU（新版 Chrome / Chromium / Edge；Firefox 需启用 WebGPU），并通过 HTTP(S) 访问（ES module / wasm 不能从 `file://` 加载；剪贴板 API 需要 `localhost` 或 HTTPS）。
+- 需要安装 wasm target 与 wasm-bindgen CLI（版本与 `Cargo.lock` 里的 `wasm-bindgen` 一致）：
+
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  cargo install wasm-bindgen-cli --version 0.2.131 --locked
+  ./web/build.sh
+  ```
+
+  `web/build.sh` 会生成 `web/rsko.js` 与 `web/rsko_bg.wasm`（构建产物不入库，已加入 `.gitignore`）。
+
+- 运行与后端：
+
+  ```bash
+  python3 web/serve.py 8080
+  ```
+
+  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本机 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`）。打开：
+
+  - `http://localhost:8080/?pty=/ws`：连接本机真实 shell（也可用 `?pty=ws://host:port/path`，或在 JS 启动前设置 `globalThis.rskoPtyUrl` 连接任意 raw-bytes WebSocket PTY；二进制帧为原始终端字节）。
+  - `http://localhost:8080/`：没有后端时使用内置演示 shell（`help` 查看命令，支持行编辑、历史、`echo`/`cd`/`clear` 等）。
+
+- 字体通过浏览器 Canvas 2D 测量和栅格化：直接使用浏览器可用字体及 CSS 回退链（不嵌入 TTF/FreeType），CJK 与 Emoji 走系统/浏览器字体回退；Nerd Font 图标是否显示取决于访问者系统。剪贴板复制通过 `navigator.clipboard.writeText`，粘贴支持 `Ctrl+Shift+V` / 浏览器习惯的 `Ctrl+V`（`readText`）以及页面 `paste` 事件。
+- 限制：原生动态库扩展、Client/Server 模式、跨窗口标签页传递和配置文件热重载在浏览器中不可用（使用内置默认配置）；`glslangValidator` 不可用，终端内自定义 GLSL shader 回退到 naga 的 GLSL 前端；IME 组合输入与浏览器保留快捷键（如 `Ctrl+W`/`Ctrl+T`）受限。
+
 ### Windows（实验性）
 
 Windows 构建已接入：winit + wgpu DX12、portable-pty ConPTY、原生 Win32 剪贴板、系统字体扫描与 PowerShell/cmd 默认 shell。
@@ -418,7 +447,7 @@ rsko --server [--config <FILE>] [--socket <PATH>]
 ### 测试
 
 ```bash
-cargo test
+cargo test --locked
 ```
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
@@ -431,8 +460,12 @@ cargo test
 
 ```text
 src/
-  main.rs          CLI、日志、事件循环启动
+  main.rs          CLI、日志、事件循环启动；wasm 入口（#[wasm_bindgen(start)]）
   bin/rsko-cli/    rsko-cli 辅助工具（Sixel 图片、GLSL shader DCS、ANSI 测试、WM 开关）
+  font_wasm.rs     wasm 字体后端（Canvas 2D 度量/栅格化 + 浏览器字体回退）
+  pty_wasm.rs      wasm 终端后端（内置演示 shell / WebSocket raw-bytes PTY + resize 控制帧）
+  extensions_wasm.rs  wasm 扩展空实现
+  web/             浏览器加载页（index.html）、wasm 构建脚本（build.sh）与本地 PTY 桥（serve.py）
   config.rs        TOML 配置结构、默认值、校验与首次生成
   keybindings.rs   快捷键解析/匹配与 Linux/Windows 风格配置
   theme.rs         One Half Dark、颜色打包（RGB/调色板/默认色）、sRGB ↔ 线性光
@@ -523,6 +556,7 @@ niri 会热重载配置，无需重启 rsko；`xray false` 表示模糊窗口后
 - 极少数冷门 DEC/ANSI 扩展未实现：方框/圆圈（SGR 51/52）、字体选择（SGR 10–19）、比例间距（SGR 26）、双宽/双高行、DEC 矩形区域操作、选择性擦除、DRCS，以及独立的 modifyOtherKeys 2048 按键编码路径。
 - 查找为逐行匹配，不支持跨行正则；默认不区分大小写（可切换 `Aa`），正则使用 Rust `regex` 语法；命令块范围筛选与跳转依赖 OSC 133 标记。
 - 依赖 `wl-copy` / `wl-paste` 访问剪贴板；若系统只有 X11 工具则回退 `xclip`/`xsel`。
+- 浏览器（wasm32/WebGPU）版为实验性整机移植：无原生扩展、Client/Server、跨窗口标签拖拽与配置热重载；字体使用浏览器 Canvas 2D（不是 FreeType，无连字 shaping 与字形 hinting 定制）；不带后端的演示 shell 只有少量内置命令，真实终端需经 `web/serve.py` 或兼容的 WebSocket PTY 桥；IME 组合输入与部分浏览器保留快捷键受限。
 
 ## 许可证
 

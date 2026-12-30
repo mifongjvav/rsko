@@ -13,15 +13,34 @@ mod vfx;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
+
+#[inline]
+pub(super) fn instant_ago(dur: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(dur).unwrap_or(now)
+}
+
+#[inline]
+pub(super) fn instant_sub(now: Instant, dur: Duration) -> Instant {
+    now.checked_sub(dur).unwrap_or(now)
+}
+
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
@@ -30,11 +49,14 @@ use winit::keyboard::ModifiersState;
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{CursorIcon, Icon as WinitIcon, Theme as WinitTheme, Window};
+use winit::window::{CursorIcon, Window};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::window::{Icon as WinitIcon, Theme as WinitTheme};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::config::WindowBackdrop;
 use crate::config::{
     Config, CursorBlinkStyle, CursorShapeConfig, FrameRate, LinkClickMode, OverviewStyle,
-    WindowBackdrop,
 };
 use crate::font::FontEngine;
 use crate::keybindings::{KeybindingsConfig, ShortcutStyle};
@@ -786,6 +808,12 @@ pub struct App {
     pub drop_seq: u64,
     #[cfg(unix)]
     pub last_drop_scan: Instant,
+    #[cfg(target_arch = "wasm32")]
+    pub web_init_result: Option<Rc<RefCell<Option<Result<Renderer, String>>>>>,
+    /// winit-web emits KeyboardInput before ModifiersChanged for the same DOM
+    /// event, so key events are briefly buffered until modifiers catch up.
+    #[cfg(target_arch = "wasm32")]
+    pub pending_wasm_keys: std::collections::VecDeque<winit::event::KeyEvent>,
 }
 
 impl App {
@@ -820,7 +848,7 @@ impl App {
             custom_titlebar: false,
             last_titlebar_click: None,
             quit_requested: false,
-            last_preview_update: Instant::now() - Duration::from_secs(10),
+            last_preview_update: instant_ago(Duration::from_secs(10)),
             preview_cursor: 0,
             preview_dirty: HashSet::new(),
             taa_frames_left: 0,
@@ -845,7 +873,11 @@ impl App {
             #[cfg(unix)]
             drop_seq: 0,
             #[cfg(unix)]
-            last_drop_scan: Instant::now() - Duration::from_secs(5),
+            last_drop_scan: instant_ago(Duration::from_secs(5)),
+            #[cfg(target_arch = "wasm32")]
+            web_init_result: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_wasm_keys: std::collections::VecDeque::new(),
         }
     }
 
@@ -896,7 +928,7 @@ impl App {
             pty,
             scroll: ScrollAnim::default(),
             scrollbar_alpha: 0.0,
-            last_scroll_activity: now - Duration::from_secs(5),
+            last_scroll_activity: instant_sub(now, Duration::from_secs(5)),
             cursor: CursorAnim::new(),
             vfx: VfxSystem::new(),
             text_fade: TextFade::new(),
@@ -1101,7 +1133,7 @@ impl App {
         if self.inactive_resize_queue.is_empty() {
             self.inactive_resize_due = None;
             // Force stale previews to re-render incrementally at the new size.
-            self.last_preview_update = now - Duration::from_secs(5);
+            self.last_preview_update = instant_sub(now, Duration::from_secs(5));
             self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
             self.preview_dirty.extend(self.tabs.iter().copied());
             if let Some(w) = &self.window {
@@ -1349,7 +1381,7 @@ impl App {
             pty,
             scroll: ScrollAnim::default(),
             scrollbar_alpha: 0.0,
-            last_scroll_activity: now - Duration::from_secs(5),
+            last_scroll_activity: instant_sub(now, Duration::from_secs(5)),
             cursor: CursorAnim::new(),
             vfx: VfxSystem::new(),
             text_fade: TextFade::new(),
@@ -1399,21 +1431,29 @@ impl App {
     /// parse/validation the new settings are applied live; on failure the old
     /// config stays active and the error is logged once per edit.
     fn reload_config_if_changed(&mut self, now: Instant) {
-        let path = self.config_path.clone();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        if text == self.config_text {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = now;
             return;
         }
-        self.config_text = text.clone();
-        match Config::parse_text(&text) {
-            Ok(cfg) => match Theme::from_config(&cfg.colors) {
-                Ok(_) => self.apply_config(cfg, now),
-                Err(e) => log::error!("config reload rejected (colors): {e:#}"),
-            },
-            Err(e) => log::error!("config reload rejected, keeping previous config: {e:#}"),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.config_path.clone();
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            if text == self.config_text {
+                return;
+            }
+            self.config_text = text.clone();
+            match Config::parse_text(&text) {
+                Ok(cfg) => match Theme::from_config(&cfg.colors) {
+                    Ok(_) => self.apply_config(cfg, now),
+                    Err(e) => log::error!("config reload rejected (colors): {e:#}"),
+                },
+                Err(e) => log::error!("config reload rejected, keeping previous config: {e:#}"),
+            }
         }
     }
 
@@ -1549,13 +1589,46 @@ impl App {
             tab.search_blink_origin = now;
         }
         self.schedule_inactive_resize();
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = instant_ago(Duration::from_secs(5));
         self.preview_dirty.extend(self.tabs.iter().copied());
         self.notify_extensions_config_loaded();
         log::info!("configuration reloaded from {}", self.config_path.display());
     }
 
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        if self.web_init_result.is_some() {
+            return Ok(());
+        }
+        let (window, font, transparent_requested) = self.prepare_init(event_loop)?;
+        self.window = Some(window.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let renderer = Renderer::new(window.clone(), transparent_requested, &self.gpu_power)?;
+            self.finish_init(&window, font, renderer)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.preloaded_font = Some(font);
+            let slot: Rc<RefCell<Option<Result<Renderer, String>>>> = Rc::new(RefCell::new(None));
+            self.web_init_result = Some(slot.clone());
+            let proxy = self.proxy.clone();
+            let power = self.gpu_power.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = Renderer::new_async(window, transparent_requested, &power)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                *slot.borrow_mut() = Some(result);
+                let _ = proxy.send_event(UserEvent::WebInitDone);
+            });
+            Ok(())
+        }
+    }
+
+    fn prepare_init(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(Arc<Window>, FontEngine, bool)> {
         #[cfg(target_os = "linux")]
         match crate::desktop::ensure_desktop_integration() {
             Ok(written) if !written.is_empty() => log::debug!(
@@ -1566,25 +1639,44 @@ impl App {
             Err(e) => log::debug!("desktop integration skipped: {e:#}"),
         }
         let cfg = self.config.clone();
-        let theme = Theme::from_config(&cfg.colors)?;
+        let _ = Theme::from_config(&cfg.colors)?;
+        #[cfg(target_arch = "wasm32")]
+        let transparent_requested = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let transparent_requested = cfg.window.opacity < 1.0
             || cfg.window.backdrop != WindowBackdrop::None
             || cfg!(windows);
-        let window_icon = load_window_icon();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (window_icon, frameless) = (load_window_icon(), frameless_for(&cfg));
         let custom_titlebar = custom_titlebar_for(&cfg);
-        let frameless = frameless_for(&cfg);
         self.custom_titlebar = custom_titlebar;
-        let attrs = Window::default_attributes()
-            .with_title(&cfg.window.title)
+        let attrs = Window::default_attributes().with_title(&cfg.window.title);
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = attrs
             .with_inner_size(LogicalSize::new(1120.0, 720.0))
             .with_min_inner_size(LogicalSize::new(320.0, 200.0))
             .with_theme(Some(WinitTheme::Dark))
             .with_decorations(!frameless)
             .with_window_icon(window_icon.clone());
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_arch = "wasm32")))]
         let attrs = attrs.with_transparent(transparent_requested);
         #[cfg(target_os = "linux")]
         let attrs = attrs.with_name("rsko", "rsko");
+        #[cfg(target_arch = "wasm32")]
+        let attrs = {
+            use wasm_bindgen::JsCast;
+            use winit::platform::web::WindowAttributesExtWebSys;
+            let canvas = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id("rsko-canvas"))
+                .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+            let attrs = attrs.with_prevent_default(true).with_focusable(true);
+            if let Some(canvas) = canvas {
+                attrs.with_canvas(Some(canvas)).with_append(false)
+            } else {
+                attrs.with_append(true)
+            }
+        };
         #[cfg(windows)]
         let attrs = {
             let attrs = attrs.with_class_name("rsko").with_taskbar_icon(window_icon);
@@ -1609,8 +1701,19 @@ impl App {
             }
             None => FontEngine::new(&cfg.font, sf)?,
         };
-        let renderer = Renderer::new(window.clone(), transparent_requested, &self.gpu_power)?;
-        self.window = Some(window.clone());
+        Ok((window, font, transparent_requested))
+    }
+
+    fn finish_init(
+        &mut self,
+        window: &Arc<Window>,
+        font: FontEngine,
+        mut renderer: Renderer,
+    ) -> Result<()> {
+        let cfg = self.config.clone();
+        let theme = Theme::from_config(&cfg.colors)?;
+        let sf = window.scale_factor() as f32;
+        let custom_titlebar = self.custom_titlebar;
         self.init_extensions_early();
         let shell_env = self.shell_env_pairs();
         // Snap padding to whole physical pixels so grid lines, block elements
@@ -1671,14 +1774,16 @@ impl App {
             )?;
             (term, pty)
         };
-        let desired_w = cols0 as f32 * font.cell_w + 2.0 * pad_x;
-        let desired_h = rows0 as f32 * font.cell_h + 2.0 * base_pad_y + titlebar_h;
-        let _ = window.request_inner_size(PhysicalSize::new(
-            desired_w.round().max(320.0) as u32,
-            desired_h.round().max(200.0) as u32,
-        ));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let desired_w = cols0 as f32 * font.cell_w + 2.0 * pad_x;
+            let desired_h = rows0 as f32 * font.cell_h + 2.0 * base_pad_y + titlebar_h;
+            let _ = window.request_inner_size(PhysicalSize::new(
+                desired_w.round().max(320.0) as u32,
+                desired_h.round().max(200.0) as u32,
+            ));
+        }
         let inner = window.inner_size();
-        let mut renderer = renderer;
         renderer.resize(inner.width.max(1), inner.height.max(1));
 
         let now = Instant::now();
@@ -1701,7 +1806,7 @@ impl App {
             scroll_accum: 0.0,
             zoom_accum: 0.0,
             scrollbar_alpha: 0.0,
-            last_scroll_activity: now - Duration::from_secs(5),
+            last_scroll_activity: instant_sub(now, Duration::from_secs(5)),
             cursor: CursorAnim::new(),
             vfx: VfxSystem::new(),
             text_fade: TextFade::new(),
@@ -1736,11 +1841,14 @@ impl App {
             clipboard_cache: String::new(),
             primary_cache: String::new(),
         };
-        let _ = window.set_ime_allowed(true);
-        let _ = window.set_ime_cursor_area(
-            winit::dpi::PhysicalPosition::new(pad_x as i32, pad_y as i32),
-            winit::dpi::PhysicalSize::new(st.font.cell_w as u32, st.font.cell_h as u32),
-        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = window.set_ime_allowed(true);
+            let _ = window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(pad_x as i32, pad_y as i32),
+                winit::dpi::PhysicalSize::new(st.font.cell_w as u32, st.font.cell_h as u32),
+            );
+        }
         st.recompute_layout(inner.width.max(1), inner.height.max(1), &cfg);
         st.refresh_foreground_app();
         st.last_frame = Instant::now();
@@ -1771,6 +1879,7 @@ impl App {
 
         self.state = Some(st);
         self.finish_extensions_startup();
+        window.request_redraw();
         Ok(())
     }
 }
@@ -2141,6 +2250,15 @@ impl State {
 // ApplicationHandler
 // -------------------------------------------------------------------------
 
+impl App {
+    #[cfg(target_arch = "wasm32")]
+    fn flush_pending_wasm_keys(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(event) = self.pending_wasm_keys.pop_front() {
+            self.handle_keyboard(event, event_loop);
+        }
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
@@ -2219,8 +2337,13 @@ impl ApplicationHandler<UserEvent> for App {
                         w.request_redraw();
                     }
                 }
+                #[cfg(target_arch = "wasm32")]
+                self.flush_pending_wasm_keys(event_loop);
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                #[cfg(target_arch = "wasm32")]
+                self.pending_wasm_keys.push_back(event);
+                #[cfg(not(target_arch = "wasm32"))]
                 self.handle_keyboard(event, event_loop);
             }
             WindowEvent::Ime(ime) => {
@@ -2325,10 +2448,49 @@ impl ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::ClipboardPaste(text) => {
+                if !text.is_empty() {
+                    let now = Instant::now();
+                    self.send_paste_text(&text, now);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            UserEvent::WebInitDone => {
+                let Some(slot) = self.web_init_result.take() else {
+                    return;
+                };
+                let result = slot.borrow_mut().take();
+                let Some(window) = self.window.clone() else {
+                    return;
+                };
+                let Some(font) = self.preloaded_font.take() else {
+                    return;
+                };
+                match result {
+                    Some(Ok(renderer)) => {
+                        if let Err(err) = self.finish_init(&window, font, renderer) {
+                            let msg = format!("rsko web init failed: {err:#}");
+                            log::error!("{msg}");
+                            web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&msg));
+                            event_loop.exit();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let msg = format!("rsko web renderer failed: {err}");
+                        log::error!("{msg}");
+                        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&msg));
+                        event_loop.exit();
+                    }
+                    None => {}
+                }
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_arch = "wasm32")]
+        self.flush_pending_wasm_keys(event_loop);
         let now = Instant::now();
         if now >= self.next_config_poll {
             self.next_config_poll = now + Duration::from_millis(400);
@@ -2490,6 +2652,7 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 /// Decode the bundled PNG icon into a winit window/taskbar icon.
+#[cfg(not(target_arch = "wasm32"))]
 fn load_window_icon() -> Option<WinitIcon> {
     const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
     let decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
@@ -2552,6 +2715,12 @@ impl App {
     /// Spawn a fresh rsko process with the same config/cwd/initial command,
     /// then quit this window. The new process picks up freshly installed
     /// extensions from the cache on startup.
+    #[cfg(target_arch = "wasm32")]
+    fn restart_rsko(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn restart_rsko(&mut self) -> bool {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
@@ -2620,7 +2789,7 @@ impl App {
         self.pending_window_size = Some((width, height));
         self.active_resize_due = Some(Instant::now() + ACTIVE_RESIZE_DELAY);
         self.schedule_inactive_resize();
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = instant_ago(Duration::from_secs(5));
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -2634,7 +2803,7 @@ impl App {
         };
         if let Some(st) = self.state.as_mut() {
             st.recompute_layout(width, height, &self.config);
-            self.last_preview_update = now - Duration::from_secs(5);
+            self.last_preview_update = instant_sub(now, Duration::from_secs(5));
             self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
             self.preview_dirty.insert(self.active_tab);
             if let Some(st) = self.state.as_mut() {
@@ -2705,7 +2874,7 @@ impl App {
             self.cancel_pending_active_resize();
         }
         self.schedule_inactive_resize();
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = instant_ago(Duration::from_secs(5));
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
         self.preview_dirty.extend(self.tabs.iter().copied());
     }
@@ -2752,7 +2921,7 @@ impl App {
             self.cancel_pending_active_resize();
         }
         self.schedule_inactive_resize();
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = instant_ago(Duration::from_secs(5));
         self.preview_cursor = self.tab_index(self.active_tab).unwrap_or(0);
         self.preview_dirty.extend(self.tabs.iter().copied());
     }
@@ -2902,23 +3071,33 @@ impl App {
 
     fn open_url_external(&self, url: &str) {
         log::info!("opening link/path {url}");
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = std::process::Command::new("rundll32.exe");
-            c.arg("url.dll,FileProtocolHandler").arg(url);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = std::process::Command::new("xdg-open");
-            c.arg(url);
-            c
-        };
-        let _ = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(window) = web_sys::window() {
+                let _ = window.open_with_url_and_target(url, "_blank");
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = std::process::Command::new("rundll32.exe");
+                c.arg("url.dll,FileProtocolHandler").arg(url);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = std::process::Command::new("xdg-open");
+                c.arg(url);
+                c
+            };
+            let _ = cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 }
 
@@ -2999,7 +3178,8 @@ fn next_paced_deadline(prev: Option<Instant>, now: Instant, interval: Duration) 
 mod tests {
     use super::{frame_interval_for, next_paced_deadline, smooth_output_scroll, zoomed_font_size};
     use crate::config::FrameRate;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use web_time::Instant;
 
     #[test]
     fn font_zoom_steps_and_clamps() {

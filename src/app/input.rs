@@ -5,6 +5,7 @@
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, NamedKey, PhysicalKey};
+#[cfg(not(target_arch = "wasm32"))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::CursorIcon;
 
@@ -373,7 +374,10 @@ impl App {
         };
         let active = kind != EventKind::Release;
         let logical = event.logical_key.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let base_key = event.key_without_modifiers();
+        #[cfg(target_arch = "wasm32")]
+        let base_key = event.logical_key.clone();
         let event_key = normalize_winit_key(&base_key).or_else(|| normalize_winit_key(&logical));
 
         // Modifier-only keys never reach the terminal encoder.
@@ -541,6 +545,20 @@ impl App {
                 }
             }
         }
+        // Browsers expect Ctrl+V to paste; winit-web prevents the DOM keydown
+        // default, so route it to the async clipboard reader here.
+        #[cfg(target_arch = "wasm32")]
+        if active
+            && mods.ctrl
+            && !mods.shift
+            && !mods.alt
+            && !mods.super_key
+            && event_key.as_deref() == Some("v")
+            && self.state.as_ref().is_some_and(|st| !st.search.open)
+        {
+            self.paste_clipboard(false);
+            return;
+        }
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -594,7 +612,18 @@ impl App {
         let text = match &key {
             TermKey::Special(_) => None,
             TermKey::Char(_) => {
-                let mut t = printable_text(event.text.as_deref());
+                // winit-web always puts the printable key in `event.text`,
+                // even for Ctrl/Alt chords. Drop it for single-modifier chords
+                // (keep Ctrl+Alt for AltGr text input).
+                #[cfg(target_arch = "wasm32")]
+                let raw_text = if mods.super_key || (mods.ctrl ^ mods.alt) {
+                    None
+                } else {
+                    event.text.as_deref()
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let raw_text = event.text.as_deref();
+                let mut t = printable_text(raw_text);
                 if t.is_none() && !mods.ctrl && !mods.alt && !mods.super_key {
                     match &logical {
                         WinitKey::Character(s) => t = Some(s.to_string()),

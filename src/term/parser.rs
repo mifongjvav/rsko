@@ -804,7 +804,7 @@ impl Terminal {
                     self.alt_active,
                     self.history.len() + self.cursor_row,
                     self.cursor_col,
-                    std::time::Instant::now(),
+                    web_time::Instant::now(),
                 );
                 log::debug!("custom shader placed: id={id} cols={cols} rows={rows}");
                 self.advance_after_image(rows);

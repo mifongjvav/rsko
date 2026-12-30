@@ -2,3 +2,7 @@ target/
 *.log
 *.exe
 !glslangValidator.exe
+web/rsko.js
+web/rsko.d.ts
+web/rsko_bg.wasm
+web/rsko_bg.wasm.d.ts

@@ -3,7 +3,7 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
-use std::time::Instant;
+use web_time::Instant;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 

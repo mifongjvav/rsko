@@ -880,7 +880,21 @@ pub fn uses_direct_composition() -> bool {
 }
 
 impl Renderer {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
+        window: Arc<Window>,
+        transparent_requested: bool,
+        power_preference: &str,
+    ) -> Result<Self> {
+        pollster::block_on(Self::new_async(
+            window,
+            transparent_requested,
+            power_preference,
+        ))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub async fn new_async(
         window: Arc<Window>,
         transparent_requested: bool,
         power_preference: &str,
@@ -889,14 +903,17 @@ impl Renderer {
         // Vulkan|GL initializes EGL/Mesa (loading libLLVM, gallium, ...) even
         // when Vulkan is used, which costs tens of MiB of resident memory and
         // slows startup. Environment overrides are respected as-is.
-        #[cfg(target_os = "windows")]
+        #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
         let auto_backends = [
             wgpu::Backends::DX12,
             wgpu::Backends::VULKAN,
             wgpu::Backends::GL,
         ];
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
         let auto_backends = [wgpu::Backends::VULKAN, wgpu::Backends::GL];
+        #[cfg(target_arch = "wasm32")]
+        let candidates: Vec<wgpu::Backends> = vec![wgpu::Backends::BROWSER_WEBGPU];
+        #[cfg(not(target_arch = "wasm32"))]
         let candidates: Vec<wgpu::Backends> = match wgpu::Backends::from_env() {
             Some(backends) => vec![backends],
             None => auto_backends.to_vec(),
@@ -938,13 +955,14 @@ impl Renderer {
             };
             'adapter: for p in prefs {
                 for force_fallback in [false, true] {
-                    match pollster::block_on(instance.request_adapter(
-                        &wgpu::RequestAdapterOptions {
+                    match instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
                             power_preference: p,
                             compatible_surface: Some(&surface),
                             force_fallback_adapter: force_fallback,
-                        },
-                    )) {
+                        })
+                        .await
+                    {
                         Ok(adapter) => {
                             log::debug!("wgpu backend {:?}: {adapter:?}", backends);
                             selected = Some((surface, adapter));
@@ -989,16 +1007,18 @@ impl Renderer {
                 required_features |= f;
             }
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rsko device"),
-            required_features,
-            // The Vulkan backend defaults to 128 MiB device-memory suballocation
-            // chunks. A terminal maps only a few MiB of textures/buffers, so
-            // prefer the low-memory allocator (8 MiB chunks) instead.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .context("failed to create wgpu device")?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("rsko device"),
+                required_features,
+                // The Vulkan backend defaults to 128 MiB device-memory suballocation
+                // chunks. A terminal maps only a few MiB of textures/buffers, so
+                // prefer the low-memory allocator (8 MiB chunks) instead.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            })
+            .await
+            .context("failed to create wgpu device")?;
 
         let caps = surface.get_capabilities(&adapter);
         // Prefer an sRGB-less surface: our final blit pass encodes sRGB itself,
@@ -2412,6 +2432,7 @@ impl Renderer {
     }
 
     fn create_gpu_shader(&self, compiled: &CompiledShader) -> Option<GpuShader> {
+        #[cfg(not(target_arch = "wasm32"))]
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
             .device
@@ -2695,10 +2716,13 @@ impl Renderer {
                 multiview: None,
                 cache: None,
             });
-        let err = pollster::block_on(self.device.pop_error_scope());
-        if let Some(err) = err {
-            log::warn!("custom shader pipeline validation failed: {err}");
-            return None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let err = pollster::block_on(self.device.pop_error_scope());
+            if let Some(err) = err {
+                log::warn!("custom shader pipeline validation failed: {err}");
+                return None;
+            }
         }
         Some(GpuShader {
             pipeline,

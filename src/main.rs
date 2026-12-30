@@ -6,9 +6,21 @@ mod app;
 mod config;
 #[cfg(target_os = "linux")]
 mod desktop;
+#[cfg(not(target_arch = "wasm32"))]
 mod extensions;
+#[cfg(target_arch = "wasm32")]
+#[path = "extensions_wasm.rs"]
+mod extensions;
+#[cfg(not(target_arch = "wasm32"))]
+mod font;
+#[cfg(target_arch = "wasm32")]
+#[path = "font_wasm.rs"]
 mod font;
 mod keybindings;
+#[cfg(not(target_arch = "wasm32"))]
+mod pty;
+#[cfg(target_arch = "wasm32")]
+#[path = "pty_wasm.rs"]
 mod pty;
 mod renderer;
 mod search;
@@ -20,8 +32,10 @@ mod term;
 mod theme;
 
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::ExitCode;
 
+#[cfg(not(target_arch = "wasm32"))]
 use clap::Parser;
 use winit::event_loop::{ControlFlow, EventLoop};
 
@@ -29,6 +43,7 @@ use app::{App, LaunchOptions};
 use config::Config;
 use pty::UserEvent;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Parser, Debug)]
 #[command(
     name = "rsko",
@@ -75,6 +90,25 @@ struct Cli {
     import_tab: Option<PathBuf>,
 }
 
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WEB_PROXY: std::cell::RefCell<Option<winit::event_loop::EventLoopProxy<UserEvent>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn send_web_event(event: UserEvent) {
+    WEB_PROXY.with(|slot| {
+        if let Some(proxy) = slot.borrow().as_ref() {
+            let _ = proxy.send_event(event);
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
     #[cfg(windows)]
     if let Some(code) = pty::run_conpty_helper() {
@@ -180,6 +214,56 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+mod web_entry {
+    use super::*;
+    use wasm_bindgen::prelude::*;
+
+    struct ConsoleLogger;
+
+    impl log::Log for ConsoleLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+        fn log(&self, record: &log::Record) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            if record.level() <= log::Level::Warn {
+                web_sys::console::warn_1(&JsValue::from_str(&format!("{}", record.args())));
+            } else {
+                web_sys::console::log_1(&JsValue::from_str(&format!("{}", record.args())));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static LOGGER: ConsoleLogger = ConsoleLogger;
+
+    /// Forward clipboard text from a browser `paste` event into the terminal.
+    #[wasm_bindgen]
+    pub fn rsko_paste_text(text: &str) {
+        send_web_event(UserEvent::ClipboardPaste(text.to_string()));
+    }
+
+    #[wasm_bindgen(start)]
+    pub fn start() {
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+        std::panic::set_hook(Box::new(|info| {
+            web_sys::console::error_1(&JsValue::from_str(&format!("rsko panic: {info}")));
+        }));
+        let config = Config::parse_text(config::DEFAULT_CONFIG).unwrap_or_default();
+        let launch = LaunchOptions {
+            cwd: None,
+            command: Vec::new(),
+        };
+        if let Err(e) = run_gui(config, PathBuf::from("rsko.toml"), launch, None, None) {
+            web_sys::console::error_1(&JsValue::from_str(&format!("rsko: {e:#}")));
+        }
+    }
+}
+
 pub(crate) fn run_gui(
     config: Config,
     config_path: PathBuf,
@@ -194,7 +278,11 @@ pub(crate) fn run_gui(
         .map_err(|e| anyhow::anyhow!("failed to create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(
+    #[cfg(target_arch = "wasm32")]
+    WEB_PROXY.with(|slot| {
+        *slot.borrow_mut() = Some(proxy.clone());
+    });
+    let app = App::new(
         config,
         config_path,
         launch,
@@ -202,8 +290,18 @@ pub(crate) fn run_gui(
         preloaded_font,
         imported_tab,
     );
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| anyhow::anyhow!("event loop error: {e}"))?;
-    Ok(())
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        event_loop.spawn_app(app);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut app = app;
+        event_loop
+            .run_app(&mut app)
+            .map_err(|e| anyhow::anyhow!("event loop error: {e}"))?;
+        Ok(())
+    }
 }

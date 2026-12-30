@@ -11,7 +11,7 @@
 //! SPDX-License-Identifier: MPL-2.0
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::config::{Config, CursorBlinkStyle};
 use crate::term::CursorShape;

@@ -11,7 +11,7 @@
 //! SPDX-License-Identifier: MPL-2.0
 
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
 
 use naga::{
     AddressSpace, Binding, ImageClass, ImageDimension, Interpolation, Sampling, ScalarKind,
@@ -929,66 +929,74 @@ fn glslang_program() -> std::ffi::OsString {
 }
 
 fn glslang_to_module(full: &str) -> Result<naga::Module, String> {
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = full;
+        return Err("glslangValidator is unavailable in the browser build".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir();
-    let base = format!("rsko-shader-{}-{seq}", std::process::id());
-    let frag_path = dir.join(format!("{base}.frag"));
-    let spv_path = dir.join(format!("{base}.spv"));
-    let cleanup = |frag: &std::path::Path, spv: &std::path::Path| {
-        let _ = std::fs::remove_file(frag);
-        let _ = std::fs::remove_file(spv);
-    };
-    std::fs::write(&frag_path, full.as_bytes())
-        .map_err(|e| format!("failed to write temporary shader: {e}"))?;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        let base = format!("rsko-shader-{}-{seq}", std::process::id());
+        let frag_path = dir.join(format!("{base}.frag"));
+        let spv_path = dir.join(format!("{base}.spv"));
+        let cleanup = |frag: &std::path::Path, spv: &std::path::Path| {
+            let _ = std::fs::remove_file(frag);
+            let _ = std::fs::remove_file(spv);
+        };
+        std::fs::write(&frag_path, full.as_bytes())
+            .map_err(|e| format!("failed to write temporary shader: {e}"))?;
 
-    let output = Command::new(glslang_program())
-        .args(["-V", "-R", "--amb", "--aml", "--quiet", "-S", "frag", "-o"])
-        .arg(&spv_path)
-        .arg(&frag_path)
-        .stdin(Stdio::null())
-        .output();
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
-            cleanup(&frag_path, &spv_path);
-            return Err(format!(
+        let output = Command::new(glslang_program())
+            .args(["-V", "-R", "--amb", "--aml", "--quiet", "-S", "frag", "-o"])
+            .arg(&spv_path)
+            .arg(&frag_path)
+            .stdin(Stdio::null())
+            .output();
+        let output = match output {
+            Ok(o) => o,
+            Err(e) => {
+                cleanup(&frag_path, &spv_path);
+                return Err(format!(
                 "glslangValidator unavailable (install glslang/Vulkan SDK, set RSKO_GLSLANG, or place the binary next to rsko): {e}"
             ));
-        }
-    };
-    if !output.status.success() {
-        cleanup(&frag_path, &spv_path);
-        let path_str = frag_path.to_string_lossy().into_owned();
-        let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let msg2 = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let raw = if !msg.is_empty() { msg } else { msg2 };
-        let raw = if raw.is_empty() {
-            format!("glslangValidator exited with {}", output.status)
-        } else {
-            raw
+            }
         };
-        return Err(raw.replace(&path_str, "shader"));
-    }
-    let bytes = match std::fs::read(&spv_path) {
-        Ok(b) => b,
-        Err(e) => {
+        if !output.status.success() {
             cleanup(&frag_path, &spv_path);
-            return Err(format!("failed to read SPIR-V: {e}"));
+            let path_str = frag_path.to_string_lossy().into_owned();
+            let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let msg2 = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let raw = if !msg.is_empty() { msg } else { msg2 };
+            let raw = if raw.is_empty() {
+                format!("glslangValidator exited with {}", output.status)
+            } else {
+                raw
+            };
+            return Err(raw.replace(&path_str, "shader"));
         }
-    };
-    cleanup(&frag_path, &spv_path);
+        let bytes = match std::fs::read(&spv_path) {
+            Ok(b) => b,
+            Err(e) => {
+                cleanup(&frag_path, &spv_path);
+                return Err(format!("failed to read SPIR-V: {e}"));
+            }
+        };
+        cleanup(&frag_path, &spv_path);
 
-    let options = naga::front::spv::Options {
-        adjust_coordinate_space: true,
-        strict_capabilities: false,
-        block_ctx_dump_prefix: None,
-    };
-    naga::front::spv::parse_u8_slice(&bytes, &options)
-        .map_err(|e| format!("SPIR-V parse failed: {e}"))
+        let options = naga::front::spv::Options {
+            adjust_coordinate_space: true,
+            strict_capabilities: false,
+            block_ctx_dump_prefix: None,
+        };
+        naga::front::spv::parse_u8_slice(&bytes, &options)
+            .map_err(|e| format!("SPIR-V parse failed: {e}"))
+    }
 }
 
 fn naga_glsl_to_module(full: &str) -> Result<naga::Module, String> {

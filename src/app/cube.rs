@@ -7,7 +7,7 @@
 //! overview. `Ctrl+Shift+Left/Right` plays a direct content rotation in place.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use web_time::Instant;
 
 use winit::event::ElementState;
 use winit::keyboard::{Key as WinitKey, NamedKey};
@@ -600,7 +600,7 @@ impl App {
         self.cube.hover_face = None;
         self.cube.hover_plus = false;
         self.cube.hover_style = false;
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = super::instant_ago(Duration::from_secs(5));
         self.preview_cursor = idx.min(self.tabs.len().saturating_sub(1));
         self.preview_dirty.clear();
         if let Some(w) = &self.window {
@@ -889,7 +889,7 @@ impl App {
             self.cube.target_angle = target;
         }
         self.cube.pending_switch = None;
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = super::instant_ago(Duration::from_secs(5));
         self.preview_cursor = idx;
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -968,7 +968,7 @@ impl App {
             self.cube.stack_scroll_vel = 0.0;
         }
         self.cube.pending_switch = None;
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = super::instant_ago(Duration::from_secs(5));
         self.preview_cursor = selected;
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -1345,7 +1345,7 @@ impl App {
         self.cube.drag = None;
         self.cube.drag_outside = false;
         self.cube.last_tick = Instant::now();
-        self.last_preview_update = Instant::now() - Duration::from_secs(5);
+        self.last_preview_update = super::instant_ago(Duration::from_secs(5));
         if let Some(w) = &self.window {
             w.request_redraw();
         }

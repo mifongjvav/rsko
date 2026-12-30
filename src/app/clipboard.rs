@@ -3,9 +3,9 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 use std::io::Write;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 use std::process::{Command, Stdio};
 
 use base64::Engine;
@@ -14,7 +14,24 @@ use super::*;
 use crate::term::cell::cell_width;
 use crate::term::ClipboardSelection;
 
-#[cfg(not(windows))]
+#[cfg(target_arch = "wasm32")]
+fn spawn_copy(text: String, primary: bool) {
+    let _ = primary;
+    if let Some(window) = web_sys::window() {
+        let clipboard = window.navigator().clipboard();
+        let promise = clipboard.write_text(&text);
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_process(_primary: bool) -> Option<String> {
+    None
+}
+
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 fn spawn_copy(text: String, primary: bool) {
     std::thread::Builder::new()
         .name("rsko-clipboard".into())
@@ -53,7 +70,7 @@ fn spawn_copy(text: String, primary: bool) {
         .ok();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 fn read_process(primary: bool) -> Option<String> {
     let out = Command::new("wl-paste")
         .args(if primary {
@@ -335,6 +352,7 @@ impl App {
     }
 
     /// Paste clipboard (or primary selection) into the terminal.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn paste_clipboard(&mut self, primary: bool) {
         let Some(st) = self.state.as_mut() else {
             return;
@@ -345,5 +363,34 @@ impl App {
         }
         let now = Instant::now();
         self.send_paste_text(&text, now);
+    }
+
+    /// In the browser, read the clipboard asynchronously and deliver it via
+    /// a user event. Falls back to the in-memory cache when the browser denies
+    /// clipboard access (for example on an insecure origin).
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn paste_clipboard(&mut self, primary: bool) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let fallback = st.clipboard_text(primary);
+        let proxy = self.proxy.clone();
+        let Some(window) = web_sys::window() else {
+            if !fallback.is_empty() {
+                let _ = proxy.send_event(UserEvent::ClipboardPaste(fallback));
+            }
+            return;
+        };
+        let promise = window.navigator().clipboard().read_text();
+        wasm_bindgen_futures::spawn_local(async move {
+            let text = match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(value) => value.as_string(),
+                Err(_) => None,
+            };
+            let text = text.filter(|t| !t.is_empty()).unwrap_or(fallback);
+            if !text.is_empty() {
+                let _ = proxy.send_event(UserEvent::ClipboardPaste(text));
+            }
+        });
     }
 }

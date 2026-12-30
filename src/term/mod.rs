@@ -5,6 +5,7 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
+#[cfg(not(target_arch = "wasm32"))]
 mod transfer;
 
 pub mod cell;

@@ -10,7 +10,7 @@
 //! SPDX-License-Identifier: MPL-2.0
 
 use std::collections::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::term::cell::Cell;
 
