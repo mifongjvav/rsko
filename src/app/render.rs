@@ -1711,17 +1711,20 @@ impl App {
                         fg_lin,
                     ));
                 }
-                // Hovered link underline.
+                // Hovered link underline: wavy line in the same colour as the
+                // link text.
                 if let Some(hv) = &st.hover_url {
                     if hv.line == abs && col < hv.end_col && col + span > hv.start_col {
-                        frame.term_fg.push(UiInstance::rounded(
+                        push_underline(
+                            &mut frame.term_fg,
+                            UNDERLINE_CURLY,
                             x,
-                            ul_y,
                             width,
-                            (ul_thickness + 0.6).max(1.4),
-                            ul_thickness * 0.6,
-                            lin_rgba(theme.accent, 0.95),
-                        ));
+                            ul_y,
+                            (ul_thickness + 0.2).max(1.1),
+                            fg_lin,
+                            pad_x,
+                        );
                     }
                 }
 

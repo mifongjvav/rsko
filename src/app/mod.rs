@@ -33,7 +33,8 @@ use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{CursorIcon, Icon as WinitIcon, Theme as WinitTheme, Window};
 
 use crate::config::{
-    Config, CursorBlinkStyle, CursorShapeConfig, FrameRate, OverviewStyle, WindowBackdrop,
+    Config, CursorBlinkStyle, CursorShapeConfig, FrameRate, LinkClickMode, OverviewStyle,
+    WindowBackdrop,
 };
 use crate::font::FontEngine;
 use crate::keybindings::{KeybindingsConfig, ShortcutStyle};
@@ -2882,6 +2883,7 @@ impl App {
 
     fn refresh_hover(&mut self, _now: Instant) {
         let open_urls = self.config.behavior.open_urls;
+        let direct_click = self.config.behavior.link_click == LinkClickMode::Direct;
         let window = self.window.clone();
         let Some(st) = self.state.as_mut() else {
             return;
@@ -2889,8 +2891,8 @@ impl App {
         let Some((x, y)) = st.last_mouse_pos else {
             return;
         };
-        let ctrl = st.mods.ctrl;
-        let changed = st.update_hover_at(x, y, ctrl, open_urls, window.as_ref());
+        let hover_links = open_urls && (direct_click || st.mods.ctrl);
+        let changed = st.update_hover_at(x, y, hover_links, window.as_ref());
         if changed {
             if let Some(w) = &window {
                 w.request_redraw();

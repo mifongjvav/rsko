@@ -143,6 +143,8 @@ bold_brightens = false
 osc52 = true
 # Ctrl + 单击（或 open_link 快捷键）打开链接/路径
 open_urls = true
+# 点击链接/路径的模式：ctrl = Ctrl+单击打开（默认）；direct = 直接单击打开（Shift+单击仍可选中/拖选）
+link_click = "ctrl"
 
 [keybindings]
 # 快捷键风格：

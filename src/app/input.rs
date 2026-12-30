@@ -10,6 +10,7 @@ use winit::window::CursorIcon;
 
 use super::links;
 use super::*;
+use crate::config::LinkClickMode;
 use crate::extensions::ExtensionKeyEvent;
 use crate::keybindings::{normalize_winit_key, KeyAction, ShortcutStyle};
 use crate::search::word_span;
@@ -1358,9 +1359,9 @@ impl App {
             }
         }
 
-        let ctrl = st.mods.ctrl;
-        let open_urls = self.config.behavior.open_urls;
-        if st.update_hover_at(x, y, ctrl, open_urls, self.window.as_ref()) {
+        let hover_links = self.config.behavior.open_urls
+            && (self.config.behavior.link_click == LinkClickMode::Direct || st.mods.ctrl);
+        if st.update_hover_at(x, y, hover_links, self.window.as_ref()) {
             need_redraw = true;
         }
         if need_redraw {
@@ -1622,9 +1623,17 @@ impl App {
 
                 match button {
                     MouseButton::Left => {
-                        // Ctrl+click opens a link.
-                        if mods.ctrl && cfg_snapshot.behavior.open_urls {
-                            if let Some(link) = st.hover_url.clone() {
+                        // Open links/paths according to behavior.link_click.
+                        let direct_click =
+                            cfg_snapshot.behavior.link_click == LinkClickMode::Direct;
+                        let click_opens_link = cfg_snapshot.behavior.open_urls
+                            && if direct_click { !shift } else { mods.ctrl };
+                        if click_opens_link {
+                            let link = st.hover_url.clone().or_else(|| {
+                                st.grid_pos_at(x, y)
+                                    .and_then(|p| links::find_link_at(&st.term, p))
+                            });
+                            if let Some(link) = link {
                                 self.open_url_external(&link.url);
                                 return;
                             }
@@ -1936,14 +1945,13 @@ fn logical_line_bounds(term: &Terminal, line: usize) -> (usize, usize) {
 }
 
 impl State {
-    /// Update hover state (find bar buttons, menu items, Ctrl+hover links) and
-    /// the window cursor icon. Returns true if a redraw is needed.
+    /// Update hover state (find bar buttons, menu items, link hover) and the
+    /// window cursor icon. Returns true if a redraw is needed.
     pub fn update_hover_at(
         &mut self,
         x: f32,
         y: f32,
-        ctrl: bool,
-        open_urls: bool,
+        hover_links: bool,
         window: Option<&Arc<Window>>,
     ) -> bool {
         let mut need_redraw = false;
@@ -1999,13 +2007,13 @@ impl State {
             }
         }
 
-        // Terminal grid hover (Ctrl+link).
+        // Terminal grid link/path hover.
         if !over_menu && !over_search_ui && self.menu.is_none() {
             if let Some(pos) = self.grid_pos_at(x, y) {
                 if icon == CursorIcon::Default {
                     icon = CursorIcon::Text;
                 }
-                if ctrl && open_urls {
+                if hover_links {
                     new_link = links::find_link_at(&self.term, pos);
                     if new_link.is_some() {
                         icon = CursorIcon::Pointer;

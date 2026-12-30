@@ -288,6 +288,16 @@ pub struct ShellConfig {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkClickMode {
+    /// Open links/paths with Ctrl+click (default).
+    #[default]
+    Ctrl,
+    /// Open links/paths with a plain click (Shift+click still selects).
+    Direct,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BehaviorConfig {
@@ -295,6 +305,7 @@ pub struct BehaviorConfig {
     pub bold_brightens: bool,
     pub osc52: bool,
     pub open_urls: bool,
+    pub link_click: LinkClickMode,
 }
 
 impl Default for Config {
@@ -459,6 +470,7 @@ impl Default for BehaviorConfig {
             bold_brightens: false,
             osc52: true,
             open_urls: true,
+            link_click: LinkClickMode::Ctrl,
         }
     }
 }
@@ -701,6 +713,10 @@ mod tests {
             "[keybindings]\nfind = \"Ctrl+Shift+C\"\ncopy = \"Ctrl+Shift+C\"\n"
         )
         .is_err());
+        assert_eq!(cfg.behavior.link_click, LinkClickMode::Ctrl);
+        let direct = Config::parse_text("[behavior]\nlink_click = \"direct\"\n").unwrap();
+        assert_eq!(direct.behavior.link_click, LinkClickMode::Direct);
+        assert!(Config::parse_text("[behavior]\nlink_click = \"middle\"\n").is_err());
         assert!(Config::parse_text("[ui]\ntext_fade_ms = 70\n").is_ok());
         assert!(Config::parse_text("[cursor]\nblink_interval_ms = 10\n").is_err());
         assert!(Config::parse_text("not valid toml =").is_err());

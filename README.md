@@ -53,7 +53,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
   - 鼠标拖拽选区、双击选词、三击选逻辑行（包含软换行）、`Ctrl+Shift+A` 全选可见屏；
   - 复制（`Ctrl+Shift+C`，兼容 `Ctrl+Shift+Insert`）、粘贴（`Ctrl+Shift+V`）、中键粘贴 primary 选区、`copy_on_select` 可选；
   - Wayland 下通过 `wl-copy`/`wl-paste`（并带 `xclip`/`xsel` 回退）读写系统剪贴板；Windows 下使用原生 Win32 剪贴板（无需外部程序，自动处理 CRLF）。
-- **链接与路径**：按住 Ctrl 悬停时，OSC 8 超链接、纯文本 `http(s)://`、`file://`、`www.` 链接，以及磁盘上存在的本地路径（`/...`、`~/...`、`./...`、相对路径，支持尾部 `:行` / `:行:列`，相对路径按 OSC 7 当前目录解析）都会出现强调色下划线并切换指针；`Ctrl+单击`、`open_link` 快捷键（默认 `Ctrl+Shift+U`，作用于鼠标所在或终端光标处）在 Linux 用 `xdg-open`、在 Windows 用 `rundll32 url.dll,FileProtocolHandler` 打开。`copy_path`（默认 `Ctrl+Shift+P`）复制鼠标/光标下的路径或链接（没有命中链接时复制光标下的词）；右键菜单也提供“打开路径/链接”“复制路径/链接”。
+- **链接与路径**：OSC 8 超链接、纯文本 `http(s)://`、`file://`、`www.` 链接，以及磁盘上存在的本地路径（`/...`、`~/...`、`./...`、相对路径，支持尾部 `:行` / `:行:列`，相对路径按 OSC 7 当前目录解析）在悬停时会显示与文本同色的波浪下划线并切换指针；`behavior.link_click = "ctrl"`（默认，按住 Ctrl 悬停/单击）或 `"direct"`（直接悬停/单击打开；Shift+单击仍可选中/拖选）。`Ctrl+单击`/直接单击、`open_link` 快捷键（默认 `Ctrl+Shift+U`，作用于鼠标所在或终端光标处）在 Linux 用 `xdg-open`、在 Windows 用 `rundll32 url.dll,FileProtocolHandler` 打开。`copy_path`（默认 `Ctrl+Shift+P`）复制鼠标/光标下的路径或链接（没有命中链接时复制光标下的词）；右键菜单也提供“打开路径/链接”“复制路径/链接”。
 - **复制命令输出**：`copy_output`（默认 `Ctrl+Shift+X`）或右键菜单“复制命令输出”复制当前鼠标/光标所在 OSC 133 命令块的输出（在空闲提示符处自动取上一条有输出的命令），同时把该输出块设为选区；需要 shell 发出 OSC 133 A/B/C/D 标记。
 - **输入法（IME）**：通过 winit 的 Wayland `text-input`（Linux）或 Windows IME 支持中文等输入法；预编辑（拼音）直接内联显示在终端光标所在行的单元格上，`set_ime_cursor_area` 把候选窗锚定在预编辑末尾下方，因此候选窗不会挡住拼音；查找栏内同样可以输入法输入。
 - **点击终端即聚焦**，并自动把 IME 光标区域同步到光标位置。
@@ -150,7 +150,7 @@ rsko 用 Rust 从零实现，目标是把三件事同时做好：
 | `[scrolling]` | `smooth`、`duration_ms`、`wheel_lines` |
 | `[ui]` | `overview_style`（概览样式：`stack` 默认 iOS 堆叠卡片 / `cube` 3D 立方体）、`animations`、`fade_ms`、`text_fade`（新文本淡入开关，默认 true）、`text_fade_ms`（新文本淡入时长，默认 70，0 关闭）、`text_fade_exclude_apps`（这些前台程序内禁用文本淡入，按进程名不区分大小写匹配，默认 `["cava"]`，空列表关闭）、`text_blink_fade`（ANSI 闪烁文本淡入淡出，默认 false）、`cube_invert_x` / `cube_invert_y`（反转概览鼠标水平/垂直拖动，默认 false）、`text_shadow`（文本阴影，默认 true）、`scrollbar`、`scrollbar_fade_ms`、`frame_pacing`（固定节奏提交帧，默认 true）、`frame_rate`（目标帧率：15–240 的数字或 `"display"` 跟随当前显示器刷新率，默认 60） |
 | `[shell]` | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args` |
-| `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls` |
+| `[behavior]` | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls`（打开链接/路径总开关，默认 true）、`link_click`（`ctrl` 默认 Ctrl+单击 / `direct` 直接单击打开，Shift+单击仍可选中） |
 | `[keybindings]` | `style`（快捷键风格：`linux` 默认 / `windows`）、所有应用级快捷键（`overview`、`copy`、`paste`、`select_all`、`open_link`、`copy_path`、`copy_output`、`find`、`menu`、`prev_tab`、`next_tab`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`prompt_prev`、`prompt_next`、`command_prev`、`command_next`、`new_tab`、`close_tab`）；每个动作可写单个按键字符串或字符串数组，`""`/`[]` 禁用；重复绑定或非法键名会报错 |
 
 保存配置文件后约 0.4 秒内自动热重载，无需重启：颜色主题、字体/字号/行高、内边距、光标样式与闪烁、滚动与各项动画、查找栏/菜单、VFX、透明度（仅窗口本来就是透明模式时）等即时生效；TOML 解析或校验失败时保留旧配置并在日志里报错，不会崩溃。`shell` 配置（启动的命令/shell）不会影响已运行的进程，需重启 rsko 生效；不透明启动的窗口无法在运行中切换为透明。
