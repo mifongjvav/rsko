@@ -228,7 +228,7 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
       name = "rsko-notify-test",
       description = "rsko 启动时通过 XDG 通知协议发送测试通知",
       author = "rsko",
-      get = { path = "/mnt/XFS/rsko/target/release/librsko_notify_extension.so" },
+      get = { path = "/path/to/rsko/target/release/librsko_notify_extension.so" },
       enabled = true
     }
   ]
@@ -244,7 +244,7 @@ rsko 支持进程内原生扩展（动态库，Rust `cdylib` 或 C ABI 共享库
     [[extensions]]
     name = "wayland-wm"
     enabled = true
-    get = { path = "/mnt/XFS/rsko/target/release/librsko_wayland_wm.so" }
+    get = { path = "/path/to/rsko/target/release/librsko_wayland_wm.so" }
     ```
 
     重启 rsko（使用服务端时先 `pkill -f 'rsko --server'`）后，新 shell 会自动带有指向宿主的 `WAYLAND_DISPLAY` 符号链接。
@@ -377,12 +377,12 @@ cargo build --release
   python3 web/serve.py 8080
   ```
 
-  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本机 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`；服务进程名通过 `PR_SET_NAME` 设为 `rsko-wasm`，并向 shell 导出 `TERM_PROGRAM=rsko-wasm` / `TERM_PROGRAM_VERSION=0.2.1`，因此 fastfetch 等按父进程链识别终端的工具会显示 `rsko-wasm`）。打开：
+  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本地 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`；服务进程名通过 `PR_SET_NAME` 设为 `rsko-wasm`，并向 shell 导出 `TERM_PROGRAM=rsko-wasm` / `TERM_PROGRAM_VERSION=0.2.1`，因此 fastfetch 等按父进程链识别终端的工具会显示 `rsko-wasm`）。打开：
 
-  - `http://localhost:8080/?pty=/ws`：连接本机真实 shell（也可用 `?pty=ws://host:port/path`，或在 JS 启动前设置 `globalThis.rskoPtyUrl` 连接任意 raw-bytes WebSocket PTY；二进制帧为原始终端字节）。
+  - `http://localhost:8080/?pty=/ws`：连接本地真实 shell（也可用 `?pty=ws://host:port/path`，或在 JS 启动前设置 `globalThis.rskoPtyUrl` 连接任意 raw-bytes WebSocket PTY；二进制帧为原始终端字节）。
   - `http://localhost:8080/`：没有后端时使用内置演示 shell（`help` 查看命令，支持行编辑、历史、`echo`/`cd`/`clear` 等）。
 
-- 配置：`web/serve.py` 会在 `/rsko.toml` 提供本机配置（优先 `$XDG_CONFIG_HOME/rsko/rsko.toml` 或 `~/.config/rsko/rsko.toml`，不存在时回退仓库根 `rsko.toml`）；`web/index.html` 启动时通过 `fetch` 读取并作为 `globalThis.rskoConfigText` 交给 wasm 解析（`?config=URL` 可指定其它 TOML 地址）。因此本机的 `text_blink_fade = true`、配色、字体等配置在浏览器中同样生效；配置在页面启动时读取一次，修改后刷新页面即可，**不支持运行中热重载**。若地址返回 404 或解析失败则回退内置默认配置。
+- 配置：`web/serve.py` 会在 `/rsko.toml` 提供用户配置（优先 `$XDG_CONFIG_HOME/rsko/rsko.toml` 或 `~/.config/rsko/rsko.toml`，不存在时回退仓库根 `rsko.toml`）；`web/index.html` 启动时通过 `fetch` 读取并作为 `globalThis.rskoConfigText` 交给 wasm 解析（`?config=URL` 可指定其它 TOML 地址）。因此 `text_blink_fade`、配色、字体等配置在浏览器中同样生效；配置在页面启动时读取一次，修改后刷新页面即可，**不支持运行中热重载**。若地址返回 404 或解析失败则回退内置默认配置。
 - 字体通过浏览器 Canvas 2D 测量和栅格化：直接使用浏览器可用字体及 CSS 回退链（不嵌入 TTF/FreeType），CJK 与 Emoji 走系统/浏览器字体回退；Nerd Font 图标是否显示取决于访问者系统。剪贴板复制通过 `navigator.clipboard.writeText`，粘贴支持 `Ctrl+Shift+V` / 浏览器习惯的 `Ctrl+V`（`readText`）以及页面 `paste` 事件。
 - 终端内自定义 GLSL shader：浏览器没有 `glslangValidator`，使用 `naga` 的 GLSL 前端，并在编译前自动为普通 `uniform`/采样器/输入输出补全 `layout(binding=...)` / `layout(location=...)`，把 `u_time`、`u_resolution` 等独立 uniform 映射到每帧自动填充的资源；随仓库的 `examples/full.glsl`、`examples/plasma.glsl`、`examples/cube_triangle.glsl` 均可直接在 wasm 版渲染（仍受 naga GLSL 前端子集限制，极少数高级特性如阴影采样器可能不可用）。
 - 限制：原生动态库扩展、Client/Server 模式、跨窗口标签页传递和配置运行中热重载在浏览器中不可用（配置仅在启动/刷新时读取）；IME 组合输入与浏览器保留快捷键（如 `Ctrl+W`/`Ctrl+T`）受限。
@@ -523,7 +523,7 @@ shaders/
 
 ## 与参考项目的关系
 
-`/mnt/XFS` 下的 `kitty`、`foot`、`neovide` 仅作为行为、配置命名、渲染思路和协议细节的参考；rsko 的代码是从零编写的 Rust 实现，没有复制它们的源代码，因此不存在 GPL 代码传染问题。项目整体以 **MPL-2.0** 发布（见 [`LICENSE`](LICENSE)）。
+`kitty`、`foot`、`neovide` 等参考项目仅作为行为、配置命名、渲染思路和协议细节的参考；rsko 的代码是从零编写的 Rust 实现，没有复制它们的源代码，因此不存在 GPL 代码传染问题。项目整体以 **MPL-2.0** 发布（见 [`LICENSE`](LICENSE)）。
 
 One Half Dark 调色板来自 Son A. Pham 的 [onehalf](https://github.com/sonph/onehalf)（MIT），具体色值取自 foot 的主题文件。原版把 ANSI 0（black）设成与背景完全相同的 `#282c34`，导致 fastfetch 的 16 色色块左上角“看不见”；rsko 保留 `#282c34` 背景，但把 ANSI 0 调成主题里的深色 `#1e222a`，这样 16 个色块都可见。如果想要原版完全一致的 `palette[0]`，在 `[colors]` 里显式设置 16 色数组即可。
 

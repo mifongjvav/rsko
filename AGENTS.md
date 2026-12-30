@@ -39,7 +39,7 @@
 - 其它调试：
   - `RUST_LOG=rsko=debug` 打开调试日志。
   - 常用环境变量：`RSKO_GLSLANG`（指定 `glslangValidator` 路径）、`WGPU_BACKEND`（如 `vulkan`/`gl`）、`RSKO_GPU_POWER`（`high|low|auto`）。
-  - 仅在用户要求调试 Wine 时：`~/.wine` 是现有前缀（装有 PowerShell 7.4.11 + `powershell.exe` wrapper），可用 `WINEPREFIX=/home/argon/.wine WINEDEBUG=-all timeout 8 wine <rsko.exe>` 冒烟；Wine 不支持透明窗口会回退 opacity 1.0，属正常现象。Wine 下 PowerShell 需要 TTY（用 `script -qec "..." /dev/null`）。
+  - 仅在用户要求调试 Wine 时：`~/.wine` 是现有前缀（装有 PowerShell 7.4.11 + `powershell.exe` wrapper），可用 `WINEPREFIX=~/.wine WINEDEBUG=-all timeout 8 wine <rsko.exe>` 冒烟；Wine 不支持透明窗口会回退 opacity 1.0，属正常现象。Wine 下 PowerShell 需要 TTY（用 `script -qec "..." /dev/null`）。
 
 ## 目录与架构
 
