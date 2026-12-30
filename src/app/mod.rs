@@ -7,6 +7,7 @@ mod cube;
 mod cursor;
 mod fade;
 mod input;
+mod links;
 mod render;
 mod vfx;
 
@@ -160,6 +161,9 @@ pub enum MenuAction {
     Copy,
     Paste,
     SelectAll,
+    OpenLink,
+    CopyPath,
+    CopyOutput,
     Find,
     Overview,
     ClearScrollback,
@@ -173,13 +177,19 @@ pub struct MenuEntry {
     pub enabled: bool,
 }
 
-pub fn menu_entries(has_selection: bool, keybinds: &KeybindingsConfig) -> Vec<MenuEntry> {
+pub fn menu_entries(
+    has_selection: bool,
+    link: Option<&HoverLink>,
+    open_urls: bool,
+    has_output: bool,
+    keybinds: &KeybindingsConfig,
+) -> Vec<MenuEntry> {
     let copy_shortcut = if keybinds.style == ShortcutStyle::Windows {
         "Ctrl+C".to_string()
     } else {
         keybinds.copy.first().to_string()
     };
-    vec![
+    let mut entries = vec![
         MenuEntry {
             label: "复制",
             shortcut: copy_shortcut,
@@ -198,6 +208,38 @@ pub fn menu_entries(has_selection: bool, keybinds: &KeybindingsConfig) -> Vec<Me
             action: Some(MenuAction::SelectAll),
             enabled: true,
         },
+    ];
+    if let Some(link) = link {
+        entries.push(MenuEntry {
+            label: if link.is_path {
+                "打开路径"
+            } else {
+                "打开链接"
+            },
+            shortcut: keybinds.open_link.first().to_string(),
+            action: Some(MenuAction::OpenLink),
+            enabled: open_urls,
+        });
+        entries.push(MenuEntry {
+            label: if link.is_path {
+                "复制路径"
+            } else {
+                "复制链接"
+            },
+            shortcut: keybinds.copy_path.first().to_string(),
+            action: Some(MenuAction::CopyPath),
+            enabled: true,
+        });
+    }
+    if has_output {
+        entries.push(MenuEntry {
+            label: "复制命令输出",
+            shortcut: keybinds.copy_output.first().to_string(),
+            action: Some(MenuAction::CopyOutput),
+            enabled: true,
+        });
+    }
+    entries.extend([
         MenuEntry {
             label: "查找…",
             shortcut: keybinds.find.first().to_string(),
@@ -222,7 +264,8 @@ pub fn menu_entries(has_selection: bool, keybinds: &KeybindingsConfig) -> Vec<Me
             action: Some(MenuAction::ClearScrollback),
             enabled: true,
         },
-    ]
+    ]);
+    entries
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +274,10 @@ pub struct ContextMenu {
     pub anchor_x: f32,
     pub anchor_y: f32,
     pub entries: Vec<MenuEntry>,
+    /// Link/path under the pointer when the menu opened.
+    pub link: Option<HoverLink>,
+    /// Line under the pointer when the menu opened (for command output copy).
+    pub block_line: usize,
     /// Index of the hovered / keyboard-selected entry.
     pub hover: Option<usize>,
     /// Clickable rectangles computed during rendering: x, y, w, h, entry index.
@@ -290,7 +337,12 @@ pub struct HoverLink {
     pub line: usize,
     pub start_col: usize,
     pub end_col: usize,
+    /// URL or resolved absolute path passed to the opener.
     pub url: String,
+    /// On-screen path/URL text used when copying.
+    pub raw: String,
+    /// True for local filesystem paths, false for URLs/OSC 8 links.
+    pub is_path: bool,
 }
 
 pub struct LaunchOptions {
@@ -2847,7 +2899,7 @@ impl App {
     }
 
     fn open_url_external(&self, url: &str) {
-        log::info!("opening URL {url}");
+        log::info!("opening link/path {url}");
         #[cfg(windows)]
         let mut cmd = {
             let mut c = std::process::Command::new("rundll32.exe");

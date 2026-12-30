@@ -8,6 +8,7 @@ use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, NamedKey, PhysicalK
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::CursorIcon;
 
+use super::links;
 use super::*;
 use crate::extensions::ExtensionKeyEvent;
 use crate::keybindings::{normalize_winit_key, KeyAction, ShortcutStyle};
@@ -280,6 +281,18 @@ impl App {
                 }
                 true
             }
+            KeyAction::OpenLink => {
+                self.open_link_action();
+                true
+            }
+            KeyAction::CopyPath => {
+                self.copy_path_action();
+                true
+            }
+            KeyAction::CopyOutput => {
+                self.copy_command_output_action();
+                true
+            }
             KeyAction::Find => {
                 self.toggle_find(now);
                 true
@@ -497,9 +510,11 @@ impl App {
                         if let Some(entry) = menu.entries.get(idx) {
                             if entry.enabled {
                                 if let Some(action) = entry.action {
+                                    let link = menu.link.clone();
+                                    let block_line = menu.block_line;
                                     st.menu = None;
                                     st.menu_anim = 0.0;
-                                    self.execute_menu_action(action, now);
+                                    self.execute_menu_action(action, link, block_line, now);
                                     return;
                                 }
                             }
@@ -919,10 +934,25 @@ impl App {
         st.search.close();
         st.search_anim = 0.0;
         let has_sel = st.selection.is_some();
+        let pos = st.grid_pos_at(x, y);
+        let link = pos.and_then(|p| links::find_link_at(&st.term, p));
+        let block_line = pos
+            .map(|p| p.line)
+            .unwrap_or_else(|| st.term.cursor_abs_line());
+        let has_output = links::command_output_range(&st.term, block_line).is_some();
+        let entries = menu_entries(
+            has_sel,
+            link.as_ref(),
+            self.config.behavior.open_urls,
+            has_output,
+            &self.config.keybindings,
+        );
         st.menu = Some(ContextMenu {
             anchor_x: x,
             anchor_y: y,
-            entries: menu_entries(has_sel, &self.config.keybindings),
+            entries,
+            link,
+            block_line,
             hover: None,
             rects: Vec::new(),
         });
@@ -933,7 +963,13 @@ impl App {
         }
     }
 
-    pub(super) fn execute_menu_action(&mut self, action: MenuAction, now: Instant) {
+    pub(super) fn execute_menu_action(
+        &mut self,
+        action: MenuAction,
+        link: Option<HoverLink>,
+        block_line: usize,
+        now: Instant,
+    ) {
         match action {
             MenuAction::Copy => {
                 self.copy_selection();
@@ -948,6 +984,21 @@ impl App {
                         w.request_redraw();
                     }
                 }
+            }
+            MenuAction::OpenLink => {
+                if let Some(link) = link {
+                    self.open_url_external(&link.url);
+                }
+            }
+            MenuAction::CopyPath => {
+                if let Some(link) = link {
+                    if let Some(st) = self.state.as_mut() {
+                        st.set_clipboard(link.raw, false);
+                    }
+                }
+            }
+            MenuAction::CopyOutput => {
+                self.copy_command_output_at(block_line);
             }
             MenuAction::Find => {
                 self.open_find(now);
@@ -965,6 +1016,79 @@ impl App {
                 }
             }
         }
+    }
+
+    fn action_target_pos(st: &State) -> GridPos {
+        st.last_mouse_pos
+            .and_then(|(x, y)| st.grid_pos_at(x, y))
+            .unwrap_or(GridPos {
+                line: st.term.cursor_abs_line(),
+                col: st.term.cursor_col,
+            })
+    }
+
+    fn open_link_action(&mut self) {
+        if !self.config.behavior.open_urls {
+            return;
+        }
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let pos = Self::action_target_pos(st);
+        let Some(link) = links::find_link_at(&st.term, pos) else {
+            return;
+        };
+        self.open_url_external(&link.url);
+    }
+
+    fn copy_path_action(&mut self) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let pos = Self::action_target_pos(st);
+        let text = if let Some(link) = links::find_link_at(&st.term, pos) {
+            link.raw
+        } else if let Some(word) = links::word_at(&st.term, pos) {
+            word
+        } else {
+            return;
+        };
+        if !text.is_empty() {
+            st.set_clipboard(text, false);
+        }
+    }
+
+    fn copy_command_output_at(&mut self, line: usize) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let Some((start, end, text)) = links::command_output_for_line(&st.term, line) else {
+            return;
+        };
+        let cols = st.term.cols.max(1);
+        st.selection = Some(Selection {
+            anchor: GridPos {
+                line: start,
+                col: 0,
+            },
+            head: GridPos {
+                line: end,
+                col: cols - 1,
+            },
+        });
+        st.set_clipboard(text, false);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn copy_command_output_action(&mut self) {
+        let Some(st) = self.state.as_ref() else {
+            return;
+        };
+        let pos = Self::action_target_pos(st);
+        let line = pos.line;
+        self.copy_command_output_at(line);
     }
 
     // ---------------------------------------------------------------------
@@ -1373,10 +1497,16 @@ impl App {
                             break;
                         }
                     }
+                    let link = st.menu.as_ref().and_then(|m| m.link.clone());
+                    let block_line = st
+                        .menu
+                        .as_ref()
+                        .map(|m| m.block_line)
+                        .unwrap_or_else(|| st.term.cursor_abs_line());
                     st.menu = None;
                     st.menu_anim = 0.0;
                     if let Some(act) = action {
-                        self.execute_menu_action(act, now);
+                        self.execute_menu_action(act, link, block_line, now);
                     } else if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -1876,7 +2006,7 @@ impl State {
                     icon = CursorIcon::Text;
                 }
                 if ctrl && open_urls {
-                    new_link = find_link_at(&self.term, pos);
+                    new_link = links::find_link_at(&self.term, pos);
                     if new_link.is_some() {
                         icon = CursorIcon::Pointer;
                     }
@@ -1899,148 +2029,6 @@ impl State {
         }
         need_redraw
     }
-}
-
-/// Locate an OSC 8 hyperlink or a plain URL (http/https/file/www) under `pos`.
-fn find_link_at(term: &Terminal, pos: GridPos) -> Option<HoverLink> {
-    let row = term.row_abs(pos.line)?;
-    let cols = row.cells.len();
-    if cols == 0 || pos.col >= cols {
-        return None;
-    }
-    let mut col = pos.col;
-    if cell_width(&row.cells[col]) == 0 && col > 0 {
-        col -= 1;
-    }
-
-    // OSC 8 hyperlink: extend across contiguous cells with the same link id.
-    if let Some(id) = row
-        .link(col)
-        .or_else(|| if col > 0 { row.link(col - 1) } else { None })
-    {
-        if let Some(url) = term.hyperlink_uri(id) {
-            if !url.is_empty() {
-                let mut start = col;
-                while start > 0 {
-                    let prev = start - 1;
-                    if row.link(prev) == Some(id) {
-                        start = prev;
-                    } else if cell_width(&row.cells[prev]) == 0
-                        && prev > 0
-                        && row.link(prev - 1) == Some(id)
-                    {
-                        start = prev - 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut end = col;
-                loop {
-                    if end + 1 >= cols {
-                        break;
-                    }
-                    let next = end + 1;
-                    let is_lead = cell_width(&row.cells[next]) != 0;
-                    if row.link(next) == Some(id) {
-                        end = next;
-                        if is_lead && cell_width(&row.cells[next]) == 2 {
-                            end = (next + 1).min(cols - 1);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                return Some(HoverLink {
-                    line: pos.line,
-                    start_col: start,
-                    end_col: (end + 1).min(cols),
-                    url: url.to_string(),
-                });
-            }
-        }
-    }
-
-    // Plain-text URL detection on the row.
-    // Build characters with their source cell column and width.
-    let mut chars: Vec<(char, usize, usize)> = Vec::new();
-    let mut c = 0usize;
-    while c < cols {
-        let w = cell_width(&row.cells[c]);
-        if w == 0 {
-            c += 1;
-            continue;
-        }
-        let span = if w >= 2 { 2 } else { 1 };
-        let text = row.cell_text(c);
-        for ch in text.chars() {
-            chars.push((ch, c, span));
-        }
-        c += 1;
-    }
-    if chars.is_empty() {
-        return None;
-    }
-    let ascii: Vec<char> = chars
-        .iter()
-        .map(|(ch, _, _)| ch.to_ascii_lowercase())
-        .collect();
-    let prefixes = ["http://", "https://", "file://", "www."];
-    let mut i = 0usize;
-    while i < chars.len() {
-        let mut matched = None;
-        for p in prefixes {
-            let plen = p.len();
-            if i + plen <= ascii.len() && ascii[i..i + plen].iter().copied().eq(p.chars()) {
-                // Require a word boundary before the URL.
-                if i == 0 || !chars[i - 1].0.is_alphanumeric() {
-                    matched = Some(plen);
-                    break;
-                }
-            }
-        }
-        if let Some(plen) = matched {
-            let mut end = i + plen;
-            while end < chars.len() {
-                let ch = chars[end].0;
-                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
-                    break;
-                }
-                end += 1;
-            }
-            // Trim trailing punctuation that is unlikely to be part of the URL.
-            while end > i + plen {
-                let ch = chars[end - 1].0;
-                if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
-                    end -= 1;
-                } else {
-                    break;
-                }
-            }
-            if end > i + plen {
-                let start_col = chars[i].1;
-                let last = chars[end - 1];
-                let end_col = last.1 + last.2;
-                if col >= start_col && col < end_col {
-                    let raw: String = chars[i..end].iter().map(|(ch, _, _)| *ch).collect();
-                    let url = if raw.to_ascii_lowercase().starts_with("www.") {
-                        format!("https://{raw}")
-                    } else {
-                        raw
-                    };
-                    return Some(HoverLink {
-                        line: pos.line,
-                        start_col,
-                        end_col,
-                        url,
-                    });
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 // -------------------------------------------------------------------------

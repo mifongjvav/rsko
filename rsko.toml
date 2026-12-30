@@ -141,7 +141,7 @@ copy_on_select = false
 bold_brightens = false
 # 允许应用通过 OSC 52 读写系统剪贴板
 osc52 = true
-# Ctrl + 单击打开链接
+# Ctrl + 单击（或 open_link 快捷键）打开链接/路径
 open_urls = true
 
 [keybindings]
@@ -157,6 +157,9 @@ overview = "Ctrl+Shift+O"
 copy = ["Ctrl+Shift+C", "Ctrl+Shift+Insert"]
 paste = "Ctrl+Shift+V"
 select_all = "Ctrl+Shift+A"
+open_link = "Ctrl+Shift+U"
+copy_path = "Ctrl+Shift+P"
+copy_output = "Ctrl+Shift+X"
 find = "Ctrl+Shift+F"
 menu = ["Shift+F10", "ContextMenu"]
 prev_tab = "Ctrl+Shift+Left"

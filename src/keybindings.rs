@@ -92,6 +92,9 @@ pub enum KeyAction {
     Copy,
     Paste,
     SelectAll,
+    OpenLink,
+    CopyPath,
+    CopyOutput,
     Find,
     Menu,
     PrevTab,
@@ -122,6 +125,9 @@ impl KeyAction {
             Self::Copy => "copy",
             Self::Paste => "paste",
             Self::SelectAll => "select_all",
+            Self::OpenLink => "open_link",
+            Self::CopyPath => "copy_path",
+            Self::CopyOutput => "copy_output",
             Self::Find => "find",
             Self::Menu => "menu",
             Self::PrevTab => "prev_tab",
@@ -149,6 +155,9 @@ pub struct KeybindingsConfig {
     pub copy: KeyList,
     pub paste: KeyList,
     pub select_all: KeyList,
+    pub open_link: KeyList,
+    pub copy_path: KeyList,
+    pub copy_output: KeyList,
     pub find: KeyList,
     pub menu: KeyList,
     pub prev_tab: KeyList,
@@ -174,6 +183,9 @@ impl Default for KeybindingsConfig {
             copy: list(&["Ctrl+Shift+C", "Ctrl+Shift+Insert"]),
             paste: list(&["Ctrl+Shift+V"]),
             select_all: list(&["Ctrl+Shift+A"]),
+            open_link: list(&["Ctrl+Shift+U"]),
+            copy_path: list(&["Ctrl+Shift+P"]),
+            copy_output: list(&["Ctrl+Shift+X"]),
             find: list(&["Ctrl+Shift+F"]),
             menu: list(&["Shift+F10", "ContextMenu"]),
             prev_tab: list(&["Ctrl+Shift+Left"]),
@@ -193,12 +205,15 @@ impl Default for KeybindingsConfig {
 }
 
 impl KeybindingsConfig {
-    pub fn bindings(&self) -> [(KeyAction, &KeyList); 18] {
+    pub fn bindings(&self) -> [(KeyAction, &KeyList); 21] {
         [
             (KeyAction::Overview, &self.overview),
             (KeyAction::Copy, &self.copy),
             (KeyAction::Paste, &self.paste),
             (KeyAction::SelectAll, &self.select_all),
+            (KeyAction::OpenLink, &self.open_link),
+            (KeyAction::CopyPath, &self.copy_path),
+            (KeyAction::CopyOutput, &self.copy_output),
             (KeyAction::Find, &self.find),
             (KeyAction::Menu, &self.menu),
             (KeyAction::PrevTab, &self.prev_tab),
