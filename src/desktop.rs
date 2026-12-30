@@ -36,12 +36,14 @@ fn desktop_entry_text(exec: &Path) -> String {
 Type=Application\n\
 Name=rsko\n\
 GenericName=Terminal\n\
+GenericName[zh_CN]=终端\n\
 Comment=A modern, GPU-accelerated terminal emulator for Wayland and Windows\n\
+Comment[zh_CN]=现代 GPU 加速终端模拟器（Wayland / Windows）\n\
 Exec={}\n\
 Icon=rsko\n\
 Terminal=false\n\
 Categories=System;TerminalEmulator;\n\
-Keywords=shell;terminal;console;command;\n\
+Keywords=shell;Console;Command;PTY;\n\
 StartupNotify=true\n\
 StartupWMClass=rsko\n\
 {}\n",
@@ -154,6 +156,7 @@ mod tests {
         let desktop = fs::read_to_string(dir.join("applications/rsko.desktop")).unwrap();
         assert!(desktop.contains("Exec=\"/opt/my rsko/bin/rsko\""));
         assert!(desktop.contains("Icon=rsko"));
+        assert!(desktop.contains("Comment[zh_CN]="));
         assert!(desktop.contains(MANAGED_MARKER));
         assert_eq!(
             fs::read(dir.join("icons/hicolor/scalable/apps/rsko.svg")).unwrap(),

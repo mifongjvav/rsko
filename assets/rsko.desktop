@@ -2,11 +2,13 @@
 Type=Application
 Name=rsko
 GenericName=Terminal
+GenericName[zh_CN]=终端
 Comment=A modern, GPU-accelerated terminal emulator for Wayland and Windows
+Comment[zh_CN]=现代 GPU 加速终端模拟器（Wayland / Windows）
 Exec=rsko
 Icon=rsko
 Terminal=false
 Categories=System;TerminalEmulator;
-Keywords=shell;terminal;console;command;
+Keywords=shell;Console;Command;PTY;
 StartupNotify=true
 StartupWMClass=rsko

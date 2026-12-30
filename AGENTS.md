@@ -41,8 +41,8 @@
 - `src/term/`：终端核心；`parser.rs` 用 vte 解析 VT/OSC/DCS（Sixel DCS、自定义 shader DCS `ESC P + s ... ESC \`）；OSC 133 的 A/B/C/D 分别调用 `mark_prompt/mark_command_line/mark_command_output/mark_command_end`，在 `Terminal::command_blocks` 中记录绝对行号的命令块（`prompt_line/command_line/output_line/end_line`），并随滚动保持稳定、在清回滚/宽度 reflow 时清空；快照格式 `RTAB2` 包含 `prompt_marks` 与 `command_blocks`。`shaders.rs` 负责 GLSL→SPIR-V（优先 `glslangValidator -V -R --amb --aml --quiet -S frag`）→naga `spv-in`→WGSL，回退 naga `glsl-in`，并做源码重写/自动绑定/内置 uniforms，失败结果会缓存；`mod.rs` 的 `Terminal::resize`/`reflow_main` 在行数或列宽重排时会用 `Row::is_blank` 去掉光标下方的空白填充行，避免把真实行误推入回滚历史；`tests.rs` 单测。
 - `src/app/links.rs`：`find_link_at` 在 OSC 8、纯文本 URL（http/https/file/www）之外识别存在的本地路径（绝对/`~`/相对路径、`:line[:col]` 后缀，相对路径按 OSC 7 cwd 或启动目录解析）并返回 `HoverLink { url(打开目标), raw(复制文本), is_path }`；`word_at` 提供复制路径回退；`command_output_range`/`command_output_for_line` 按 OSC 133 块（`output_line` 到 `end_line`/下一提示符前，裁剪尾部空行、合并软换行）提取命令输出，空闲提示符处回退上一条有输出的命令。单测覆盖 URL/路径/行号后缀和命令输出提取。
 - `src/search.rs` / `src/theme.rs`：增量查找（`regex` 逐行匹配，支持正则/区分大小写/整词开关与 `SearchScope::{All,Output,Command}` 命令块范围筛选；非法正则置 `regex_error` 显示“正则错误”；`command_scope_ranges` 按 OSC 133 块切分 A–C / C–D 行区间）、One Half Dark 主题与调色板。
-- `assets/`：Logo 源文件（`icon.svg`、`logo.svg`、`logo-wide.svg`、`icon-wide.svg`）及生成的 `icon.png`/`icon.ico`、Windows 资源 `rsko.rc`。
-- `examples/*.glsl`：自定义着色器示例；`shaders/*.wgsl`：内置 WGSL；`tools/rsko-shader.py` 与 `tools/rsko-shader.ps1`：通过 DCS 发送 shader 的旧脚本（保留兼容，CLI 用 `rsko-cli shader`；原 `tools/ansi-test.sh` 已移入 `rsko-cli ansi-test`）；`tools/rsko-cli.fish`：`rsko-cli` 的 fish Tab 补全（本机已软链到 `~/.config/fish/completions/rsko-cli.fish`，改选项时同步更新该文件）；`README.md` 顶部引用 Logo。
+- `assets/`：Logo 源文件（`icon.svg`、`logo.svg`、`logo-wide.svg`、`icon-wide.svg`）及生成的 `icon.png`/`icon.ico`、Windows 资源 `rsko.rc`、发行版桌面条目 `rsko.desktop`（与 `src/desktop.rs` 运行时生成的条目保持字段同步，含中英文 `GenericName`/`Comment`、`desktop-file-validate` 无警告）。
+- `examples/*.glsl`：自定义着色器示例；`shaders/*.wgsl`：内置 WGSL；`tools/rsko-shader.py` 与 `tools/rsko-shader.ps1`：通过 DCS 发送 shader 的旧脚本（保留兼容，CLI 用 `rsko-cli shader`；原 `tools/ansi-test.sh` 已移入 `rsko-cli ansi-test`）；`tools/` 还包含 rsko 与 rsko-cli 的 Shell 补全：`rsko.fish`/`rsko-cli.fish`（本机 fish 已软链到 `~/.config/fish/completions/`）、`rsko.bash`/`rsko-cli.bash`、`_rsko`/`_rsko-cli`（zsh）；改 CLI 选项时同步更新这些补全与 `man/rsko.1`、`man/rsko-cli.1`，CI Linux 包会把它们装到标准 `share/` 目录。`README.md` 顶部引用 Logo。
 - `vendor/portable-pty/`：仅有一处必要的 Wine 兼容补丁（`src/win/psuedocon.rs` 中 Wine 下不传 `PSUEDOCONSOLE_INHERIT_CURSOR`，因为 Wine conhost 不认识 `--inheritcursor` 会立刻退出），通过 `[patch.crates-io]` 引入；不要随意改动或删除。
 
 ## 关键实现细节 / 坑
@@ -59,7 +59,7 @@
 - **测试**：`cargo test`（当前 124 passed：根包 119 + `rsko-cli` 5）；`cargo test -p extension-wayland-wm`（10 项，含 `wayland-client` 合成器生命周期/输入/拖动缩放测试与可选 `foot` 冒烟）。解析/配置/shader/服务端协议/终端快照/fd 传递有单测；GUI/Windows 专属路径主要靠手动/Wine 冒烟与日志验证。
 - **脚本兼容性**：`tools/rsko-shader.ps1` 需兼容 Windows PowerShell 5.1（不要用 `??`、三元运算符、`` `e `` 等新语法）。
 - `.gitignore` 忽略 `target/`、`*.log`、`*.exe`；根目录的 `glslangValidator.exe` 例外入库（静态 Windows 分发二进制，供 CI 打包 Release，许可证见 `glslangValidator.LICENSE.txt`）。
-- **CI 与 Release**：`.github/workflows/build.yml` 在 push 到 `main` 或手动触发时构建 Linux ELF / Windows EXE 并上传 `rsko-linux-x86_64`、`rsko-windows-x86_64` artifacts（也作为可复用 workflow 被 Release 调用）；`.github/workflows/release.yml` 只能手动 `workflow_dispatch`，输入 tag（和是否 prerelease），构建后通过 `gh release create` 创建 GitHub Release 并上传两个压缩包（已存在则用 `gh release upload --clobber` 更新）。`dev` 分支用于日常开发，开发完成后合并到 `main` 触发构建。
+- **CI 与 Release**：`.github/workflows/build.yml` 在 push 到 `main` 或手动触发时构建 Linux ELF / Windows EXE 并上传 `rsko-linux-x86_64`、`rsko-windows-x86_64` artifacts（Linux 包含 `share/applications`、`share/icons`、`share/man/man1`、bash/zsh/fish 补全；也作为可复用 workflow 被 Release 调用）；`.github/workflows/release.yml` 只能手动 `workflow_dispatch`，输入 tag（和是否 prerelease），构建后通过 `gh release create` 创建 GitHub Release 并上传两个压缩包（已存在则用 `gh release upload --clobber` 更新）。`dev` 分支用于日常开发，开发完成后合并到 `main` 触发构建。
 
 ## 协作约定
 

@@ -1,0 +1,151 @@
+.TH RSKO 1 "2026-12-30" "rsko 0.1.0" "User Commands"
+.SH NAME
+rsko \- modern GPU\-accelerated terminal emulator for Wayland and Windows
+.SH SYNOPSIS
+.B rsko
+[\fIOPTIONS\fR] [\fB\-e\fR \fICOMMAND\fR [\fIARGS\fR...]]
+.br
+.B rsko \-\-server
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-socket\fR \fIPATH\fR]
+.SH DESCRIPTION
+.B rsko
+is a GPU\-accelerated terminal emulator built with Rust and wgpu.
+It provides a single\-window multi\-tab interface with an iOS\-style stacked
+card overview (and an optional 3D cube overview), crisp FreeType typography,
+programming ligatures, unlimited scrollback, incremental search with regex and
+OSC 133 command\-block filters, Sixel image display, custom GLSL shaders,
+and Neovide\-style cursor motion.
+.PP
+On Linux/Wayland the default GPU backend is Vulkan with a GLES fallback; on
+Windows it prefers DX12 with Vulkan/GL fallback. Configuration is stored in a
+TOML file and supports hot reload.
+.PP
+On Unix, a persistent per\-user client/server mode is enabled automatically:
+the first launch starts
+.B rsko \-\-server
+in the background, and subsequent invocations ask the server to fork a new
+window process that inherits the preloaded configuration and font database.
+.SH OPTIONS
+.TP
+.BR \-\-config " \fIFILE\fR"
+Use \fIFILE\fR instead of the default TOML configuration file.
+.TP
+.BR \-C ", " \-\-working-directory " \fIDIR\fR"
+Start the shell or command in \fIDIR\fR.
+.TP
+.BR \-e ", " \-\-command " \fICOMMAND\fR [\fIARGS\fR...]"
+Run \fICOMMAND\fR with optional arguments instead of the default shell.
+All arguments following \fB\-e\fR/\fB\-\-command\fR are passed to the command.
+.TP
+.B \-\-server
+Run as a persistent foreground Unix server that preloads configuration and
+fonts and forks a window process for each client request. Normally started
+automatically in the background; useful with process supervisors or for
+debugging.
+.TP
+.BR \-\-socket " \fIPATH\fR"
+Override the Unix socket path used for client/server communication.
+The default is
+.IR $XDG_RUNTIME_DIR/rsko.sock .
+.TP
+.BR \-h ", " \-\-help
+Show command\-line help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show version information and exit.
+.SH CONFIGURATION
+The default configuration path is
+.I $XDG_CONFIG_HOME/rsko/rsko.toml
+(or
+.IR ~/.config/rsko/rsko.toml )
+on Linux and
+.I %APPDATA%\\rsko\\rsko.toml
+on Windows. A commented default file is created when no configuration exists.
+The file is organized into
+.BR [font] ,
+.BR [window] ,
+.BR [colors] ,
+.BR [cursor] ,
+.BR [scrolling] ,
+.BR [ui] ,
+.BR [shell] ,
+.BR [behavior] ,
+and
+.B [keybindings]
+sections. Changes are hot\-reloaded while running, except for the shell
+configuration and switching an already opaque window to transparent.
+.PP
+Notable options include
+.BR ui.text_fade " / " ui.text_fade_exclude_apps
+for output text fade\-in (disabled by default for \fBcava\fR),
+.BR behavior.open_urls " / " behavior.link_click
+for Ctrl+click or direct\-click URL/path opening,
+.BR ui.frame_pacing " / " ui.frame_rate
+for fixed\-cadence frame submission, and
+.B [keybindings]
+for Linux or Windows shortcut style and per\-action bindings.
+.PP
+Shell integration via OSC 133 (A/B/C/D prompt and command markers) enables
+command\-block navigation, search range filters, and copying command output;
+rsko does not install shell hooks automatically.
+.SH ENVIRONMENT
+.TP
+.B RSKO_GPU_POWER
+GPU power preference:
+.BR high ,
+.BR low ,
+or
+.BR auto .
+Defaults to high\-performance with automatic fallback.
+.TP
+.B WGPU_BACKEND
+Force a wgpu backend (for example
+.BR vulkan ,
+.BR gl ,
+or
+.BR dx12 ).
+.TP
+.B RSKO_GLSLANG
+Path to
+.BR glslangValidator
+for compiling custom GLSL shaders.
+.TP
+.B RSKO_NO_DESKTOP_INTEGRATION
+If set, disable automatic writing of the managed user desktop entry and
+hicolor icons on Linux.
+.TP
+.B RUST_LOG
+Logging filter (for example
+.BR rsko=debug ).
+.TP
+.B XDG_RUNTIME_DIR
+Directory for the default server socket and log file on Unix.
+.SH FILES
+.TP
+.I ~/.config/rsko/rsko.toml
+User configuration (Linux).
+.TP
+.I ~/.local/share/applications/rsko.desktop
+Managed desktop entry written at startup on Linux.
+.TP
+.I ~/.local/share/icons/hicolor/scalable/apps/rsko.svg
+.br
+.I ~/.local/share/icons/hicolor/256x256/apps/rsko.png
+Hicolor application icons written at startup on Linux.
+.TP
+.I $XDG_RUNTIME_DIR/rsko.sock
+.I $XDG_RUNTIME_DIR/rsko.log
+Default server socket and log file.
+.TP
+.I ~/.local/share/rsko/extensions/
+Cached native extensions and installation markers.
+.SH EXAMPLES
+.nf
+rsko                         # open a new terminal window
+rsko \-C /tmp \-e htop         # run a command in a directory
+rsko \-\-config ./test.toml     # use an alternate configuration
+rsko \-\-server \-\-socket /tmp/rsko-test.sock
+.fi
+.SH SEE ALSO
+.BR rsko\-cli (1),
+.BR xdg-open (1)

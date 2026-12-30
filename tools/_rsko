@@ -1,0 +1,48 @@
+#compdef rsko
+# Zsh completion for rsko.
+# Install: copy to a directory in $fpath (e.g. /usr/share/zsh/site-functions/_rsko
+# or ~/.local/share/zsh/site-functions/_rsko).
+
+_rsko() {
+    local cur prev
+    cur="${words[CURRENT]}"
+    prev="${words[CURRENT-1]}"
+
+    case "$prev" in
+        --config|--socket)
+            _files
+            return
+            ;;
+        -C|--working-directory)
+            _directories
+            return
+            ;;
+        -e|--command)
+            _command_names -e
+            return
+            ;;
+    esac
+
+    if [[ "$cur" == --config=* ]]; then
+        _files -P "--config="
+        return
+    fi
+    if [[ "$cur" == --socket=* ]]; then
+        _files -P "--socket="
+        return
+    fi
+    if [[ "$cur" == --working-directory=* ]]; then
+        _directories -P "--working-directory="
+        return
+    fi
+
+    if [[ "$cur" == -* ]]; then
+        compadd -- --config -C --working-directory -e --command --server --socket -h --help -V --version
+    fi
+}
+
+if [ "$funcstack[1]" = "_rsko" ]; then
+    _rsko "$@"
+else
+    compdef _rsko rsko
+fi

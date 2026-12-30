@@ -299,7 +299,7 @@ sudo pacman -S --needed base-devel rustup pkgconf \
 - 编译器：Rust 1.88+（edition 2021）。
 - 系统库：FreeType 2、fontconfig、Wayland 客户端库（winit 自行加载）、Vulkan 或 OpenGL ES 驱动。
 - 字体：默认配置假设系统装有 `Cascadia Code NF`（Nerd Font 版）、`Noto Sans Mono CJK SC`、`Noto Color Emoji`、`DejaVu Sans Mono`；缺字体时会自动回退到系统等宽字体并记录一条日志。
-- 桌面图标：Linux/Wayland 下客户端不能直接设置任务栏图标，rsko 启动时会自动在 `$XDG_DATA_HOME`（默认 `~/.local/share`）写入 `applications/rsko.desktop` 与 `icons/hicolor/{scalable,256x256}/apps/rsko.{svg,png}`（带 `X-Rsko-Managed=true` 标记，不覆盖发行版/用户自定义的 desktop 文件），供面板按 `app_id=rsko` 显示内置 Logo；设置环境变量 `RSKO_NO_DESKTOP_INTEGRATION=1` 可禁用。Release 包也附带 `share/` 下相同文件。
+- 桌面图标：Linux/Wayland 下客户端不能直接设置任务栏图标，rsko 启动时会自动在 `$XDG_DATA_HOME`（默认 `~/.local/share`）写入 `applications/rsko.desktop`（含中英文 `GenericName` / `Comment`）与 `icons/hicolor/{scalable,256x256}/apps/rsko.{svg,png}`（带 `X-Rsko-Managed=true` 标记，不覆盖发行版/用户自定义的 desktop 文件），供面板按 `app_id=rsko` 显示内置 Logo；设置环境变量 `RSKO_NO_DESKTOP_INTEGRATION=1` 可禁用。发行版桌面文件在 `assets/rsko.desktop`，Release 包也附带 `share/` 下的 desktop、图标、Shell 补全和 man page。
 
 ### 编译
 
@@ -332,14 +332,29 @@ cargo build --release
 
 - **嵌套 Wayland WM 开关**：`rsko-cli wm on|off|toggle`，直接发送 `rsko-wm` DCS 序列（等价于 `printf '\033P+rsko-wm;on\033\\'`）。
 - **ANSI/SGR 可视测试**：`rsko-cli ansi-test`（原 `tools/ansi-test.sh` 已移入 CLI），覆盖 16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150 ms 超时回退；`--no-animation` 可跳过休眠与动画。
-- **Fish 补全**：仓库提供 `tools/rsko-cli.fish`（子命令、选项说明、`wm on/off/toggle`、`shader --mode auto/full/shadertoy`、图片/shader 文件路径补全）：
+### Shell 补全、man page 与桌面文件
+
+仓库提供 `rsko` 与 `rsko-cli` 的 fish/zsh/bash 补全、`rsko(1)` / `rsko-cli(1)` man page 和桌面条目；Linux Release 压缩包会安装到标准 `share/` 目录：
+
+- **fish**：`tools/rsko.fish`、`tools/rsko-cli.fish`（子命令、选项说明、`wm on/off/toggle`、`shader --mode auto/full/shadertoy`、图片/shader 文件路径补全）：
 
   ```bash
   mkdir -p ~/.config/fish/completions
+  ln -sf "$PWD/tools/rsko.fish" ~/.config/fish/completions/rsko.fish
   ln -sf "$PWD/tools/rsko-cli.fish" ~/.config/fish/completions/rsko-cli.fish
   ```
 
-  新开 fish 或直接按 Tab 即可看到补全提示；Release 压缩包也会附带该文件。
+- **bash**：`tools/rsko.bash`、`tools/rsko-cli.bash`（`source` 使用，或复制/链接到 `/usr/share/bash-completion/completions/rsko` 与 `.../rsko-cli`）。
+- **zsh**：`tools/_rsko`、`tools/_rsko-cli`（复制到 `$fpath` 中的目录，如 `/usr/share/zsh/site-functions/` 或 `~/.local/share/zsh/site-functions/`）。
+- **man page**：
+
+  ```bash
+  man ./man/rsko.1
+  man ./man/rsko-cli.1
+  # 安装：sudo install -Dm644 man/rsko.1 man/rsko-cli.1 /usr/local/share/man/man1/
+  ```
+
+- **.desktop**：`assets/rsko.desktop` 供发行版/Release 打包；运行时自动安装的 `~/.local/share/applications/rsko.desktop` 与图标由 `src/desktop.rs` 管理，可用 `desktop-file-validate assets/rsko.desktop` 校验。Release 压缩包对应路径为 `share/applications/rsko.desktop`、`share/icons/hicolor/...`、`share/man/man1/rsko{,-cli}.1`、`share/bash-completion/completions/rsko{,-cli}`、`share/zsh/site-functions/_rsko{,-cli}` 和 `share/fish/vendor_completions.d/rsko{,-cli}.fish`。
 
 ### Windows（实验性）
 

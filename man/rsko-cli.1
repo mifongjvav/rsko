@@ -1,0 +1,114 @@
+.TH RSKO-CLI 1 "2026-12-30" "rsko 0.1.0" "User Commands"
+.SH NAME
+rsko-cli \- terminal control utilities for the rsko terminal emulator
+.SH SYNOPSIS
+.B rsko-cli
+.I COMMAND
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B rsko-cli
+writes rsko terminal control sequences to standard output. It can be used
+interactively inside an rsko session, in shell pipelines, or in scripts to
+display Sixel images, place custom GLSL shaders, run the ANSI/SGR visual
+test, or toggle the nested Wayland compositor extension.
+.SH COMMANDS
+.TP
+.BR image " (aliases: " img ", " sixel )
+Display a PNG, JPEG, GIF (first frame), or BMP image using DEC Sixel.
+.TP
+.BR shader " (alias: " glsl )
+Send an rsko custom GLSL shader DCS command (\fBcmd=set\fR, \fBcmd=delete\fR,
+or \fBcmd=clear\fR).
+.TP
+.B ansi-test
+Run the ANSI/SGR/truecolor synchronized\-output visual test.
+.TP
+.B wm
+Send a \fBrsko\-wm\fR DCS command to toggle the nested Wayland compositor
+provided by the rsko Wayland WM extension.
+.SH OPTIONS
+.SS Common
+.TP
+.BR \-h ", " \-\-help
+Show help for the command and exit.
+.TP
+.BR \-V ", " \-\-version
+Show version information and exit.
+.SS image
+.TP
+.BR \-\-width " \fIPIXELS\fR"
+Target width in pixels, preserving aspect ratio. Conflicts with
+.BR \-\-scale .
+.TP
+.BR \-\-height " \fIPIXELS\fR"
+Target height in pixels, preserving aspect ratio. With
+.BR \-\-width ,
+both form a fit box. Conflicts with
+.BR \-\-scale .
+.TP
+.BR \-\-scale " \fIFACTOR\fR"
+Scale factor (1.0 is the original size). Conflicts with
+.BR \-\-width " and " \-\-height .
+.TP
+.B \-\-no\-dither
+Disable Floyd\-Steinberg dithering.
+.PP
+The positional
+.I FILE
+argument may be \fB\-\fR to read image data from standard input.
+Images larger than rsko's limits (8192 pixels per side or 32 megapixels) are
+scaled down proportionally with a warning.
+.SS shader
+.TP
+.BR \-\-id " \fIN\fR"
+Shader rectangle id; 0 lets rsko allocate one automatically.
+.TP
+.BR \-\-cols " \fIN\fR"
+Rectangle width in terminal cells (default 40).
+.TP
+.BR \-\-rows " \fIN\fR"
+Rectangle height in terminal cells (default 15).
+.TP
+.BR \-\-mode " \fIMODE\fR"
+Shader mode:
+.BR auto
+(default),
+.BR full ,
+or
+.BR shadertoy .
+.TP
+.BR \-\-delete " \fIID\fR"
+Delete the shader with the given id.
+.TP
+.B \-\-clear
+Remove all shaders.
+.PP
+The positional
+.I FILE
+argument is the GLSL source file; omit it or use \fB\-\fR to read from
+standard input.
+.SS ansi-test
+.TP
+.B \-\-no\-animation
+Skip sleeps and the two\-second synchronized\-output animation.
+.SS wm
+The positional argument is one of
+.BR on ,
+.BR off ,
+or
+.BR toggle .
+.SH EXAMPLES
+.nf
+rsko\-cli image screenshot.png \-\-width 640
+chafa \-\-format png logo.png | rsko\-cli image \-\-width 320 \-
+rsko\-cli shader examples/plasma.glsl \-\-id 1 \-\-cols 50 \-\-rows 20
+rsko\-cli shader \-\-delete 1
+rsko\-cli shader \-\-clear
+rsko\-cli ansi\-test \-\-no\-animation
+rsko\-cli wm toggle
+.fi
+.SH EXIT STATUS
+Returns 0 on success and 1 on invalid arguments, I/O errors, or invalid
+image/shader input. A broken stdout pipe is treated as success.
+.SH SEE ALSO
+.BR rsko (1)

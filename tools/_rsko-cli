@@ -1,0 +1,56 @@
+#compdef rsko-cli
+# Zsh completion for rsko-cli.
+# Install: copy to a directory in $fpath (e.g. /usr/share/zsh/site-functions/_rsko-cli
+# or ~/.local/share/zsh/site-functions/_rsko-cli).
+
+_rsko_cli() {
+    local cur prev cmd
+    cur="${words[CURRENT]}"
+    prev="${words[CURRENT-1]}"
+
+    if (( CURRENT == 2 )); then
+        compadd -- image img sixel shader glsl ansi-test wm
+        return
+    fi
+
+    cmd="${words[2]}"
+
+    if [[ "$prev" == --mode ]]; then
+        compadd -- auto full shadertoy
+        return
+    fi
+    case "$prev" in
+        --width|--height|--scale|--id|--cols|--rows|--delete)
+            return
+            ;;
+    esac
+
+    case "$cmd" in
+        image|img|sixel)
+            if [[ "$cur" == -* ]]; then
+                compadd -- --width --height --scale --no-dither -h --help
+            else
+                _files
+            fi
+            ;;
+        shader|glsl)
+            if [[ "$cur" == -* ]]; then
+                compadd -- --id --cols --rows --mode --delete --clear -h --help
+            else
+                _files
+            fi
+            ;;
+        ansi-test)
+            compadd -- --no-animation -h --help
+            ;;
+        wm)
+            compadd -- on off toggle
+            ;;
+    esac
+}
+
+if [ "$funcstack[1]" = "_rsko-cli" ]; then
+    _rsko-cli "$@"
+else
+    compdef _rsko-cli rsko-cli
+fi
