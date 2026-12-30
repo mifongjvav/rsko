@@ -31,7 +31,18 @@ from urllib.parse import unquote, urlparse
 
 WEB_DIR = Path(__file__).resolve().parent
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-RSKO_VERSION = "0.2.0"
+RSKO_VERSION = "0.2.1"
+
+def local_config_path():
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    user_cfg = Path(xdg) / "rsko" / "rsko.toml"
+    if user_cfg.is_file():
+        return user_cfg
+    repo_cfg = WEB_DIR.parent / "rsko.toml"
+    if repo_cfg.is_file():
+        return repo_cfg
+    return None
+
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -124,8 +135,33 @@ class Handler(BaseHTTPRequestHandler):
         upgrade = (self.headers.get("Upgrade") or "").lower()
         if path == "/ws" and upgrade == "websocket":
             self.handle_ws()
+        elif path == "/rsko.toml":
+            self.serve_config()
         else:
             self.serve_static(path)
+
+    def send_bytes(self, data, ctype):
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def serve_config(self):
+        cfg = local_config_path()
+        if cfg is None:
+            self.send_error(404)
+            return
+        try:
+            data = cfg.read_bytes()
+        except OSError:
+            self.send_error(404)
+            return
+        self.send_bytes(data, "text/plain; charset=utf-8")
 
     def serve_static(self, path):
         if path == "/":
@@ -144,15 +180,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         data = target.read_bytes()
         ctype = MIME.get(target.suffix.lower(), "application/octet-stream")
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        self.send_bytes(data, ctype)
 
     def handle_ws(self):
         key = self.headers.get("Sec-WebSocket-Key")

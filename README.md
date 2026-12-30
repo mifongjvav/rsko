@@ -377,13 +377,15 @@ cargo build --release
   python3 web/serve.py 8080
   ```
 
-  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本机 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`；服务进程名通过 `PR_SET_NAME` 设为 `rsko-wasm`，并向 shell 导出 `TERM_PROGRAM=rsko-wasm` / `TERM_PROGRAM_VERSION=0.2.0`，因此 fastfetch 等按父进程链识别终端的工具会显示 `rsko-wasm`）。打开：
+  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本机 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`；服务进程名通过 `PR_SET_NAME` 设为 `rsko-wasm`，并向 shell 导出 `TERM_PROGRAM=rsko-wasm` / `TERM_PROGRAM_VERSION=0.2.1`，因此 fastfetch 等按父进程链识别终端的工具会显示 `rsko-wasm`）。打开：
 
   - `http://localhost:8080/?pty=/ws`：连接本机真实 shell（也可用 `?pty=ws://host:port/path`，或在 JS 启动前设置 `globalThis.rskoPtyUrl` 连接任意 raw-bytes WebSocket PTY；二进制帧为原始终端字节）。
   - `http://localhost:8080/`：没有后端时使用内置演示 shell（`help` 查看命令，支持行编辑、历史、`echo`/`cd`/`clear` 等）。
 
+- 配置：`web/serve.py` 会在 `/rsko.toml` 提供本机配置（优先 `$XDG_CONFIG_HOME/rsko/rsko.toml` 或 `~/.config/rsko/rsko.toml`，不存在时回退仓库根 `rsko.toml`）；`web/index.html` 启动时通过 `fetch` 读取并作为 `globalThis.rskoConfigText` 交给 wasm 解析（`?config=URL` 可指定其它 TOML 地址）。因此本机的 `text_blink_fade = true`、配色、字体等配置在浏览器中同样生效；配置在页面启动时读取一次，修改后刷新页面即可，**不支持运行中热重载**。若地址返回 404 或解析失败则回退内置默认配置。
 - 字体通过浏览器 Canvas 2D 测量和栅格化：直接使用浏览器可用字体及 CSS 回退链（不嵌入 TTF/FreeType），CJK 与 Emoji 走系统/浏览器字体回退；Nerd Font 图标是否显示取决于访问者系统。剪贴板复制通过 `navigator.clipboard.writeText`，粘贴支持 `Ctrl+Shift+V` / 浏览器习惯的 `Ctrl+V`（`readText`）以及页面 `paste` 事件。
-- 限制：原生动态库扩展、Client/Server 模式、跨窗口标签页传递和配置文件热重载在浏览器中不可用（使用内置默认配置）；`glslangValidator` 不可用，终端内自定义 GLSL shader 回退到 naga 的 GLSL 前端；IME 组合输入与浏览器保留快捷键（如 `Ctrl+W`/`Ctrl+T`）受限。
+- 终端内自定义 GLSL shader：浏览器没有 `glslangValidator`，使用 `naga` 的 GLSL 前端，并在编译前自动为普通 `uniform`/采样器/输入输出补全 `layout(binding=...)` / `layout(location=...)`，把 `u_time`、`u_resolution` 等独立 uniform 映射到每帧自动填充的资源；随仓库的 `examples/full.glsl`、`examples/plasma.glsl`、`examples/cube_triangle.glsl` 均可直接在 wasm 版渲染（仍受 naga GLSL 前端子集限制，极少数高级特性如阴影采样器可能不可用）。
+- 限制：原生动态库扩展、Client/Server 模式、跨窗口标签页传递和配置运行中热重载在浏览器中不可用（配置仅在启动/刷新时读取）；IME 组合输入与浏览器保留快捷键（如 `Ctrl+W`/`Ctrl+T`）受限。
 
 ### Windows（实验性）
 
@@ -452,7 +454,7 @@ cargo test --locked
 
 在 rsko 内可直接运行可视化测试：`./target/release/rsko-cli ansi-test`（16/256/24 位真彩色、SGR 属性、下划线样式与颜色、慢/快文本闪烁、上下标、同步输出 2026 合帧动画与 150ms 超时回退；`--no-animation` 跳过休眠与动画）。
 
-当前包含 119 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 124 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、OSC 133 命令块解析、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中/正则/大小写/整词/命令块范围筛选、URL/路径/行号后缀识别与命令输出提取、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、字形图集分配边界与 `Frame` 复用清理、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验与自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
+当前包含 121 个根包单元测试 + 5 个 `rsko-cli` 单元测试（共 126 项），覆盖单元格/行/宽字符、滚动与滚动区域、备用屏、VT 解析与 SGR（含慢/快闪烁、上标/下标、真彩色与下划线色）、同步输出模式 2026、Kitty 键盘协商与编码、OSC 查询/超链接/剪贴板事件、OSC 133 命令块解析、ED 3/RIS 回归、reflow（含宽字符、多次往返与空白填充行处理）、Kitty 键盘栈隔离、XTWINOPS 回归、查找匹配/编辑/宽字符命中/正则/大小写/整词/命令块范围筛选、URL/路径/行号后缀识别与命令输出提取、字体连字 shaping、形状缓存复用、光标呼吸脉冲曲线、输出平滑滚动偏移、新文本淡入与擦除不淡出、CJK/Emoji 回退与 ZWJ 字形、Nerd Font 自动回退、Neovide 风格四角弹簧/短跳/拖尾/残影光标、光标粒子 VFX 生命周期与隐藏态抑制、制表符（box-drawing）与方块元素像素对齐、行列无缝平铺、字形图集分配边界与 `Frame` 复用清理、Sixel 解码与放置、DCS 处理、GLSL→WGSL 着色器编译/校验（含 naga GLSL 回退示例与 WGSL 校验）、自定义 shader DCS 放置/删除/清屏、客户端/服务端协议编解码、扩展清单解析/安装缓存/命令路径块/sha256 校验与配置键读写、终端快照序列化与 PTY fd 传递等。
 
 ---
 

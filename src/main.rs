@@ -253,7 +253,27 @@ mod web_entry {
         std::panic::set_hook(Box::new(|info| {
             web_sys::console::error_1(&JsValue::from_str(&format!("rsko panic: {info}")));
         }));
-        let config = Config::parse_text(config::DEFAULT_CONFIG).unwrap_or_default();
+        let mut config = Config::parse_text(config::DEFAULT_CONFIG).unwrap_or_default();
+        if let Ok(global) =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("rskoConfigText"))
+        {
+            if let Some(text) = global.as_string().filter(|t| !t.trim().is_empty()) {
+                match Config::parse_text(&text) {
+                    Ok(parsed) => {
+                        log::info!(
+                            "loaded browser config (text_blink_fade={})",
+                            parsed.ui.text_blink_fade
+                        );
+                        config = parsed;
+                    }
+                    Err(e) => {
+                        web_sys::console::warn_1(&JsValue::from_str(&format!(
+                            "rsko: browser config rejected, using defaults: {e}"
+                        )));
+                    }
+                }
+            }
+        }
         let launch = LaunchOptions {
             cwd: None,
             command: Vec::new(),

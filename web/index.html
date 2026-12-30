@@ -69,6 +69,15 @@
       } else {
         showStatus("Initializing rsko (WebGPU)…", true);
       }
+      try {
+        const configUrl = params.get("config") || "./rsko.toml";
+        const resp = await fetch(configUrl, { cache: "no-store" });
+        if (resp.ok) {
+          globalThis.rskoConfigText = await resp.text();
+        }
+      } catch (_) {
+        // Config is optional; fall back to the built-in default config.
+      }
       const { default: init, rsko_paste_text } = await import("./rsko.js");
       await init();
       window.addEventListener("paste", (ev) => {

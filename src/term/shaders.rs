@@ -207,10 +207,10 @@ bool rsko_isnan(float x) { return x != x; }
 bvec2 rsko_isnan(vec2 x) { return notEqual(x, x); }
 bvec3 rsko_isnan(vec3 x) { return notEqual(x, x); }
 bvec4 rsko_isnan(vec4 x) { return notEqual(x, x); }
-bool rsko_isinf(float x) { return abs(x) > 3.402823466e38; }
-bvec2 rsko_isinf(vec2 x) { return greaterThan(abs(x), vec2(3.402823466e38)); }
-bvec3 rsko_isinf(vec3 x) { return greaterThan(abs(x), vec3(3.402823466e38)); }
-bvec4 rsko_isinf(vec4 x) { return greaterThan(abs(x), vec4(3.402823466e38)); }
+bool rsko_isinf(float x) { return x != 0.0 && (x * 0.5) == x; }
+bvec2 rsko_isinf(vec2 x) { return bvec2(rsko_isinf(x.x), rsko_isinf(x.y)); }
+bvec3 rsko_isinf(vec3 x) { return bvec3(rsko_isinf(x.x), rsko_isinf(x.y), rsko_isinf(x.z)); }
+bvec4 rsko_isinf(vec4 x) { return bvec4(rsko_isinf(x.x), rsko_isinf(x.y), rsko_isinf(x.z), rsko_isinf(x.w)); }
 float rsko_modf(float x, out float i) { i = trunc(x); return x - i; }
 vec2 rsko_modf(vec2 x, out vec2 i) { i = trunc(x); return x - i; }
 vec3 rsko_modf(vec3 x, out vec3 i) { i = trunc(x); return x - i; }
@@ -221,16 +221,34 @@ float rsko_frexp(float x, out int e) {
     return ldexp(x, -e);
 }
 vec2 rsko_frexp(vec2 x, out ivec2 e) {
-    e = ivec2(0);
-    return vec2(rsko_frexp(x.x, e.x), rsko_frexp(x.y, e.y));
+    int e0;
+    int e1;
+    float r0 = rsko_frexp(x.x, e0);
+    float r1 = rsko_frexp(x.y, e1);
+    e = ivec2(e0, e1);
+    return vec2(r0, r1);
 }
 vec3 rsko_frexp(vec3 x, out ivec3 e) {
-    e = ivec3(0);
-    return vec3(rsko_frexp(x.x, e.x), rsko_frexp(x.y, e.y), rsko_frexp(x.z, e.z));
+    int e0;
+    int e1;
+    int e2;
+    float r0 = rsko_frexp(x.x, e0);
+    float r1 = rsko_frexp(x.y, e1);
+    float r2 = rsko_frexp(x.z, e2);
+    e = ivec3(e0, e1, e2);
+    return vec3(r0, r1, r2);
 }
 vec4 rsko_frexp(vec4 x, out ivec4 e) {
-    e = ivec4(0);
-    return vec4(rsko_frexp(x.x, e.x), rsko_frexp(x.y, e.y), rsko_frexp(x.z, e.z), rsko_frexp(x.w, e.w));
+    int e0;
+    int e1;
+    int e2;
+    int e3;
+    float r0 = rsko_frexp(x.x, e0);
+    float r1 = rsko_frexp(x.y, e1);
+    float r2 = rsko_frexp(x.z, e2);
+    float r3 = rsko_frexp(x.w, e3);
+    e = ivec4(e0, e1, e2, e3);
+    return vec4(r0, r1, r2, r3);
 }
 "#
 }
@@ -999,10 +1017,252 @@ fn glslang_to_module(full: &str) -> Result<naga::Module, String> {
     }
 }
 
+/// Find the layout qualifier immediately preceding the end of `out`.
+/// Returns the index of its opening `(` and whether it already has `key`.
+fn trailing_layout(out: &[u8], key: &str) -> Option<(usize, bool)> {
+    let mut i = out.len();
+    while i > 0 && out[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || out[i - 1] != b')' {
+        return None;
+    }
+    let close = i - 1;
+    let mut depth = 0i32;
+    let mut j = close;
+    loop {
+        match out[j] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if j == 0 {
+            return None;
+        }
+        j -= 1;
+    }
+    let mut k = j;
+    while k > 0 && out[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    let end = k;
+    while k > 0 && (out[k - 1].is_ascii_alphanumeric() || out[k - 1] == b'_') {
+        k -= 1;
+    }
+    if &out[k..end] != b"layout" {
+        return None;
+    }
+    let content = String::from_utf8_lossy(&out[j + 1..close]);
+    let has_key = content
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == key);
+    Some((j, has_key))
+}
+
+/// Insert `text` before any interpolation/memory qualifiers that precede an
+/// `in`/`out` keyword (e.g. `flat in int x;` -> `layout(...) flat in int x;`).
+fn qualifier_insert_pos(out: &[u8]) -> usize {
+    let mut pos = out.len();
+    loop {
+        let mut p = pos;
+        while p > 0 && out[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        let end = p;
+        while p > 0 && (out[p - 1].is_ascii_alphanumeric() || out[p - 1] == b'_') {
+            p -= 1;
+        }
+        if p == end {
+            return pos;
+        }
+        let word = String::from_utf8_lossy(&out[p..end]);
+        if matches!(
+            word.as_ref(),
+            "flat"
+                | "smooth"
+                | "noperspective"
+                | "centroid"
+                | "sample"
+                | "patch"
+                | "invariant"
+                | "precise"
+        ) {
+            pos = p;
+        } else {
+            return pos;
+        }
+    }
+}
+
+/// Naga's GLSL frontend (unlike glslang with --amb/--aml) requires an explicit
+/// `layout(binding=N)` on every uniform/buffer/sampler block or variable and
+/// explicit locations on fragment inputs/outputs. Inject synthesized ones
+/// where missing; bindings are renumbered deterministically in
+/// `finalize_module` and the synthesized vertex stage passes inputs by
+/// location.
+fn naga_prepare_source(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() + 128);
+    let mut next_binding = 0u32;
+    let mut next_in_location = 0u32;
+    let mut next_out_location = 0u32;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut at_line_start = true;
+    let mut in_directive = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            let start = i;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        if c == b'\n' {
+            out.push(c);
+            i += 1;
+            at_line_start = true;
+            in_directive = false;
+            continue;
+        }
+        if c == b'\r' || c == b' ' || c == b'\t' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if at_line_start && c == b'#' {
+            in_directive = true;
+            at_line_start = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if in_directive {
+            if c == b'\\' && i + 1 < b.len() && b[i + 1] == b'\n' {
+                out.push(b'\\');
+                out.push(b'\n');
+                i += 2;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        at_line_start = false;
+        if c == b'{' {
+            depth += 1;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'}' {
+            depth = (depth - 1).max(0);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'(' {
+            paren_depth += 1;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b')' {
+            paren_depth = (paren_depth - 1).max(0);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1;
+            }
+            let ident = String::from_utf8_lossy(&b[start..i]).into_owned();
+            if depth == 0 && paren_depth == 0 {
+                if ident == "uniform" || ident == "buffer" {
+                    match trailing_layout(&out, "binding") {
+                        Some((_, true)) => {}
+                        Some((open, false)) => {
+                            let insert = format!("binding = {next_binding}, ");
+                            out.splice(open + 1..open + 1, insert.bytes());
+                            next_binding += 1;
+                        }
+                        None => {
+                            let insert = format!("layout(binding = {next_binding}) ");
+                            out.extend_from_slice(insert.as_bytes());
+                            next_binding += 1;
+                        }
+                    }
+                } else if ident == "in" || ident == "out" {
+                    let is_in = ident == "in";
+                    match trailing_layout(&out, "location") {
+                        Some((_, true)) => {}
+                        Some((open, false)) => {
+                            let location = if is_in {
+                                next_in_location
+                            } else {
+                                next_out_location
+                            };
+                            let insert = format!("location = {location}, ");
+                            out.splice(open + 1..open + 1, insert.bytes());
+                            if is_in {
+                                next_in_location += 1;
+                            } else {
+                                next_out_location += 1;
+                            }
+                        }
+                        None => {
+                            let location = if is_in {
+                                next_in_location
+                            } else {
+                                next_out_location
+                            };
+                            let insert = format!("layout(location = {location}) ");
+                            let pos = qualifier_insert_pos(&out);
+                            out.splice(pos..pos, insert.bytes());
+                            if is_in {
+                                next_in_location += 1;
+                            } else {
+                                next_out_location += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
+}
+
 fn naga_glsl_to_module(full: &str) -> Result<naga::Module, String> {
+    let prepared = naga_prepare_source(full);
     let mut frontend = naga::front::glsl::Frontend::default();
     let options = naga::front::glsl::Options::from(ShaderStage::Fragment);
-    frontend.parse(&options, full).map_err(|errs| {
+    frontend.parse(&options, &prepared).map_err(|errs| {
         let mut msg = String::new();
         for e in errs.errors {
             msg.push_str(&format!("{e}; "));
@@ -1306,15 +1566,20 @@ fn classify_resource(
     ty: naga::Handle<naga::Type>,
     space: &AddressSpace,
     layouter: &naga::proc::Layouter,
+    var_name: Option<&str>,
 ) -> Result<ShaderResource, String> {
     match *space {
         AddressSpace::Uniform => {
             let raw = layouter[ty].size;
             let size = raw.max(16).div_ceil(16) * 16;
-            Ok(ShaderResource::Uniform {
-                size,
-                fields: collect_uniform_fields(module, ty),
-            })
+            let fields = match &module.types[ty].inner {
+                TypeInner::Struct { .. } => collect_uniform_fields(module, ty),
+                other => var_name
+                    .and_then(|name| uniform_field_kind(name, other))
+                    .map(|kind| vec![UniformField { offset: 0, kind }])
+                    .unwrap_or_default(),
+            };
+            Ok(ShaderResource::Uniform { size, fields })
         }
         AddressSpace::Storage { access } => {
             let raw = layouter[ty].size;
@@ -1384,7 +1649,7 @@ fn finalize_module(mut module: naga::Module) -> Result<CompiledShader, String> {
     let mut next_binding = 1u32;
     let mut bindings = Vec::new();
     for h in handles {
-        let (ty, space, has_binding, is_rsko) = {
+        let (ty, space, has_binding, is_rsko, var_name) = {
             let var = &module.global_variables[h];
             if var.binding.is_none() {
                 continue;
@@ -1394,6 +1659,7 @@ fn finalize_module(mut module: naga::Module) -> Result<CompiledShader, String> {
                 var.space,
                 var.binding.is_some(),
                 is_rsko_uniform(&module, var),
+                var.name.clone(),
             )
         };
         if !has_binding {
@@ -1410,7 +1676,7 @@ fn finalize_module(mut module: naga::Module) -> Result<CompiledShader, String> {
         next_binding = next_binding
             .checked_add(1)
             .ok_or_else(|| "too many shader resources".to_string())?;
-        let resource = classify_resource(&module, ty, &space, &layouter)?;
+        let resource = classify_resource(&module, ty, &space, &layouter, var_name.as_deref())?;
         module.global_variables[h].binding = Some(naga::ResourceBinding { group: 0, binding });
         bindings.push(ShaderBinding { binding, resource });
     }
@@ -1578,11 +1844,21 @@ void main() {
 "#;
         let compiled = compile_glsl_fragment(shader).expect("advanced full shader should compile");
         assert!(compiled.bindings.len() >= 5, "{:?}", compiled.bindings);
-        assert!(compiled.bindings.iter().any(
-            |b| matches!(&b.resource, ShaderResource::Uniform { fields, .. }
-                if fields.iter().any(|f| matches!(f.kind, UniformFieldKind::Time { .. }))
-                && fields.iter().any(|f| matches!(f.kind, UniformFieldKind::Resolution { .. })))
-        ));
+        let uniform_fields: Vec<&UniformField> = compiled
+            .bindings
+            .iter()
+            .filter_map(|b| match &b.resource {
+                ShaderResource::Uniform { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(uniform_fields
+            .iter()
+            .any(|f| matches!(f.kind, UniformFieldKind::Time { .. })));
+        assert!(uniform_fields
+            .iter()
+            .any(|f| matches!(f.kind, UniformFieldKind::Resolution { .. })));
         assert!(compiled
             .bindings
             .iter()
@@ -1631,14 +1907,102 @@ void main() {
     }
 
     #[test]
+    fn naga_fallback_prelude_helpers_generate_valid_wgsl() {
+        let shader = r#"#version 450 core
+layout(location = 0) out vec4 color;
+void main() {
+    float ipart;
+    float frac = modf(gl_FragCoord.x, ipart);
+    int exp;
+    float mant = frexp(gl_FragCoord.x + 1.0, exp);
+    ivec2 e2;
+    vec2 m2 = frexp(gl_FragCoord.xy, e2);
+    vec2 i2;
+    vec2 f2 = modf(gl_FragCoord.xy, i2);
+    int bits = bitCount(int(gl_FragCoord.x));
+    color = vec4(
+        frac + mant + m2.x + f2.x,
+        float(exp + e2.x + bits),
+        float(isinf(gl_FragCoord.x)) + float(isnan(gl_FragCoord.y)),
+        1.0
+    );
+}
+"#;
+        let rewritten = rewrite_legacy_texture_calls(shader);
+        let expanded = split_combined_samplers(&rewritten).unwrap();
+        let full = wrap_full(&expanded);
+        let compiled = naga_glsl_to_module(&full)
+            .and_then(finalize_module)
+            .expect("naga fallback prelude helpers should compile");
+        naga::front::wgsl::parse_str(&compiled.wgsl)
+            .expect("naga fallback prelude helpers should generate valid WGSL");
+    }
+
+    #[test]
+    fn naga_fallback_compiles_all_example_shaders() {
+        for (name, src) in [
+            ("plasma", include_str!("../../examples/plasma.glsl")),
+            ("full", include_str!("../../examples/full.glsl")),
+            (
+                "cube_triangle",
+                include_str!("../../examples/cube_triangle.glsl"),
+            ),
+        ] {
+            let rewritten = rewrite_legacy_texture_calls(src);
+            let expanded = split_combined_samplers(&rewritten).unwrap();
+            let full = if detect_shadertoy(&expanded) {
+                wrap_shadertoy(&expanded)
+            } else {
+                wrap_full(&expanded)
+            };
+            let result = naga_glsl_to_module(&full).and_then(finalize_module);
+            let compiled = result.unwrap_or_else(|e| panic!("{name} failed: {e}"));
+            naga::front::wgsl::parse_str(&compiled.wgsl)
+                .unwrap_or_else(|e| panic!("{name} generated invalid WGSL: {e}"));
+            if let Some(vertex) = &compiled.vertex_wgsl {
+                naga::front::wgsl::parse_str(vertex)
+                    .unwrap_or_else(|e| panic!("{name} generated invalid vertex WGSL: {e}"));
+            }
+            if name == "full" {
+                let fields: Vec<&UniformField> = compiled
+                    .bindings
+                    .iter()
+                    .filter_map(|b| match &b.resource {
+                        ShaderResource::Uniform { fields, .. } => Some(fields),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                assert!(fields
+                    .iter()
+                    .any(|f| matches!(f.kind, UniformFieldKind::Time { .. })));
+                assert!(fields
+                    .iter()
+                    .any(|f| matches!(f.kind, UniformFieldKind::Resolution { .. })));
+            }
+        }
+    }
+
+    #[test]
     fn compiles_bundled_full_example_shader() {
         let compiled = compile_glsl_fragment(include_str!("../../examples/full.glsl"))
             .expect("example full GLSL shader should compile");
         assert!(compiled.wgsl.contains("@fragment"));
-        assert!(compiled.bindings.iter().any(|b| matches!(
-            &b.resource,
-            ShaderResource::Uniform { fields, .. } if fields.len() >= 2
-        )));
+        let fields: Vec<&UniformField> = compiled
+            .bindings
+            .iter()
+            .filter_map(|b| match &b.resource {
+                ShaderResource::Uniform { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(fields
+            .iter()
+            .any(|f| matches!(f.kind, UniformFieldKind::Time { .. })));
+        assert!(fields
+            .iter()
+            .any(|f| matches!(f.kind, UniformFieldKind::Resolution { .. })));
     }
 
     #[test]
