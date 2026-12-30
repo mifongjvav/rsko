@@ -31,6 +31,7 @@ from urllib.parse import unquote, urlparse
 
 WEB_DIR = Path(__file__).resolve().parent
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+RSKO_VERSION = "0.2.0"
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -178,9 +179,12 @@ def bridge_pty(sock, shell):
         os.environ["TERM"] = "xterm-256color"
         os.environ["COLORTERM"] = "truecolor"
         os.environ["TERM_PROGRAM"] = "rsko-wasm"
-        os.environ["TERM_PROGRAM_VERSION"] = "0.1.0"
-        os.environ["TERM_PROGRAM_VERSION_MAJOR"] = "0"
-        os.environ["TERM_PROGRAM_VERSION_MINOR"] = "1"
+        os.environ["TERM_PROGRAM_VERSION"] = RSKO_VERSION
+        version_parts = RSKO_VERSION.split(".")
+        os.environ["TERM_PROGRAM_VERSION_MAJOR"] = version_parts[0]
+        os.environ["TERM_PROGRAM_VERSION_MINOR"] = (
+            version_parts[1] if len(version_parts) > 1 else "0"
+        )
         try:
             os.chdir(os.path.expanduser("~"))
         except OSError:

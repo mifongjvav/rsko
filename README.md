@@ -377,7 +377,7 @@ cargo build --release
   python3 web/serve.py 8080
   ```
 
-  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本机 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`；服务进程名通过 `PR_SET_NAME` 设为 `rsko-wasm`，并向 shell 导出 `TERM_PROGRAM=rsko-wasm` / `TERM_PROGRAM_VERSION=0.1.0`，因此 fastfetch 等按父进程链识别终端的工具会显示 `rsko-wasm`）。打开：
+  `web/serve.py` 仅使用 Python 标准库，同时托管静态页面并把 `/ws` 桥接到本机 PTY（每条 WebSocket 连接启动一个 `$SHELL`；终端尺寸变化以文本帧 `{"type":"resize","cols":...,"rows":...}` 同步 `TIOCSWINSZ`；服务进程名通过 `PR_SET_NAME` 设为 `rsko-wasm`，并向 shell 导出 `TERM_PROGRAM=rsko-wasm` / `TERM_PROGRAM_VERSION=0.2.0`，因此 fastfetch 等按父进程链识别终端的工具会显示 `rsko-wasm`）。打开：
 
   - `http://localhost:8080/?pty=/ws`：连接本机真实 shell（也可用 `?pty=ws://host:port/path`，或在 JS 启动前设置 `globalThis.rskoPtyUrl` 连接任意 raw-bytes WebSocket PTY；二进制帧为原始终端字节）。
   - `http://localhost:8080/`：没有后端时使用内置演示 shell（`help` 查看命令，支持行编辑、历史、`echo`/`cd`/`clear` 等）。
