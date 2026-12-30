@@ -13,6 +13,7 @@ SPDX-License-Identifier: MPL-2.0
 
 import argparse
 import base64
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -42,6 +43,22 @@ MIME = {
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
 }
+
+
+def set_process_name(name):
+    """Set the process name seen in /proc/<pid>/comm (used by terminal
+    detectors such as fastfetch that walk the parent process chain)."""
+    raw = name.encode("utf-8")[:15]
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(15, ctypes.c_char_p(raw), 0, 0, 0)  # PR_SET_NAME
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/comm", "w", encoding="utf-8") as f:
+            f.write(name[:15])
+    except OSError:
+        pass
 
 
 def ws_send(sock, opcode, payload):
@@ -160,6 +177,10 @@ def bridge_pty(sock, shell):
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.environ["COLORTERM"] = "truecolor"
+        os.environ["TERM_PROGRAM"] = "rsko-wasm"
+        os.environ["TERM_PROGRAM_VERSION"] = "0.1.0"
+        os.environ["TERM_PROGRAM_VERSION_MAJOR"] = "0"
+        os.environ["TERM_PROGRAM_VERSION_MINOR"] = "1"
         try:
             os.chdir(os.path.expanduser("~"))
         except OSError:
@@ -269,6 +290,7 @@ def main():
     parser.add_argument("port", nargs="?", type=int, default=8080)
     parser.add_argument("--bind", default="127.0.0.1")
     args = parser.parse_args()
+    set_process_name("rsko-wasm")
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     server.daemon_threads = True
     print(f"Serving {WEB_DIR} on http://localhost:{args.port}/")
