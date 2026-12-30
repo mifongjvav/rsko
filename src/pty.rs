@@ -282,6 +282,26 @@ impl PtySession {
     /// Prepare a Unix PTY for transferring to another rsko window: stop the
     /// reader thread so the target can take over reading, and return the
     /// master fd to duplicate over SCM_RIGHTS.
+    /// Process name of the foreground job (Linux `/proc/<pgrp>/comm`).
+    /// Used to skip text fade-in for rapidly redrawing applications (e.g. cava).
+    pub fn foreground_process_name(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let pgid = self.master.process_group_leader()?;
+            let comm = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
+            let name = comm.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     #[cfg(unix)]
     pub fn prepare_transfer(&mut self) -> Result<RawFd> {
         if let Some(mut reader) = self.reader.take() {

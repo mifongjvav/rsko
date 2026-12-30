@@ -1419,11 +1419,12 @@ impl App {
         // Newly displayed output text fades in (active-grid rows at live
         // bottom only; history scrollback, alt screen and animations=off do
         // not fade).
-        let fade_ms_cfg = if cfg.ui.animations && cfg.ui.text_fade {
-            cfg.ui.text_fade_ms
-        } else {
-            0
-        };
+        let fade_ms_cfg =
+            if cfg.ui.animations && cfg.ui.text_fade && !st.text_fade_disabled_for_app(cfg) {
+                cfg.ui.text_fade_ms
+            } else {
+                0
+            };
         let fade_active =
             fade_ms_cfg > 0 && !alt && st.term.display_offset == 0 && st.scroll.target <= 0.01;
         if fade_active {

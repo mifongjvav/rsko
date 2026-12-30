@@ -259,6 +259,10 @@ pub struct UiConfig {
     /// Set to 0 to disable; ignored on the alternate screen and when
     /// `animations = false`.
     pub text_fade_ms: u64,
+    /// Foreground process names (matched case-insensitively against the
+    /// Linux `/proc/<pgrp>/comm`) for which text fade-in is disabled. Useful
+    /// for continuously redrawn programs such as cava.
+    pub text_fade_exclude_apps: Vec<String>,
     /// Animate ANSI blinking text (SGR 5/6) with a smooth fade in/out instead
     /// of a hard on/off toggle.
     pub text_blink_fade: bool,
@@ -404,6 +408,20 @@ impl Default for ScrollingConfig {
     }
 }
 
+impl UiConfig {
+    /// Whether text fade-in should be skipped for the given foreground
+    /// process name (case-insensitive, trimmed; empty names never match).
+    pub fn text_fade_disabled_for(&self, process: Option<&str>) -> bool {
+        let Some(process) = process.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.text_fade_exclude_apps.iter().any(|name| {
+            let name = name.trim();
+            !name.is_empty() && name.eq_ignore_ascii_case(process)
+        })
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
@@ -412,6 +430,7 @@ impl Default for UiConfig {
             fade_ms: 120,
             text_fade: true,
             text_fade_ms: 70,
+            text_fade_exclude_apps: vec!["cava".into()],
             text_blink_fade: false,
             cube_invert_x: false,
             cube_invert_y: false,
@@ -628,6 +647,18 @@ mod tests {
         assert!(!cfg.ui.text_blink_fade);
         assert!(cfg.ui.frame_pacing);
         assert_eq!(cfg.ui.frame_rate, FrameRate::Fixed(60));
+        assert_eq!(cfg.ui.text_fade_exclude_apps, ["cava"]);
+        assert!(cfg.ui.text_fade_disabled_for(Some("cava")));
+        assert!(cfg.ui.text_fade_disabled_for(Some(" CAVA ")));
+        assert!(!cfg.ui.text_fade_disabled_for(Some("bash")));
+        assert!(!cfg.ui.text_fade_disabled_for(None));
+        let excluded = Config::parse_text("[ui]\ntext_fade_exclude_apps = [\"btop\", \"cava\"]\n")
+            .expect("text fade exclude list parses");
+        assert_eq!(excluded.ui.text_fade_exclude_apps, ["btop", "cava"]);
+        assert!(excluded.ui.text_fade_disabled_for(Some("btop")));
+        let none_excluded = Config::parse_text("[ui]\ntext_fade_exclude_apps = []\n").unwrap();
+        assert!(none_excluded.ui.text_fade_exclude_apps.is_empty());
+        assert!(!none_excluded.ui.text_fade_disabled_for(Some("cava")));
         let overridden = Config::parse_text(
             "[ui]\ntext_fade = false\ntext_blink_fade = true\nframe_pacing = false\nframe_rate = 120\n",
         )

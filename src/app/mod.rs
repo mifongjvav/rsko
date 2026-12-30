@@ -515,6 +515,9 @@ pub struct State {
     pub cursor: CursorAnim,
     pub vfx: VfxSystem,
     pub text_fade: TextFade,
+    /// Foreground process name of this tab's PTY (Linux), used to disable
+    /// text fade-in for configured apps such as cava.
+    pub foreground_app: Option<String>,
     pub blink_origin: Instant,
     pub search_blink_origin: Instant,
     /// Blink phases as of the last rendered frame, used by the event loop to
@@ -587,6 +590,19 @@ pub struct TabSession {
 }
 
 impl State {
+    pub fn refresh_foreground_app(&mut self) {
+        let app = self.pty.foreground_process_name();
+        if app != self.foreground_app {
+            log::debug!("foreground app: {app:?}");
+            self.foreground_app = app;
+        }
+    }
+
+    pub fn text_fade_disabled_for_app(&self, cfg: &Config) -> bool {
+        cfg.ui
+            .text_fade_disabled_for(self.foreground_app.as_deref())
+    }
+
     /// Replace the active tab's fields with `new`, returning the previous
     /// active tab's session under `old_id`.
     pub fn swap_session(&mut self, old_id: u64, new: TabSession) -> TabSession {
@@ -886,6 +902,7 @@ impl App {
             st.last_motion_cell = None;
             st.cursor_icon = CursorIcon::Text;
             st.sync_epoch();
+            st.refresh_foreground_app();
         }
         self.apply_active_title();
         self.notify_extensions_tab_activated(id);
@@ -1619,6 +1636,7 @@ impl App {
             cursor: CursorAnim::new(),
             vfx: VfxSystem::new(),
             text_fade: TextFade::new(),
+            foreground_app: None,
             blink_origin: now,
             search_blink_origin: now,
             last_cursor_phase: true,
@@ -1655,6 +1673,7 @@ impl App {
             winit::dpi::PhysicalSize::new(st.font.cell_w as u32, st.font.cell_h as u32),
         );
         st.recompute_layout(inner.width.max(1), inner.height.max(1), &cfg);
+        st.refresh_foreground_app();
         st.last_frame = Instant::now();
         st.blink_origin = st.last_frame;
         st.search_blink_origin = st.last_frame;
@@ -1970,6 +1989,7 @@ impl State {
         if cfg.ui.animations
             && cfg.ui.text_fade
             && cfg.ui.text_fade_ms > 0
+            && !self.text_fade_disabled_for_app(cfg)
             && !self.term.alt_active
             && self.text_fade.is_active(now, cfg.ui.text_fade_ms)
         {
@@ -2677,6 +2697,7 @@ impl App {
             return;
         }
         let osc52_enabled = self.config.behavior.osc52;
+        let track_foreground = !self.config.ui.text_fade_exclude_apps.is_empty();
         let window = self.window.clone();
         let default_title = self.config.window.title.clone();
         let Some(st) = self.state.as_mut() else {
@@ -2688,6 +2709,9 @@ impl App {
         let was_following = st.term.display_offset == 0 && st.scroll.target <= 0.01;
         let was_sync = st.term.modes.synchronized_output;
         crate::term::parser::feed(&mut st.parser, &mut st.term, &bytes);
+        if track_foreground {
+            st.refresh_foreground_app();
+        }
         let (title_event, title_update) = if st.term.title_changed {
             let clean: String = st.term.title.chars().filter(|c| !c.is_control()).collect();
             let title = if clean.trim().is_empty() {

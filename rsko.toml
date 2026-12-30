@@ -106,6 +106,8 @@ fade_ms = 120
 text_fade = true
 # 新输出文本淡入时长（毫秒；0 = 关闭；备用屏/应用内重绘不启用）
 text_fade_ms = 70
+# 在这些程序处于前台时禁用新输出文本淡入（按进程名匹配，不区分大小写；空列表关闭；默认含 cava）
+text_fade_exclude_apps = ["cava"]
 # ANSI 闪烁文本（SGR 5/6）使用平滑淡入淡出，而不是硬开/硬关（默认关闭）
 text_blink_fade = false
 # 概览（标签页切换器）样式：stack = iOS 风格堆叠卡片（默认）| cube = 3D 立方体
