@@ -177,6 +177,33 @@ impl UiInstance {
         }
     }
 
+    /// Anti-aliased sine-wave underline (shader mode 9). `y_center` is the
+    /// wave's vertical centre line; phase advances continuously in window
+    /// coordinates so adjacent cells join seamlessly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wavy_underline(
+        x: f32,
+        y_center: f32,
+        w: f32,
+        thickness: f32,
+        amplitude: f32,
+        period: f32,
+        color: [f32; 4],
+    ) -> Self {
+        let thickness = thickness.max(0.5);
+        let amplitude = amplitude.max(0.0);
+        let period = period.max(1.0);
+        let pad = 1.0;
+        let top = y_center - amplitude - thickness * 0.5 - pad;
+        let h = 2.0 * amplitude + thickness + pad * 2.0;
+        Self {
+            rect: [x, top, w.max(0.01), h],
+            color,
+            color2: color,
+            params: [thickness, amplitude, 9.0, period],
+        }
+    }
+
     /// Rounded outline effect shape (rings / particles) with a
     /// soft fade at the terminal grid boundary.
     pub fn fx_border(

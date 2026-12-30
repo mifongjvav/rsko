@@ -133,6 +133,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = in.params.z;
     let feather = in.params.w;
 
+    if (mode > 8.5) {
+        // Smooth sine-wave underline (mode 9): params = [thickness, amplitude,
+        // mode, period]. Phase uses window-x so adjacent cell quads connect.
+        let thickness = max(in.params.x, 0.5);
+        let amp = max(in.params.y, 0.0);
+        let period = max(in.params.w, 1.0);
+        let freq = 6.28318530718 / period;
+        let phase = (in.origin.x + in.local.x) * freq;
+        let center_y = in.size.y * 0.5 + amp * sin(phase);
+        let dy = in.local.y - center_y;
+        let slope = amp * freq * cos(phase);
+        let dist = abs(dy) / sqrt(1.0 + slope * slope);
+        let cov = clamp(thickness * 0.5 + 0.5 - dist, 0.0, 1.0);
+        let a = in.color.a * cov;
+        if (a <= 0.0001) {
+            discard;
+        }
+        return vec4<f32>(in.color.rgb * a, a);
+    }
+
     if (mode > 7.5) {
         let cc = in.color;
         let a = cc.a * box_corner_cov(in);

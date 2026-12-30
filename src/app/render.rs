@@ -105,7 +105,6 @@ fn push_underline(
     y_line: f32,
     thickness: f32,
     color: [f32; 4],
-    grid_x0: f32,
 ) {
     match style {
         UNDERLINE_SINGLE => {
@@ -137,22 +136,16 @@ fn push_underline(
             ));
         }
         UNDERLINE_CURLY => {
-            let step = 3.0f32.max(thickness * 2.0);
-            let mut sx = 0.0f32;
-            while sx < width {
-                let phase = (x - grid_x0 + sx) * (std::f32::consts::TAU / (step * 2.6));
-                let yy = y_line + phase.sin() * (thickness * 1.35);
-                let w = (step * 1.35).min(width - sx);
-                ui.push(UiInstance::rounded(
-                    x + sx,
-                    yy,
-                    w,
-                    thickness,
-                    thickness * 0.5,
-                    color,
-                ));
-                sx += step;
-            }
+            let t = thickness.max(1.0);
+            ui.push(UiInstance::wavy_underline(
+                x,
+                y_line + t * 0.5,
+                width,
+                t,
+                (t * 0.9).max(0.9),
+                (t * 5.2).max(4.8),
+                color,
+            ));
         }
         UNDERLINE_DOTTED => {
             let d = thickness.max(1.6);
@@ -1687,7 +1680,6 @@ impl App {
                         ul_y,
                         ul_thickness,
                         ul_lin,
-                        pad_x,
                     );
                 }
                 if strike {
@@ -1723,7 +1715,6 @@ impl App {
                             ul_y,
                             (ul_thickness + 0.2).max(1.1),
                             fg_lin,
-                            pad_x,
                         );
                     }
                 }
