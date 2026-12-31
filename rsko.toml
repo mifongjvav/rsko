@@ -39,6 +39,43 @@ decorations = true
 # 可选的垂直背景渐变（两个颜色），默认关闭以保持 One Half Dark 纯色背景
 # background_gradient = ["#282c34", "#1b1f27"]
 
+[background]
+# 可选背景（One Half Dark 纯色背景之外的图片 / GLSL / 视频）。
+# kind: none | image | glsl | video
+# path 相对于本配置文件目录（支持 ~/）；glsl 可直接写 path 文件或下面的 source 内联源码。
+# 视频背景需要系统安装 ffmpeg / ffprobe（按窗口尺寸等比解码播放）。
+kind = "none"
+# path = "~/Pictures/background.png"
+# source = """
+# void mainImage(out vec4 color, in vec2 uv) {
+#     color = vec4(uv / iResolution.xy, 0.5 + 0.5 * sin(iTime), 1.0);
+# }
+# """
+# 裁剪/适配：cover 裁剪填满 | contain 完整显示 | stretch 拉伸 | center 原始大小 | tile 平铺
+fit = "cover"
+# 裁剪/对齐锚点（0.0 - 1.0；0.5 居中），以及额外偏移（逻辑像素）与缩放倍率
+position_x = 0.5
+position_y = 0.5
+offset_x = 0.0
+offset_y = 0.0
+scale = 1.0
+# 背景不透明度与压暗程度（0.0 - 1.0）
+opacity = 1.0
+dim = 0.0
+# 背景模糊半径（逻辑像素，0 关闭）
+blur = 0.0
+# 进入（启动/切换标签页）时背景从 entry_zoom 倍缩放到 1.0，终端文字反向从小到大
+# entry_ms = 0 可关闭此动画
+entry_zoom = 1.12
+entry_ms = 450
+# 视频是否循环播放
+loop = true
+# 为单个标签页指定背景（tab 为从 1 开始的标签页序号；未列出的标签页使用上面的默认值）
+# [[background.tabs]]
+# tab = 1
+# kind = "image"
+# path = "~/Pictures/tab1.png"
+
 [colors]
 # 所有字段可选；默认主题为 One Half Dark。
 # background = "#282c34"

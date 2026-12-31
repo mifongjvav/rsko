@@ -17,8 +17,52 @@ On first launch without `--config`, rsko generates a default configuration with 
 | `[shell]`       | `program` (empty uses `$SHELL` on Unix; Windows prefers pwsh/powershell and falls back to cmd.exe), `args`                                                                                                                                                                                                                                                                                                                                                                                      |
 | `[behavior]`    | `copy_on_select`, `bold_brightens`, `osc52`, `open_urls` (default true), `link_click` (`ctrl` default / `direct`; Shift+click still selects)                                                                                                                                                                                                                                                                                                                                                    |
 | `[keybindings]` | `style` (`linux` default / `windows`) and all application shortcuts; see [keybindings.md](keybindings.md)                                                                                                                                                                                                                                                                                                                                                                                       |
+| `[background]`  | Tab background: `kind` (`none` / `image` / `glsl` / `video`), `path`/`source`, `fit`, `position_x/y`, `offset_x/y`, `scale`, `opacity`, `dim`, `blur`, `entry_zoom`, `entry_ms`, `loop`, and `[[background.tabs]]` per-tab overrides; see below                                                                                                                                                                                                                                                 |
 
 The comments in [`rsko.toml`](../../rsko.toml) also describe each field.
+
+## Background (`[background]`)
+
+Backgrounds are disabled by default (`kind = "none"`, using the themed solid color or `window.background_gradient`). When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides:
+
+```toml
+[background]
+# kind: none | image | glsl | video
+kind = "image"
+# Path to an image/video/GLSL file; relative to this config file, supports ~/
+path = "~/Pictures/background.png"
+# For kind = "glsl", source = """...""" can inline GLSL instead (Shadertoy mainImage or full GLSL 450)
+# fit: cover crops to fill | contain shows all | stretch | center natural size | tile
+fit = "cover"
+# Crop/alignment anchor (0.0 - 1.0), extra offset (logical pixels), and zoom multiplier
+position_x = 0.5
+position_y = 0.5
+offset_x = 0.0
+offset_y = 0.0
+scale = 1.0
+# Opacity and darkening (0.0 - 1.0)
+opacity = 1.0
+dim = 0.0
+# Blur radius in logical pixels (0 disables)
+blur = 0.0
+# On entry/tab switch the background zooms from entry_zoom down to 1.0 while terminal text grows from 1/entry_zoom to 1.0
+entry_zoom = 1.12
+entry_ms = 450
+# Loop video playback
+loop = true
+
+# Each tab can specify a complete background config (tab is 1-based; unlisted tabs use the default above)
+[[background.tabs]]
+tab = 2
+kind = "video"
+path = "~/Videos/background.mp4"
+fit = "cover"
+loop = true
+```
+
+- `image` supports PNG / JPEG / GIF (first frame) / BMP and downscales images whose longest side exceeds 4096; `video` decodes and loops through `ffmpeg`/`ffprobe` (longest side capped at 1920) and requires those commands to be installed.
+- `glsl` shares the terminal custom-shader compilation pipeline (prefers `glslangValidator`, falls back to naga); `iResolution` is the window size. The browser build supports inline GLSL backgrounds; image/video backgrounds are desktop-only.
+- The entry animation requires `ui.animations = true`, `entry_ms > 0`, and `entry_zoom > 1.0`; disable it with `entry_ms = 0` or `entry_zoom = 1.0`. Each `[[background.tabs]]` entry is a complete config; omitted fields use defaults.
 
 ## Hot reload
 

@@ -47,6 +47,7 @@ pub struct Config {
     pub shell: ShellConfig,
     pub behavior: BehaviorConfig,
     pub keybindings: KeybindingsConfig,
+    pub background: BackgroundConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +89,122 @@ pub struct WindowConfig {
     /// window (on Windows 10 with a backdrop, decorations are replaced by a
     /// lightweight client-side titlebar so Acrylic cannot leak outside).
     pub decorations: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundKind {
+    #[default]
+    None,
+    Image,
+    Glsl,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundFit {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+    Center,
+    Tile,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundSpec {
+    pub kind: BackgroundKind,
+    /// Image/video path (or GLSL source path); relative to the config file
+    /// directory, `~/` expands to the home directory.
+    pub path: String,
+    /// Inline GLSL source, used when `kind = "glsl"` and `path` is empty.
+    pub source: String,
+    pub fit: BackgroundFit,
+    /// Alignment/anchor in [0, 1] (0.5 = centered); also controls crop bias.
+    pub position_x: f32,
+    pub position_y: f32,
+    /// Extra offset in logical pixels.
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Extra zoom multiplier (1.0 = fit as configured).
+    pub scale: f32,
+    /// Background opacity in [0, 1].
+    pub opacity: f32,
+    /// Darken the background by this amount in [0, 1].
+    pub dim: f32,
+    /// Blur radius in logical pixels (0 disables).
+    pub blur: f32,
+    /// On entry, the background starts at this zoom (> 1.0) and shrinks to 1.0
+    /// while terminal text grows from 1 / entry_zoom to 1.0.
+    pub entry_zoom: f32,
+    /// Entry animation duration in milliseconds (0 disables).
+    pub entry_ms: u64,
+    /// Loop video backgrounds.
+    #[serde(rename = "loop")]
+    pub loop_video: bool,
+}
+
+impl Default for BackgroundSpec {
+    fn default() -> Self {
+        Self {
+            kind: BackgroundKind::None,
+            path: String::new(),
+            source: String::new(),
+            fit: BackgroundFit::Cover,
+            position_x: 0.5,
+            position_y: 0.5,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+            dim: 0.0,
+            blur: 0.0,
+            entry_zoom: 1.12,
+            entry_ms: 450,
+            loop_video: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundTabConfig {
+    #[serde(flatten)]
+    pub spec: BackgroundSpec,
+    /// 1-based tab position; defaults to the entry's position in `tabs`.
+    pub tab: Option<usize>,
+}
+
+impl Default for BackgroundTabConfig {
+    fn default() -> Self {
+        Self {
+            spec: BackgroundSpec::default(),
+            tab: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundConfig {
+    #[serde(flatten)]
+    pub base: BackgroundSpec,
+    /// Per-tab overrides (`[[background.tabs]]`), keyed by 1-based tab position.
+    pub tabs: Vec<BackgroundTabConfig>,
+}
+
+impl BackgroundConfig {
+    /// Effective background spec for a 1-based tab position.
+    pub fn spec_for_tab(&self, tab_pos: usize) -> BackgroundSpec {
+        for (i, entry) in self.tabs.iter().enumerate() {
+            if entry.tab.unwrap_or(i + 1).max(1) == tab_pos {
+                return entry.spec.clone();
+            }
+        }
+        self.base.clone()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -320,6 +437,7 @@ impl Default for Config {
             shell: ShellConfig::default(),
             behavior: BehaviorConfig::default(),
             keybindings: KeybindingsConfig::default(),
+            background: BackgroundConfig::default(),
         }
     }
 }
@@ -512,6 +630,56 @@ pub fn resolve_path(path: Option<&Path>) -> PathBuf {
         .unwrap_or_else(default_config_path)
 }
 
+fn validate_background_spec(spec: &BackgroundSpec, label: &str) -> Result<()> {
+    match spec.kind {
+        BackgroundKind::None => {}
+        BackgroundKind::Image | BackgroundKind::Video => {
+            if spec.path.trim().is_empty() {
+                let kind = if spec.kind == BackgroundKind::Image {
+                    "image"
+                } else {
+                    "video"
+                };
+                bail!("{label}.path is required when kind = \"{kind}\"");
+            }
+        }
+        BackgroundKind::Glsl => {
+            if spec.path.trim().is_empty() && spec.source.trim().is_empty() {
+                bail!("{label}.path or {label}.source is required when kind = \"glsl\"");
+            }
+        }
+    }
+    if !(0.0..=1.0).contains(&spec.opacity) {
+        bail!("{label}.opacity must be between 0.0 and 1.0");
+    }
+    if !(0.0..=1.0).contains(&spec.dim) {
+        bail!("{label}.dim must be between 0.0 and 1.0");
+    }
+    if !(0.0..=64.0).contains(&spec.blur) {
+        bail!("{label}.blur must be between 0.0 and 64.0");
+    }
+    if !(0.05..=16.0).contains(&spec.scale) {
+        bail!("{label}.scale must be between 0.05 and 16.0");
+    }
+    if !(0.0..=1.0).contains(&spec.position_x) || !(0.0..=1.0).contains(&spec.position_y) {
+        bail!("{label}.position_x / position_y must be between 0.0 and 1.0");
+    }
+    if !spec.offset_x.is_finite()
+        || !spec.offset_y.is_finite()
+        || spec.offset_x.abs() > 100_000.0
+        || spec.offset_y.abs() > 100_000.0
+    {
+        bail!("{label}.offset_x / offset_y must be finite values within +/-100000");
+    }
+    if !(1.0..=4.0).contains(&spec.entry_zoom) {
+        bail!("{label}.entry_zoom must be between 1.0 and 4.0");
+    }
+    if spec.entry_ms > 10_000 {
+        bail!("{label}.entry_ms must be at most 10000");
+    }
+    Ok(())
+}
+
 impl Config {
     /// Parse and validate config text (used by both startup and hot reload).
     pub fn parse_text(text: &str) -> Result<Self> {
@@ -641,6 +809,18 @@ impl Config {
                 bail!("colors.palette must contain exactly 16 colors");
             }
         }
+        validate_background_spec(&self.background.base, "background")?;
+        let mut tab_indices = std::collections::BTreeSet::new();
+        for (i, entry) in self.background.tabs.iter().enumerate() {
+            let tab = entry.tab.unwrap_or(i + 1);
+            if tab == 0 {
+                bail!("background.tabs[{i}].tab must be at least 1");
+            }
+            if !tab_indices.insert(tab) {
+                bail!("background.tabs contains duplicate tab index {tab}");
+            }
+            validate_background_spec(&entry.spec, &format!("background.tabs[{tab}]"))?;
+        }
         self.keybindings.validate()?;
         Ok(())
     }
@@ -741,6 +921,36 @@ mod tests {
             OverviewStyle::Stack
         );
         assert!(Config::parse_text("[window]\nbackdrop = \"bogus\"\n").is_err());
+
+        let bg = Config::parse_text(
+            "[background]\nkind = \"image\"\npath = \"bg.png\"\nfit = \"contain\"\nposition_x = 0.25\ndim = 0.4\nblur = 4.0\nentry_zoom = 1.2\nentry_ms = 300\nloop = false\n[[background.tabs]]\ntab = 2\nkind = \"glsl\"\nsource = \"void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }\"\n",
+        )
+        .expect("background config parses");
+        assert_eq!(bg.background.base.kind, BackgroundKind::Image);
+        assert_eq!(bg.background.base.fit, BackgroundFit::Contain);
+        assert_eq!(bg.background.base.position_x, 0.25);
+        assert_eq!(bg.background.base.entry_zoom, 1.2);
+        assert!(!bg.background.base.loop_video);
+        let tab2 = bg.background.spec_for_tab(2);
+        assert_eq!(tab2.kind, BackgroundKind::Glsl);
+        assert_eq!(bg.background.spec_for_tab(1).kind, BackgroundKind::Image);
+        let defaults = Config::default();
+        assert_eq!(defaults.background.base, BackgroundSpec::default());
+        assert!(
+            Config::parse_text(DEFAULT_CONFIG)
+                .unwrap()
+                .background
+                .base
+                .kind
+                == BackgroundKind::None
+        );
+        assert!(Config::parse_text("[background]\nkind = \"image\"\n")
+            .unwrap_err()
+            .to_string()
+            .contains("path"));
+        assert!(Config::parse_text("[background]\nopacity = 2.0\n").is_err());
+        assert!(Config::parse_text("[background]\nfit = \"bogus\"\n").is_err());
+        assert!(Config::parse_text("[[background.tabs]]\ntab = 1\nkind = \"glsl\"\nsource = \"x\"\n[[background.tabs]]\ntab = 1\nkind = \"glsl\"\nsource = \"y\"\n").is_err());
     }
 
     #[test]

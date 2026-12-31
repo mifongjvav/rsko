@@ -29,6 +29,7 @@ src/
   renderer.rs      wgpu surface/pipelines/linear scene/glyph atlas/final sRGB composite
   app/
     mod.rs         winit ApplicationHandler, state, layout, animation clock
+    background.rs  image/GLSL/video background loading, per-tab config, entry animation, ffmpeg video thread
     input.rs       keyboard/IME/mouse/selection/menu/scrolling interaction
     links.rs       URL/local-path detection, link actions, OSC 133 command-output extraction
     clipboard.rs   system clipboard (wl-clipboard/xclip/xsel and Win32) and OSC 52
@@ -44,6 +45,11 @@ shaders/
   glyph.wgsl       glyph atlas sampling (grayscale text + color emoji)
   blit.wgsl        linear HDR scene -> sRGB surface composite (supports premultiplied alpha)
 ```
+
+## Backgrounds and entry animation
+
+- Background assets are managed by `app/background.rs`: images are decoded through `image` into `ImageData`, GLSL goes through the `term/shaders.rs` pipeline and cache, and videos stream raw RGBA frames from an `ffmpeg` worker thread via `UserEvent::BackgroundFrame`.
+- Before the scene pass, `Renderer` draws the background layer (with cover/contain/stretch/center/tile cropping, offset, scale, dim, blur, and opacity). While the entry animation runs, terminal foreground content renders into a transparent Rgba16Float offscreen texture and is composited with the inverse scale (background large-to-small, text small-to-large); after settling it returns to the single-pass path and releases the offscreen texture.
 
 ## Memory model
 

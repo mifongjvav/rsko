@@ -17,8 +17,52 @@
 | `[shell]`       | `program`（留空则 Unix 用 `$SHELL`，Windows 优先 pwsh/powershell，回退 cmd.exe）、`args`                                                                                                                                                                                                                                                                                                                                                                                            |
 | `[behavior]`    | `copy_on_select`、`bold_brightens`、`osc52`、`open_urls`（默认 true）、`link_click`（`ctrl` 默认 / `direct`；Shift+单击仍可选中）                                                                                                                                                                                                                                                                                                                                                   |
 | `[keybindings]` | `style`（`linux` 默认 / `windows`）及所有应用级快捷键，详见 [keybindings.md](keybindings.md)                                                                                                                                                                                                                                                                                                                                                                                        |
+| `[background]`  | 标签页背景：`kind`（`none` / `image` / `glsl` / `video`）、`path`/`source`、`fit`、`position_x/y`、`offset_x/y`、`scale`、`opacity`、`dim`、`blur`、`entry_zoom`、`entry_ms`、`loop` 及 `[[background.tabs]]` 每标签页覆盖；详见下文                                                                                                                                                                                                                                                |
 
 [`rsko.toml`](../rsko.toml) 的注释里也逐项说明了各字段。
+
+## 背景（`[background]`）
+
+背景默认关闭（`kind = "none"`，使用主题纯色或 `window.background_gradient`）。配置后在终端内容下方绘制图片、GLSL 或视频背景，支持每个标签页单独设置：
+
+```toml
+[background]
+# kind: none | image | glsl | video
+kind = "image"
+# 图片/视频/GLSL 文件路径；相对本配置文件目录，支持 ~/ 开头
+path = "~/Pictures/background.png"
+# kind = "glsl" 时也可以用 source = """...""" 直接写 GLSL（支持 Shadertoy mainImage 或完整 GLSL 450）
+# fit: cover 裁剪填满 | contain 完整显示 | stretch 拉伸 | center 原始大小 | tile 平铺
+fit = "cover"
+# 裁剪/对齐锚点（0.0 - 1.0），额外偏移（逻辑像素）与缩放倍率
+position_x = 0.5
+position_y = 0.5
+offset_x = 0.0
+offset_y = 0.0
+scale = 1.0
+# 不透明度与压暗（0.0 - 1.0）
+opacity = 1.0
+dim = 0.0
+# 模糊半径（逻辑像素，0 关闭）
+blur = 0.0
+# 进入/切换标签页时背景从 entry_zoom 倍缩放到 1.0，终端文字反向从 1/entry_zoom 放大到 1.0
+entry_zoom = 1.12
+entry_ms = 450
+# 视频循环播放
+loop = true
+
+# 每个标签页可单独指定完整背景配置（tab 为 1-based 标签页序号；未列出的标签页使用上面的默认值）
+[[background.tabs]]
+tab = 2
+kind = "video"
+path = "~/Videos/background.mp4"
+fit = "cover"
+loop = true
+```
+
+- `image` 支持 PNG / JPEG / GIF（首帧）/ BMP，过长边会缩放到 4096 以内；`video` 通过 `ffmpeg`/`ffprobe` 解码循环播放（最长边限制为 1920），需要系统安装这两个命令。
+- `glsl` 与终端内自定义 shader 共用编译链（优先 `glslangValidator`，缺失时回退 naga）；背景 shader 的 `iResolution` 为窗口尺寸。浏览器版支持内联 GLSL 背景，图片/视频背景仅桌面版支持。
+- 进入动画需要 `ui.animations = true`、`entry_ms > 0` 且 `entry_zoom > 1.0`；设为 `entry_ms = 0` 或 `entry_zoom = 1.0` 可关闭。每个 `[[background.tabs]]` 是完整配置，未写字段取默认值。
 
 ## 热重载
 

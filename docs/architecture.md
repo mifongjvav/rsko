@@ -29,6 +29,7 @@ src/
   renderer.rs      wgpu 表面/管线/线性场景/字形图集/最终 sRGB 合成
   app/
     mod.rs         winit ApplicationHandler、状态、布局、动画时钟
+    background.rs  图片/GLSL/视频背景加载、每标签页配置解析与进入动画、ffmpeg 视频线程
     input.rs       键盘/IME/鼠标/选区/菜单/滚动交互
     links.rs       URL/本地路径识别、光标处链接操作与 OSC 133 命令输出提取
     clipboard.rs   系统剪贴板（wl-clipboard/xclip/xsel 与 Win32）与 OSC 52
@@ -44,6 +45,11 @@ shaders/
   glyph.wgsl       字形图集采样（灰度文字 + 彩色 Emoji）
   blit.wgsl        线性 HDR 场景 → sRGB 表面最终输出（支持预乘 alpha 透明）
 ```
+
+## 背景与进入动画
+
+- 背景资源由 `app/background.rs` 管理：图片用 `image` 解码为 `ImageData`，GLSL 走 `term/shaders.rs` 编译并缓存，视频通过 `ffmpeg` 以原始 RGBA 帧经后台线程送入 `UserEvent::BackgroundFrame`。
+- `Renderer` 在场景 pass 之前绘制背景层（可带 cover/contain/stretch/center/tile 裁剪、偏移、缩放、压暗、模糊与透明度）；背景进入动画期间终端前景先渲染到透明 Rgba16Float 离屏纹理，再按反向缩放（背景大→小、文字小→大）合成到场景目标，动画结束后恢复单 pass 路径并释放离屏纹理。
 
 ## 内存模型
 

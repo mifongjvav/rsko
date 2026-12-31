@@ -9,10 +9,11 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::cursor::CursorAnim;
 use super::*;
-use crate::config::{CursorBlinkStyle, OverviewStyle};
+use crate::config::{BackgroundFit, CursorBlinkStyle, OverviewStyle};
 use crate::font::FontSelection;
 use crate::renderer::{
-    lin_rgba, premul, CursorInstance, Frame, GlyphInstance, ImageDraw, ShaderDraw, UiInstance,
+    lin_rgba, premul, BackgroundDraw, CursorInstance, Frame, GlyphInstance, ImageDraw, ShaderDraw,
+    UiInstance,
 };
 use crate::term::cell::*;
 use crate::theme::{mix_linear, COLOR_DEFAULT_BG, COLOR_DEFAULT_FG};
@@ -774,7 +775,7 @@ impl App {
             self.taa_reset_pending = false;
         }
         let mut frame = self.frame_scratch.take().unwrap_or_default();
-        if !self.fill_frame(&mut frame, true) {
+        if !self.fill_frame(&mut frame, true, true) {
             self.frame_scratch = Some(frame);
             return;
         }
@@ -817,6 +818,16 @@ impl App {
                 );
             }
             continue_animating |= st.has_frame_animations(&self.config, Instant::now());
+        }
+        if self.state.is_some() {
+            if let Some(idx) = self.tab_index(self.active_tab) {
+                continue_animating |= self.background.is_animating(
+                    &self.config,
+                    Instant::now(),
+                    self.active_tab,
+                    idx + 1,
+                );
+            }
         }
         // Schedule the next animation frame. With fixed-cadence pacing the
         // redraw is requested by `about_to_wait` at the next frame deadline;
@@ -1107,20 +1118,36 @@ impl App {
 
     pub(super) fn build_frame(&mut self, draw_chrome: bool) -> Option<Frame> {
         let mut frame = Frame::default();
-        if self.fill_frame(&mut frame, draw_chrome) {
+        if self.fill_frame(&mut frame, draw_chrome, false) {
             Some(frame)
         } else {
             None
         }
     }
 
-    pub(super) fn fill_frame(&mut self, frame: &mut Frame, draw_chrome: bool) -> bool {
+    pub(super) fn fill_frame(
+        &mut self,
+        frame: &mut Frame,
+        draw_chrome: bool,
+        animate_background: bool,
+    ) -> bool {
         frame.clear();
+        let Some(now) = self.state.as_ref().map(|st| st.now) else {
+            return false;
+        };
+        let tab_pos = self.tab_index(self.active_tab).map(|i| i + 1).unwrap_or(1);
+        let bg_info = self.background.prepare_frame(
+            &self.config,
+            now,
+            self.active_tab,
+            tab_pos,
+            animate_background,
+            animate_background,
+        );
         let cfg = &self.config;
         let Some(st) = self.state.as_mut() else {
             return false;
         };
-        let now = st.now;
         let text_blink_slow = st.text_blink_phase(now, false);
         let text_blink_fast = st.text_blink_phase(now, true);
         let (win_w, win_h) = st.renderer.size();
@@ -1186,6 +1213,131 @@ impl App {
         } else {
             let bg = lin_rgba(def_bg, opacity);
             frame.clear = premul(bg);
+        }
+
+        // ---- Configurable background (image / video / GLSL) -------------
+        if let Some(info) = bg_info {
+            frame.background_text_scale = info.text_scale;
+            let sf = st.scale_factor;
+            let win_wf = win_w as f32;
+            let win_hf = win_h as f32;
+            let spec = &info.spec;
+            let pos_x = spec.position_x.clamp(0.0, 1.0);
+            let pos_y = spec.position_y.clamp(0.0, 1.0);
+            let off_x = spec.offset_x * sf;
+            let off_y = spec.offset_y * sf;
+            let bg_scale = info.bg_scale.max(0.01);
+            let user_scale = spec.scale.clamp(0.05, 16.0) * sf;
+            let alpha = spec.opacity.clamp(0.0, 1.0);
+            let dim = spec.dim.clamp(0.0, 1.0);
+            let blur_px = spec.blur.max(0.0) * sf;
+            match &info.asset {
+                super::background::BackgroundAsset::Image(img) => {
+                    let iw = img.width.max(1) as f32;
+                    let ih = img.height.max(1) as f32;
+                    let (rect, uv, tile, blur_src) = match spec.fit {
+                        BackgroundFit::Cover | BackgroundFit::Contain => {
+                            let fit_scale = if spec.fit == BackgroundFit::Cover {
+                                (win_wf / iw).max(win_hf / ih)
+                            } else {
+                                (win_wf / iw).min(win_hf / ih)
+                            };
+                            let zoom = (fit_scale * spec.scale * bg_scale).max(0.0001);
+                            let dw = iw * zoom;
+                            let dh = ih * zoom;
+                            let x = (win_wf - dw) * pos_x + off_x;
+                            let y = (win_hf - dh) * pos_y + off_y;
+                            (
+                                [x, y, dw, dh],
+                                [0.0, 0.0, 1.0, 1.0],
+                                false,
+                                if blur_px > 0.0 { blur_px / zoom } else { 0.0 },
+                            )
+                        }
+                        BackgroundFit::Stretch => {
+                            let dw = win_wf * spec.scale * bg_scale;
+                            let dh = win_hf * spec.scale * bg_scale;
+                            let x = (win_wf - dw) * pos_x + off_x;
+                            let y = (win_hf - dh) * pos_y + off_y;
+                            let zoom = (dw / iw).max(0.0001);
+                            (
+                                [x, y, dw, dh],
+                                [0.0, 0.0, 1.0, 1.0],
+                                false,
+                                if blur_px > 0.0 { blur_px / zoom } else { 0.0 },
+                            )
+                        }
+                        BackgroundFit::Center => {
+                            let unit = (user_scale * bg_scale).max(0.0001);
+                            let dw = iw * unit;
+                            let dh = ih * unit;
+                            let x = (win_wf - dw) * pos_x + off_x;
+                            let y = (win_hf - dh) * pos_y + off_y;
+                            (
+                                [x, y, dw, dh],
+                                [0.0, 0.0, 1.0, 1.0],
+                                false,
+                                if blur_px > 0.0 { blur_px / unit } else { 0.0 },
+                            )
+                        }
+                        BackgroundFit::Tile => {
+                            let unit = (user_scale * bg_scale).max(0.0001);
+                            let pw = (iw * unit).max(1.0);
+                            let ph = (ih * unit).max(1.0);
+                            let u0 = off_x / pw;
+                            let v0 = off_y / ph;
+                            (
+                                [0.0, 0.0, win_wf, win_hf],
+                                [u0, v0, u0 + win_wf / pw, v0 + win_hf / ph],
+                                true,
+                                if blur_px > 0.0 { blur_px / unit } else { 0.0 },
+                            )
+                        }
+                    };
+                    frame.background = Some(BackgroundDraw {
+                        image: Some(img.clone()),
+                        shader: None,
+                        rect,
+                        uv,
+                        alpha,
+                        tile,
+                        dim,
+                        blur: blur_src.clamp(0.0, 64.0),
+                    });
+                }
+                super::background::BackgroundAsset::Shader {
+                    uid,
+                    compiled,
+                    time,
+                } => {
+                    let zoom = (spec.scale * bg_scale).max(0.0001);
+                    let dw = win_wf * zoom;
+                    let dh = win_hf * zoom;
+                    let x = (win_wf - dw) * pos_x + off_x;
+                    let y = (win_hf - dh) * pos_y + off_y;
+                    let full_rect = [0.0, 0.0, win_wf, win_hf];
+                    frame.background = Some(BackgroundDraw {
+                        image: None,
+                        shader: Some(ShaderDraw {
+                            uid: *uid,
+                            compiled: compiled.clone(),
+                            rect: full_rect,
+                            time: *time,
+                            frame: (*time * 60.0).floor(),
+                        }),
+                        rect: [x, y, dw, dh],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        alpha,
+                        tile: false,
+                        dim,
+                        blur: if blur_px > 0.0 {
+                            (blur_px / zoom).clamp(0.0, 64.0)
+                        } else {
+                            0.0
+                        },
+                    });
+                }
+            }
         }
 
         // ---- Scroll / visible rows --------------------------------------

@@ -2,6 +2,7 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
+mod background;
 mod clipboard;
 mod cube;
 mod cursor;
@@ -801,6 +802,8 @@ pub struct App {
     pub extensions: crate::extensions::ExtensionManager,
     /// Modal confirmation after background extension installation completes.
     pub restart_prompt: Option<RestartPrompt>,
+    /// Configurable per-tab backgrounds (image / GLSL / video).
+    pub background: background::BackgroundManager,
     pub imported_tab: Option<ImportedTab>,
     #[cfg(unix)]
     pub pending_drop: Option<crate::tab_transfer::PendingDrop>,
@@ -828,6 +831,7 @@ impl App {
         let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
         let overview_style = config.ui.overview_style;
         let extensions = crate::extensions::ExtensionManager::new(proxy.clone());
+        let background = background::BackgroundManager::new(proxy.clone(), &config_path);
         Self {
             config,
             config_path,
@@ -867,6 +871,7 @@ impl App {
             tab_rotate: None,
             extensions,
             restart_prompt: None,
+            background,
             imported_tab,
             #[cfg(unix)]
             pending_drop: None,
@@ -990,6 +995,7 @@ impl App {
         let old = st.swap_session(old_id, new_tab);
         self.inactive_tabs.insert(old_id, old);
         self.active_tab = id;
+        self.background.begin_entry(id, Instant::now());
         if let Some(st) = self.state.as_mut() {
             st.menu = None;
             st.menu_anim = 0.0;
@@ -1035,6 +1041,7 @@ impl App {
         let Some(idx) = self.tab_index(id) else {
             return;
         };
+        self.background.remove_tab(id);
         if id != self.active_tab {
             self.tabs.remove(idx);
             if let Some(mut tab) = self.inactive_tabs.remove(&id) {
@@ -1299,6 +1306,7 @@ impl App {
         let Some(idx) = self.tab_index(id) else {
             return;
         };
+        self.background.remove_tab(id);
         if id != self.active_tab {
             self.tabs.remove(idx);
             if let Some(mut tab) = self.inactive_tabs.remove(&id) {
@@ -1484,6 +1492,7 @@ impl App {
     }
 
     pub(crate) fn apply_config(&mut self, new_cfg: Config, now: Instant) {
+        let bg_changed = self.config.background != new_cfg.background;
         let old_cfg = std::mem::replace(&mut self.config, new_cfg);
         // Re-align the pacing phase when pacing settings or any config changed.
         self.next_frame_at = None;
@@ -1492,6 +1501,13 @@ impl App {
         self.refresh_display_rate();
         let cfg = self.config.clone();
         let window = self.window.clone();
+        if bg_changed {
+            self.background.reload(&cfg, &self.config_path, now);
+            self.background.begin_entry(self.active_tab, now);
+            if let Some(w) = &window {
+                w.request_redraw();
+            }
+        }
         // The layout is recomputed below with the current window size.
         self.cancel_pending_active_resize();
         if self.overview_style != cfg.ui.overview_style {
@@ -1878,6 +1894,10 @@ impl App {
         );
 
         self.state = Some(st);
+        let entry_now = Instant::now();
+        self.background
+            .reload(&self.config, &self.config_path, entry_now);
+        self.background.begin_entry(1, entry_now);
         self.finish_extensions_startup();
         window.request_redraw();
         Ok(())
@@ -2424,6 +2444,25 @@ impl ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::BackgroundFrame {
+                tab_id,
+                generation,
+                width,
+                height,
+                rgba,
+            } => {
+                if self
+                    .background
+                    .handle_video_frame(tab_id, generation, width, height, rgba)
+                {
+                    self.frame_dirty = true;
+                    self.preview_dirty.insert(tab_id);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
             UserEvent::ExtensionsInstalled(report) => {
                 if report.installed_enabled.is_empty() {
                     log::debug!(
@@ -2523,6 +2562,16 @@ impl ApplicationHandler<UserEvent> for App {
         let pacing = self.config.ui.frame_pacing;
         let cube_animating = self.cube_animating();
         let rotate_animating = self.tab_rotate.is_some();
+        let bg_animating = if self.state.is_some() {
+            self.tab_index(self.active_tab)
+                .map(|i| {
+                    self.background
+                        .is_animating(&self.config, now, self.active_tab, i + 1)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let cube_visible = self.cube.open || self.cube.anim > 0.001;
         let preview_pending = cube_visible
             && !rotate_animating
@@ -2585,14 +2634,15 @@ impl ApplicationHandler<UserEvent> for App {
                 !st.last_search_phase
             })
             || text_blink_due;
-        if cube_visible && blink_due {
+        if cube_visible && (blink_due || bg_animating) {
             let active = self.active_tab;
             self.preview_dirty.insert(active);
         }
         let animations_active = st.has_frame_animations(&self.config, now)
             || blink_due
             || cube_animating
-            || rotate_animating;
+            || rotate_animating
+            || bg_animating;
         let next_wake = st.next_wake_time(&self.config, now);
         if animations_active && pacing {
             self.frame_dirty = true;

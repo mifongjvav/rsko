@@ -26,6 +26,14 @@ pub enum UserEvent {
     PtyEof(u64),
     ExtensionsInstalled(crate::extensions::ExtensionInstallReport),
     ExtensionWake,
+    #[cfg(not(target_arch = "wasm32"))]
+    BackgroundFrame {
+        tab_id: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 #[cfg(unix)]

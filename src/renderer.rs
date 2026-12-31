@@ -268,6 +268,22 @@ pub struct ImageDraw {
     pub alpha: f32,
 }
 
+/// Full-window terminal background (image/video frame or GLSL shader).
+#[derive(Clone)]
+pub struct BackgroundDraw {
+    pub image: Option<Arc<ImageData>>,
+    pub shader: Option<ShaderDraw>,
+    /// Destination rect in physical pixels (may extend past the window while zoomed).
+    pub rect: [f32; 4],
+    /// Source UV rectangle.
+    pub uv: [f32; 4],
+    pub alpha: f32,
+    pub tile: bool,
+    pub dim: f32,
+    /// Blur radius in source texture pixels.
+    pub blur: f32,
+}
+
 /// One animated custom GLSL shader placement for a frame.
 #[derive(Clone)]
 pub struct ShaderDraw {
@@ -335,6 +351,8 @@ impl Frame {
     /// capacities so continuous animations can reuse the same Frame.
     pub fn clear(&mut self) {
         self.clear = [0.0; 4];
+        self.background = None;
+        self.background_text_scale = 1.0;
         self.scissor = [0; 4];
         self.ui_full.clear();
         self.ui_bg.clear();
@@ -364,6 +382,11 @@ impl Frame {
 pub struct Frame {
     /// Linear premultiplied RGBA used to clear the scene target.
     pub clear: [f32; 4],
+    /// Optional full-window background (image/video or GLSL shader).
+    pub background: Option<BackgroundDraw>,
+    /// Scale applied to terminal foreground content during the background
+    /// entry animation (1.0 = normal; < 1 scales the terminal text up-to-size).
+    pub background_text_scale: f32,
     /// Terminal grid clip rectangle: x, y, width, height.
     pub scissor: [u32; 4],
     /// Full-window elements (background gradient).
@@ -511,6 +534,19 @@ struct ShaderTarget {
     _texture: wgpu::Texture,
     raw_view: wgpu::TextureView,
     comp_group: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
+#[derive(Clone, Copy)]
+enum BgSource {
+    Image(u64),
+    Shader(u64),
+}
+
+struct FgTarget {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
     size: (u32, u32),
 }
 
@@ -785,6 +821,7 @@ pub struct Renderer {
     blur_h_bind: Option<wgpu::BindGroup>,
     blur_v_bind: Option<wgpu::BindGroup>,
     preview_targets: HashMap<u64, PreviewTarget>,
+    fg_target: Option<FgTarget>,
 
     // Frame vertex buffers
     buf_ui_full: DynamicBuffer,
@@ -798,6 +835,8 @@ pub struct Renderer {
     buf_images_under: DynamicBuffer,
     buf_images: DynamicBuffer,
     buf_images_overlay: DynamicBuffer,
+    buf_background: DynamicBuffer,
+    buf_fg_comp: DynamicBuffer,
     buf_shader_comp: DynamicBuffer,
     buf_cube: DynamicBuffer,
     buf_cube_cursor: DynamicBuffer,
@@ -1810,6 +1849,7 @@ impl Renderer {
             blur_h_bind: None,
             blur_v_bind: None,
             preview_targets: HashMap::new(),
+            fg_target: None,
             buf_ui_full: DynamicBuffer::new("rsko ui full"),
             buf_ui_bg: DynamicBuffer::new("rsko ui bg"),
             buf_ui_fg: DynamicBuffer::new("rsko ui fg"),
@@ -1821,6 +1861,8 @@ impl Renderer {
             buf_images_under: DynamicBuffer::new("rsko images under"),
             buf_images: DynamicBuffer::new("rsko images"),
             buf_images_overlay: DynamicBuffer::new("rsko images overlay"),
+            buf_background: DynamicBuffer::new("rsko background"),
+            buf_fg_comp: DynamicBuffer::new("rsko fg composite"),
             buf_shader_comp: DynamicBuffer::new("rsko shader comp"),
             buf_cube: DynamicBuffer::new("rsko cube faces"),
             buf_cube_cursor: DynamicBuffer::new("rsko cube cursor"),
@@ -2802,43 +2844,91 @@ impl Renderer {
         }
     }
 
-    fn prepare_shaders(&mut self, draws: &[ShaderDraw]) -> Vec<u64> {
-        let mut used: HashSet<u64> = HashSet::new();
+    fn ensure_fg_target(&mut self) {
+        if self.fg_target.as_ref().is_some_and(|t| t.size == self.size) {
+            return;
+        }
+        let size = self.size;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rsko foreground target"),
+            size: wgpu::Extent3d {
+                width: size.0.max(1),
+                height: size.1.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rsko foreground composite bind"),
+            layout: &self.atlas_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        self.fg_target = Some(FgTarget {
+            _texture: texture,
+            view,
+            bind_group,
+            size,
+        });
+    }
+
+    fn prepare_shader_draw(&mut self, d: &ShaderDraw) -> bool {
+        if !self.shader_cache.contains_key(&d.uid) && !self.shader_failed.contains(&d.uid) {
+            if let Some(gs) = self.create_gpu_shader(&d.compiled) {
+                self.shader_cache.insert(d.uid, gs);
+            } else {
+                self.shader_failed.insert(d.uid);
+            }
+        }
+        if self.shader_failed.contains(&d.uid) {
+            return false;
+        }
+        let max_dim = self.device.limits().max_texture_dimension_2d.clamp(1, 8192);
+        let tw = (d.rect[2].ceil() as u32).clamp(1, max_dim);
+        let th = (d.rect[3].ceil() as u32).clamp(1, max_dim);
+        if !self.ensure_shader_target(d.uid, tw, th) {
+            return false;
+        }
+        let Some(gs) = self.shader_cache.get(&d.uid) else {
+            return false;
+        };
+        let w = tw as f32;
+        let h = th as f32;
+        let uniforms: [f32; 12] = [w, h, 1.0, 0.0, d.time, d.frame, 0.0, 0.0, 0.0, 0.0, w, h];
+        self.queue
+            .write_buffer(&gs.uniform, 0, bytemuck::cast_slice(&uniforms));
+        for meta in &gs.user_uniforms {
+            let mut bytes = vec![0u8; meta.size as usize];
+            for field in &meta.fields {
+                write_user_uniform(&mut bytes, field, w, h, d.time, d.frame);
+            }
+            self.queue
+                .write_buffer(&gs._user_buffers[meta.buffer_idx], 0, &bytes);
+        }
+        true
+    }
+
+    fn prepare_shaders(&mut self, draws: &[ShaderDraw], keep_extra: &[u64]) -> Vec<u64> {
+        let mut used: HashSet<u64> = keep_extra.iter().copied().collect();
         let mut comp_uids: Vec<u64> = Vec::new();
         let mut comp_verts: Vec<ImageVertex> = Vec::new();
         for d in draws {
             used.insert(d.uid);
-            if !self.shader_cache.contains_key(&d.uid) && !self.shader_failed.contains(&d.uid) {
-                if let Some(gs) = self.create_gpu_shader(&d.compiled) {
-                    self.shader_cache.insert(d.uid, gs);
-                } else {
-                    self.shader_failed.insert(d.uid);
-                }
-            }
-            if self.shader_failed.contains(&d.uid) {
-                continue;
-            }
-            let max_dim = self.device.limits().max_texture_dimension_2d.clamp(1, 8192);
-            let tw = (d.rect[2].ceil() as u32).clamp(1, max_dim);
-            let th = (d.rect[3].ceil() as u32).clamp(1, max_dim);
-            if !self.ensure_shader_target(d.uid, tw, th) {
-                continue;
-            }
-            if let Some(gs) = self.shader_cache.get(&d.uid) {
-                let w = tw as f32;
-                let h = th as f32;
-                let uniforms: [f32; 12] =
-                    [w, h, 1.0, 0.0, d.time, d.frame, 0.0, 0.0, 0.0, 0.0, w, h];
-                self.queue
-                    .write_buffer(&gs.uniform, 0, bytemuck::cast_slice(&uniforms));
-                for meta in &gs.user_uniforms {
-                    let mut bytes = vec![0u8; meta.size as usize];
-                    for field in &meta.fields {
-                        write_user_uniform(&mut bytes, field, w, h, d.time, d.frame);
-                    }
-                    self.queue
-                        .write_buffer(&gs._user_buffers[meta.buffer_idx], 0, &bytes);
-                }
+            if self.prepare_shader_draw(d) {
                 comp_uids.push(d.uid);
                 comp_verts.push(ImageVertex {
                     rect: d.rect,
@@ -3149,6 +3239,140 @@ impl Renderer {
         })
     }
 
+    fn background_bind_group(&self, source: BgSource) -> Option<&wgpu::BindGroup> {
+        match source {
+            BgSource::Image(uid) => self.image_cache.get(&uid).map(|g| &g.bind_group),
+            BgSource::Shader(uid) => self
+                .shader_cache
+                .get(&uid)
+                .and_then(|g| g.target.as_ref())
+                .map(|t| &t.comp_group),
+        }
+    }
+
+    fn draw_background_quad(&self, rp: &mut wgpu::RenderPass<'_>, bind: &wgpu::BindGroup) {
+        if self.buf_background.len == 0 {
+            return;
+        }
+        rp.set_pipeline(&self.image_pipeline);
+        rp.set_bind_group(0, &self.screen_bind_group, &[]);
+        rp.set_bind_group(1, bind, &[]);
+        rp.set_vertex_buffer(0, self.buf_background.buffer.as_ref().unwrap().slice(..));
+        rp.draw(0..4, 0..self.buf_background.len);
+    }
+
+    fn draw_terminal_content(
+        &self,
+        rp: &mut wgpu::RenderPass<'_>,
+        scissor: [u32; 4],
+        under_groups: &[(u64, u32, u32)],
+        over_groups: &[(u64, u32, u32)],
+        overlay_groups: &[(u64, u32, u32)],
+        comp_uids: &[u64],
+    ) {
+        // Clip everything terminal-related to the grid viewport.
+        let sx = scissor[0].min(self.size.0.saturating_sub(1));
+        let sy = scissor[1].min(self.size.1.saturating_sub(1));
+        let sw = scissor[2].max(1).min(self.size.0 - sx);
+        let sh = scissor[3].max(1).min(self.size.1 - sy);
+        rp.set_scissor_rect(sx, sy, sw, sh);
+
+        if self.buf_ui_bg.len > 0 {
+            rp.set_pipeline(&self.ui_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_ui_bg.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_ui_bg.len);
+        }
+        if !under_groups.is_empty() {
+            rp.set_pipeline(&self.image_pipeline);
+            rp.set_vertex_buffer(0, self.buf_images_under.buffer.as_ref().unwrap().slice(..));
+            for &(uid, start, count) in under_groups {
+                if let Some(g) = self.image_cache.get(&uid) {
+                    rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                    rp.set_bind_group(1, &g.bind_group, &[]);
+                    rp.draw(0..4, start..start + count);
+                }
+            }
+        }
+        if self.buf_glyphs_shadow.len > 0 {
+            rp.set_pipeline(&self.glyph_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_bind_group(1, &self.atlas_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_glyphs_shadow.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_glyphs_shadow.len);
+        }
+        if self.buf_glyphs.len > 0 {
+            rp.set_pipeline(&self.glyph_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_bind_group(1, &self.atlas_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_glyphs.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_glyphs.len);
+        }
+        if !over_groups.is_empty() {
+            rp.set_pipeline(&self.image_pipeline);
+            rp.set_vertex_buffer(0, self.buf_images.buffer.as_ref().unwrap().slice(..));
+            for &(uid, start, count) in over_groups {
+                if let Some(g) = self.image_cache.get(&uid) {
+                    rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                    rp.set_bind_group(1, &g.bind_group, &[]);
+                    rp.draw(0..4, start..start + count);
+                }
+            }
+        }
+        if !comp_uids.is_empty() && self.buf_shader_comp.len > 0 {
+            rp.set_pipeline(&self.image_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_shader_comp.buffer.as_ref().unwrap().slice(..));
+            for (idx, &uid) in comp_uids.iter().enumerate() {
+                if let Some(gs) = self.shader_cache.get(&uid) {
+                    if let Some(target) = &gs.target {
+                        rp.set_bind_group(1, &target.comp_group, &[]);
+                        rp.draw(0..4, idx as u32..idx as u32 + 1);
+                    }
+                }
+            }
+        }
+        if self.buf_cursor.len > 0 {
+            rp.set_pipeline(&self.cursor_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_cursor.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_cursor.len);
+        }
+        if self.buf_term_fg.len > 0 {
+            rp.set_pipeline(&self.ui_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_term_fg.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_term_fg.len);
+        }
+        if !overlay_groups.is_empty() {
+            rp.set_pipeline(&self.image_pipeline);
+            rp.set_vertex_buffer(
+                0,
+                self.buf_images_overlay.buffer.as_ref().unwrap().slice(..),
+            );
+            for &(uid, start, count) in overlay_groups {
+                if let Some(g) = self.image_cache.get(&uid) {
+                    rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                    rp.set_bind_group(1, &g.bind_group, &[]);
+                    rp.draw(0..4, start..start + count);
+                }
+            }
+        }
+        if self.buf_ui_fg.len > 0 {
+            rp.set_pipeline(&self.ui_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_ui_fg.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_ui_fg.len);
+        }
+        if self.buf_glyphs_ui.len > 0 {
+            rp.set_pipeline(&self.glyph_pipeline);
+            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+            rp.set_bind_group(1, &self.atlas_bind_group, &[]);
+            rp.set_vertex_buffer(0, self.buf_glyphs_ui.buffer.as_ref().unwrap().slice(..));
+            rp.draw(0..4, 0..self.buf_glyphs_ui.len);
+        }
+    }
+
     fn render_frame_to_view(
         &mut self,
         frame: &Frame,
@@ -3213,6 +3437,29 @@ impl Renderer {
             .write(&self.device, &self.queue, &over_verts);
         self.buf_images_overlay
             .write(&self.device, &self.queue, &overlay_verts);
+
+        // ---- Optional configurable background layer ---------------------
+        let bg = frame.background.as_ref();
+        let bg_image_uid = bg
+            .and_then(|b| b.image.as_ref())
+            .map(|img| self.upload_image(img));
+        let mut bg_shader_ready = None;
+        if let Some(d) = bg.and_then(|b| b.shader.as_ref()) {
+            if self.prepare_shader_draw(d) {
+                bg_shader_ready = Some(d.uid);
+            }
+        }
+        let bg_vertices: Vec<ImageVertex> = bg
+            .map(|b| ImageVertex {
+                rect: b.rect,
+                uv: b.uv,
+                params: [b.alpha, if b.tile { 1.0 } else { 0.0 }, b.dim, b.blur],
+            })
+            .into_iter()
+            .collect();
+        self.buf_background
+            .write(&self.device, &self.queue, &bg_vertices);
+
         if self.image_cache.len() > 64 || self.image_cache_bytes > 64 * 1024 * 1024 {
             let mut used: HashSet<u64> = HashSet::new();
             for &(uid, _, _) in under_groups
@@ -3220,6 +3467,9 @@ impl Renderer {
                 .chain(over_groups.iter())
                 .chain(overlay_groups.iter())
             {
+                used.insert(uid);
+            }
+            if let Some(uid) = bg_image_uid {
                 used.insert(uid);
             }
             let mut bytes = 0usize;
@@ -3234,7 +3484,49 @@ impl Renderer {
             self.image_cache_bytes = bytes;
         }
 
-        let comp_uids = self.prepare_shaders(&frame.shaders);
+        let comp_uids = self.prepare_shaders(&frame.shaders, bg_shader_ready.as_slice());
+        let bg_source = if let Some(b) = bg {
+            if b.shader.is_some() {
+                bg_shader_ready
+                    .filter(|uid| {
+                        self.shader_cache
+                            .get(uid)
+                            .and_then(|g| g.target.as_ref())
+                            .is_some()
+                    })
+                    .map(BgSource::Shader)
+            } else if b.image.is_some() {
+                bg_image_uid
+                    .filter(|uid| self.image_cache.contains_key(uid))
+                    .map(BgSource::Image)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let split_fg = bg_source.is_some() && frame.background_text_scale < 0.999;
+        if split_fg {
+            self.ensure_fg_target();
+            let s = frame.background_text_scale.clamp(0.1, 1.0);
+            let rw = self.size.0 as f32 * s;
+            let rh = self.size.1 as f32 * s;
+            let fg_verts = [ImageVertex {
+                rect: [
+                    (self.size.0 as f32 - rw) * 0.5,
+                    (self.size.1 as f32 - rh) * 0.5,
+                    rw,
+                    rh,
+                ],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                params: [1.0, 0.0, 0.0, 0.0],
+            }];
+            self.buf_fg_comp.write(&self.device, &self.queue, &fg_verts);
+        } else {
+            self.fg_target = None;
+            self.buf_fg_comp
+                .write::<ImageVertex>(&self.device, &self.queue, &[]);
+        }
 
         // Shared screen uniform: window size twice plus the terminal grid
         // viewport (used by effect shaders for soft boundary fading).
@@ -3272,7 +3564,11 @@ impl Renderer {
         // Render each visible custom shader into its own sRGB-interpreted
         // offscreen target first (raw Rgba8Unorm view writes GLSL sRGB values;
         // the srgb view decodes them to linear light during compositing).
-        for &uid in &comp_uids {
+        let mut shader_uids = comp_uids.clone();
+        if let Some(uid) = bg_shader_ready {
+            shader_uids.push(uid);
+        }
+        for &uid in &shader_uids {
             if let Some(gs) = self.shader_cache.get(&uid) {
                 if let Some(target) = &gs.target {
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3304,130 +3600,131 @@ impl Renderer {
                 b: frame.clear[2] as f64,
                 a: frame.clear[3] as f64,
             };
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rsko scene pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            // Full-window background elements.
-            if self.buf_ui_full.len > 0 {
-                rp.set_pipeline(&self.ui_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_ui_full.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_ui_full.len);
-            }
-
-            // Clip everything terminal-related to the grid viewport.
-            let sx = frame.scissor[0].min(self.size.0.saturating_sub(1));
-            let sy = frame.scissor[1].min(self.size.1.saturating_sub(1));
-            let sw = frame.scissor[2].max(1).min(self.size.0 - sx);
-            let sh = frame.scissor[3].max(1).min(self.size.1 - sy);
-            rp.set_scissor_rect(sx, sy, sw, sh);
-
-            if self.buf_ui_bg.len > 0 {
-                rp.set_pipeline(&self.ui_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_ui_bg.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_ui_bg.len);
-            }
-            if !under_groups.is_empty() {
-                rp.set_pipeline(&self.image_pipeline);
-                rp.set_vertex_buffer(0, self.buf_images_under.buffer.as_ref().unwrap().slice(..));
-                for &(uid, start, count) in &under_groups {
-                    if let Some(g) = self.image_cache.get(&uid) {
+            if split_fg {
+                // 1) Background layer at normal window coordinates.
+                {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rsko background pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.scene_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    if self.buf_ui_full.len > 0 {
+                        rp.set_pipeline(&self.ui_pipeline);
                         rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                        rp.set_bind_group(1, &g.bind_group, &[]);
-                        rp.draw(0..4, start..start + count);
+                        rp.set_vertex_buffer(
+                            0,
+                            self.buf_ui_full.buffer.as_ref().unwrap().slice(..),
+                        );
+                        rp.draw(0..4, 0..self.buf_ui_full.len);
                     }
-                }
-            }
-            if self.buf_glyphs_shadow.len > 0 {
-                rp.set_pipeline(&self.glyph_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_bind_group(1, &self.atlas_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_glyphs_shadow.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_glyphs_shadow.len);
-            }
-            if self.buf_glyphs.len > 0 {
-                rp.set_pipeline(&self.glyph_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_bind_group(1, &self.atlas_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_glyphs.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_glyphs.len);
-            }
-            if !over_groups.is_empty() {
-                rp.set_pipeline(&self.image_pipeline);
-                rp.set_vertex_buffer(0, self.buf_images.buffer.as_ref().unwrap().slice(..));
-                for &(uid, start, count) in &over_groups {
-                    if let Some(g) = self.image_cache.get(&uid) {
-                        rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                        rp.set_bind_group(1, &g.bind_group, &[]);
-                        rp.draw(0..4, start..start + count);
-                    }
-                }
-            }
-            if !comp_uids.is_empty() && self.buf_shader_comp.len > 0 {
-                rp.set_pipeline(&self.image_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_shader_comp.buffer.as_ref().unwrap().slice(..));
-                for (idx, &uid) in comp_uids.iter().enumerate() {
-                    if let Some(gs) = self.shader_cache.get(&uid) {
-                        if let Some(target) = &gs.target {
-                            rp.set_bind_group(1, &target.comp_group, &[]);
-                            rp.draw(0..4, idx as u32..idx as u32 + 1);
+                    if let Some(src) = bg_source {
+                        if let Some(bind) = self.background_bind_group(src) {
+                            self.draw_background_quad(&mut rp, bind);
                         }
                     }
                 }
-            }
-            if self.buf_cursor.len > 0 {
-                rp.set_pipeline(&self.cursor_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_cursor.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_cursor.len);
-            }
-            if self.buf_term_fg.len > 0 {
-                rp.set_pipeline(&self.ui_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_term_fg.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_term_fg.len);
-            }
-            if !overlay_groups.is_empty() {
-                rp.set_pipeline(&self.image_pipeline);
-                rp.set_vertex_buffer(
-                    0,
-                    self.buf_images_overlay.buffer.as_ref().unwrap().slice(..),
-                );
-                for &(uid, start, count) in &overlay_groups {
-                    if let Some(g) = self.image_cache.get(&uid) {
-                        rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                        rp.set_bind_group(1, &g.bind_group, &[]);
-                        rp.draw(0..4, start..start + count);
+                // 2) Terminal content into the transparent foreground target.
+                if let Some(fg) = self.fg_target.as_ref() {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rsko foreground pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &fg.view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    self.draw_terminal_content(
+                        &mut rp,
+                        frame.scissor,
+                        &under_groups,
+                        &over_groups,
+                        &overlay_groups,
+                        &comp_uids,
+                    );
+                }
+                // 3) Composite the (small -> normal) foreground over the background.
+                {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rsko foreground composite pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.scene_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    if self.buf_fg_comp.len > 0 {
+                        if let Some(fg) = self.fg_target.as_ref() {
+                            rp.set_pipeline(&self.image_pipeline);
+                            rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                            rp.set_bind_group(1, &fg.bind_group, &[]);
+                            rp.set_vertex_buffer(
+                                0,
+                                self.buf_fg_comp.buffer.as_ref().unwrap().slice(..),
+                            );
+                            rp.draw(0..4, 0..self.buf_fg_comp.len);
+                        }
                     }
                 }
-            }
-            if self.buf_ui_fg.len > 0 {
-                rp.set_pipeline(&self.ui_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_ui_fg.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_ui_fg.len);
-            }
-            if self.buf_glyphs_ui.len > 0 {
-                rp.set_pipeline(&self.glyph_pipeline);
-                rp.set_bind_group(0, &self.screen_bind_group, &[]);
-                rp.set_bind_group(1, &self.atlas_bind_group, &[]);
-                rp.set_vertex_buffer(0, self.buf_glyphs_ui.buffer.as_ref().unwrap().slice(..));
-                rp.draw(0..4, 0..self.buf_glyphs_ui.len);
+            } else {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rsko scene pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.scene_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                // Full-window background elements.
+                if self.buf_ui_full.len > 0 {
+                    rp.set_pipeline(&self.ui_pipeline);
+                    rp.set_bind_group(0, &self.screen_bind_group, &[]);
+                    rp.set_vertex_buffer(0, self.buf_ui_full.buffer.as_ref().unwrap().slice(..));
+                    rp.draw(0..4, 0..self.buf_ui_full.len);
+                }
+                if let Some(src) = bg_source {
+                    if let Some(bind) = self.background_bind_group(src) {
+                        self.draw_background_quad(&mut rp, bind);
+                    }
+                }
+                self.draw_terminal_content(
+                    &mut rp,
+                    frame.scissor,
+                    &under_groups,
+                    &over_groups,
+                    &overlay_groups,
+                    &comp_uids,
+                );
             }
         }
 
