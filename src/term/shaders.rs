@@ -10,7 +10,8 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use web_time::Instant;
 
 use naga::{
@@ -72,14 +73,15 @@ pub struct CompiledShader {
     pub bindings: Vec<ShaderBinding>,
 }
 
-/// A compiled custom shader placement anchored to an absolute terminal line.
+/// A custom shader placement anchored to an absolute terminal line. The
+/// shader is `None` while a background compilation request is in flight.
 #[derive(Clone)]
 pub struct ShaderPlacement {
     pub uid: u64,
     /// Client-visible id used for replace/delete.
     pub id: u32,
-    /// Compiled shader (WGSL plus reflection metadata).
-    pub shader: Arc<CompiledShader>,
+    /// Compiled shader (WGSL plus reflection metadata); filled asynchronously.
+    pub shader: Option<Arc<CompiledShader>>,
     pub alt: bool,
     pub anchor_abs: usize,
     pub col: usize,
@@ -89,10 +91,20 @@ pub struct ShaderPlacement {
 }
 
 impl ShaderPlacement {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn wgsl(&self) -> &str {
-        &self.shader.wgsl
+        self.shader
+            .as_deref()
+            .map(|s| s.wgsl.as_str())
+            .unwrap_or("")
     }
+}
+
+/// Pending off-thread GLSL compilation request from a DCS shader placement.
+pub struct ShaderCompileRequest {
+    pub uid: u64,
+    pub source: String,
+    pub mode: String,
 }
 
 pub struct ShaderStore {
@@ -132,19 +144,19 @@ impl ShaderStore {
         self.placements.len() != before
     }
 
-    /// Replace/create a placement with client id `id` (0 = allocate new id).
+    /// Reserve a placement with client id `id` (0 = allocate new id) while
+    /// its shader compiles off the UI thread. Returns `(client_id, uid)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn set(
+    pub fn reserve(
         &mut self,
         id: u32,
-        shader: CompiledShader,
         cols: usize,
         rows: usize,
         alt: bool,
         anchor_abs: usize,
         col: usize,
         created: Instant,
-    ) -> u32 {
+    ) -> (u32, u64) {
         let id = if id == 0 {
             let mut id = self.next_id;
             while self.placements.iter().any(|p| p.id == id) {
@@ -161,7 +173,7 @@ impl ShaderStore {
         self.placements.push(ShaderPlacement {
             uid,
             id,
-            shader: Arc::new(shader),
+            shader: None,
             alt,
             anchor_abs,
             col,
@@ -172,7 +184,50 @@ impl ShaderStore {
         while self.placements.len() > MAX_SHADERS {
             self.placements.remove(0);
         }
+        (id, uid)
+    }
+
+    /// Replace/create a placement with client id `id` (0 = allocate new id).
+    /// Used by tests and synchronous paths; production compilation goes
+    /// through `reserve` + `finish_compile`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set(
+        &mut self,
+        id: u32,
+        shader: CompiledShader,
+        cols: usize,
+        rows: usize,
+        alt: bool,
+        anchor_abs: usize,
+        col: usize,
+        created: Instant,
+    ) -> u32 {
+        let (id, uid) = self.reserve(id, cols, rows, alt, anchor_abs, col, created);
+        let _ = self.finish_compile(uid, Ok(shader));
         id
+    }
+
+    pub fn has_uid(&self, uid: u64) -> bool {
+        self.placements.iter().any(|p| p.uid == uid)
+    }
+
+    /// Apply an off-thread compilation result. Returns true when the target
+    /// placement still existed (deleted/cleared requests are ignored).
+    pub fn finish_compile(&mut self, uid: u64, result: Result<CompiledShader, String>) -> bool {
+        let Some(idx) = self.placements.iter().position(|p| p.uid == uid) else {
+            return false;
+        };
+        match result {
+            Ok(shader) => {
+                self.placements[idx].shader = Some(Arc::new(shader));
+            }
+            Err(e) => {
+                log::warn!("custom shader compile failed: {e}");
+                self.placements.remove(idx);
+            }
+        }
+        true
     }
 }
 
@@ -1707,14 +1762,43 @@ fn finalize_module(mut module: naga::Module) -> Result<CompiledShader, String> {
     })
 }
 
+/// Small in-process cache of compiled GLSL sources. Repeated DCS/background
+/// shader setup with the same source avoids another glslangValidator/naga run.
+fn compile_cache() -> &'static Mutex<HashMap<u64, Result<CompiledShader, String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Result<CompiledShader, String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn source_hash(src: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in src.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 fn compile_prepared(full: &str) -> Result<CompiledShader, String> {
-    match glslang_to_module(full).and_then(finalize_module) {
+    let key = source_hash(full);
+    if let Ok(cache) = compile_cache().lock() {
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let result = match glslang_to_module(full).and_then(finalize_module) {
         Ok(c) => Ok(c),
         Err(glslang_err) => match naga_glsl_to_module(full).and_then(finalize_module) {
             Ok(c) => Ok(c),
             Err(naga_err) => Err(format!("glslang: {glslang_err}; naga GLSL: {naga_err}")),
         },
+    };
+    if let Ok(mut cache) = compile_cache().lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
     }
+    result
 }
 
 /// Compile a custom shader source to WGSL. Auto-detects Shadertoy-style
@@ -2070,6 +2154,25 @@ void main() {
             "#version 450 core\nlayout(location=0) out vec4 a; layout(location=1) out vec4 b;\nvoid main(){ a=vec4(1); b=vec4(0); }"
         )
         .is_err());
+    }
+
+    #[test]
+    fn async_compile_fills_placeholder_and_ignores_stale_results() {
+        let mut store = ShaderStore::new();
+        let now = Instant::now();
+        let (id, uid) = store.reserve(5, 8, 4, false, 10, 2, now);
+        assert_eq!(id, 5);
+        assert!(store.placements()[0].shader.is_none());
+        assert!(store.finish_compile(uid, Ok(dummy_shader("wgsl"))));
+        assert!(store.placements()[0].wgsl().contains("wgsl"));
+        // A result arriving after delete/clear is ignored.
+        assert!(store.delete(5));
+        assert!(!store.finish_compile(uid, Ok(dummy_shader("late"))));
+        assert!(store.placements().is_empty());
+        // Compile errors remove the placeholder.
+        let (_, uid2) = store.reserve(6, 8, 4, false, 0, 0, now);
+        assert!(store.finish_compile(uid2, Err("bad".into())));
+        assert!(store.placements().is_empty());
     }
 
     #[test]

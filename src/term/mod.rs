@@ -252,6 +252,8 @@ pub struct Terminal {
     pub images: images::Images,
     /// Custom GLSL shader placements.
     pub shaders: shaders::ShaderStore,
+    /// Shader DCS requests waiting to be compiled off the UI thread.
+    pub pending_shader_compiles: Vec<shaders::ShaderCompileRequest>,
 }
 
 impl Terminal {
@@ -324,6 +326,7 @@ impl Terminal {
             dcs_is_shader: false,
             images: images::Images::new(),
             shaders: shaders::ShaderStore::new(),
+            pending_shader_compiles: Vec::new(),
         }
     }
 
@@ -1673,6 +1676,14 @@ impl Terminal {
 
     /// Move the cursor to column 0 of the line below a displayed Sixel image
     /// (`rows` terminal rows tall, scrolling the screen as needed).
+    /// Drain pending shader compile requests whose placeholder still exists
+    /// (deleted/cleared placements are skipped).
+    pub fn take_pending_shader_compiles(&mut self) -> Vec<shaders::ShaderCompileRequest> {
+        let mut out = std::mem::take(&mut self.pending_shader_compiles);
+        out.retain(|r| self.shaders.has_uid(r.uid));
+        out
+    }
+
     pub fn advance_after_image(&mut self, rows: usize) {
         let rows = rows.min(self.rows.saturating_mul(16).max(1));
         for _ in 0..rows {

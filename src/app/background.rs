@@ -177,6 +177,8 @@ pub struct BackgroundManager {
     next_uid: u64,
     image_cache: HashMap<String, Result<Arc<ImageData>, String>>,
     shader_cache: HashMap<String, Result<(u64, Arc<CompiledShader>), String>>,
+    shader_pending: HashMap<String, u64>,
+    next_shader_generation: u64,
     shader_started: Instant,
     entry_start: HashMap<u64, Instant>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -201,6 +203,8 @@ impl BackgroundManager {
             next_uid: FIRST_UID,
             image_cache: HashMap::new(),
             shader_cache: HashMap::new(),
+            shader_pending: HashMap::new(),
+            next_shader_generation: 1,
             shader_started: Instant::now(),
             entry_start: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -222,6 +226,7 @@ impl BackgroundManager {
             .to_path_buf();
         self.image_cache.clear();
         self.shader_cache.clear();
+        self.shader_pending.clear();
         self.shader_started = now;
         self.entry_start.clear();
         #[cfg(not(target_arch = "wasm32"))]
@@ -457,20 +462,69 @@ impl BackgroundManager {
                 Err(_) => None,
             };
         }
-        let res = match compile_glsl_fragment(&source) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.shader_pending.contains_key(&key) {
+                return None;
+            }
+            let generation = self.next_shader_generation;
+            self.next_shader_generation = self.next_shader_generation.wrapping_add(1).max(1);
+            self.shader_pending.insert(key.clone(), generation);
+            let proxy = self.proxy.clone();
+            // glslangValidator/naga compilation takes a couple hundred
+            // milliseconds; keep it off the render/input thread.
+            std::thread::spawn(move || {
+                let result = compile_glsl_fragment(&source);
+                let _ = proxy.send_event(UserEvent::BackgroundShaderCompiled {
+                    key,
+                    generation,
+                    result,
+                });
+            });
+            None
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let res = match compile_glsl_fragment(&source) {
+                Ok(shader) => {
+                    let uid = self.alloc_uid();
+                    log::info!("background GLSL shader compiled (uid={uid})");
+                    Ok((uid, Arc::new(shader)))
+                }
+                Err(e) => {
+                    log::error!("background GLSL shader failed to compile: {e}");
+                    Err(e)
+                }
+            };
+            let out = res.as_ref().ok().cloned();
+            self.shader_cache.insert(key, res);
+            out
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_shader_compile(
+        &mut self,
+        key: String,
+        generation: u64,
+        result: Result<CompiledShader, String>,
+    ) -> bool {
+        if self.shader_pending.get(&key).copied() != Some(generation) {
+            return false;
+        }
+        self.shader_pending.remove(&key);
+        match result {
             Ok(shader) => {
                 let uid = self.alloc_uid();
                 log::info!("background GLSL shader compiled (uid={uid})");
-                Ok((uid, Arc::new(shader)))
+                self.shader_cache.insert(key, Ok((uid, Arc::new(shader))));
             }
             Err(e) => {
                 log::error!("background GLSL shader failed to compile: {e}");
-                Err(e)
+                self.shader_cache.insert(key, Err(e));
             }
-        };
-        let out = res.as_ref().ok().cloned();
-        self.shader_cache.insert(key, res);
-        out
+        }
+        true
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -787,30 +787,29 @@ impl Terminal {
             log::warn!("custom shader: empty shader source");
             return;
         }
-        let compiled = if mode.is_empty() {
-            super::shaders::compile_glsl_fragment(source)
-        } else {
-            super::shaders::compile_glsl_with_mode(source, mode)
-        };
-        match compiled {
-            Ok(shader) => {
-                let cols = cols.clamp(1, self.cols.max(1));
-                let rows = rows.clamp(1, (self.rows.max(1) * 4).min(200));
-                let id = self.shaders.set(
-                    id,
-                    shader,
-                    cols,
-                    rows,
-                    self.alt_active,
-                    self.history.len() + self.cursor_row,
-                    self.cursor_col,
-                    web_time::Instant::now(),
-                );
-                log::debug!("custom shader placed: id={id} cols={cols} rows={rows}");
-                self.advance_after_image(rows);
-            }
-            Err(e) => log::warn!("custom shader compile failed: {e}"),
-        }
+        let cols = cols.clamp(1, self.cols.max(1));
+        let rows = rows.clamp(1, (self.rows.max(1) * 4).min(200));
+        let created = web_time::Instant::now();
+        // Reserve the placement and advance the cursor immediately; the GLSL
+        // compiler (glslangValidator/naga) runs off the UI thread so terminal
+        // input and rendering do not stall.
+        let (id, uid) = self.shaders.reserve(
+            id,
+            cols,
+            rows,
+            self.alt_active,
+            self.history.len() + self.cursor_row,
+            self.cursor_col,
+            created,
+        );
+        self.pending_shader_compiles
+            .push(super::shaders::ShaderCompileRequest {
+                uid,
+                source: source.to_string(),
+                mode: mode.to_string(),
+            });
+        log::debug!("custom shader placed: id={id} cols={cols} rows={rows} (compiling)");
+        self.advance_after_image(rows);
     }
 
     /// Reply to DECRQSS (Request Status String). Supporting SGR and cursor

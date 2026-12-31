@@ -32,6 +32,30 @@ pub(super) fn instant_sub(now: Instant, dur: Duration) -> Instant {
     now.checked_sub(dur).unwrap_or(now)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_terminal_shader_compile(
+    proxy: EventLoopProxy<UserEvent>,
+    tab_id: u64,
+    req: crate::term::shaders::ShaderCompileRequest,
+) {
+    std::thread::spawn(move || {
+        let result = crate::term::shaders::compile_glsl_with_mode(&req.source, &req.mode);
+        let _ = proxy.send_event(UserEvent::ShaderCompiled {
+            tab_id,
+            uid: req.uid,
+            result,
+        });
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compile_pending_terminal_shaders(term: &mut crate::term::Terminal) {
+    for req in term.take_pending_shader_compiles() {
+        let result = crate::term::shaders::compile_glsl_with_mode(&req.source, &req.mode);
+        let _ = term.shaders.finish_compile(req.uid, result);
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 #[cfg(target_arch = "wasm32")]
@@ -1167,6 +1191,10 @@ impl App {
         if bytes.is_empty() || !self.inactive_tabs.contains_key(&tab_id) {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let proxy = self.proxy.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let shader_requests;
         let (title_event, cwd_event) = {
             let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
                 return;
@@ -1174,6 +1202,12 @@ impl App {
             let old_title = tab.term.title.clone();
             let old_cwd = tab.term.cwd.clone();
             crate::term::parser::feed(&mut tab.parser, &mut tab.term, &bytes);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                shader_requests = tab.term.take_pending_shader_compiles();
+            }
+            #[cfg(target_arch = "wasm32")]
+            compile_pending_terminal_shaders(&mut tab.term);
             if !tab.term.responses.is_empty() {
                 let resp = std::mem::take(&mut tab.term.responses);
                 let _ = tab.pty.write_all(&resp);
@@ -1188,6 +1222,10 @@ impl App {
             tab.term.title_changed = false;
             (title_changed.then_some(title), cwd_changed.then_some(cwd))
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        for req in shader_requests {
+            spawn_terminal_shader_compile(proxy.clone(), tab_id, req);
+        }
         if let Some(title) = title_event {
             self.notify_extensions_title_changed(tab_id, &title);
         }
@@ -2215,7 +2253,7 @@ impl State {
             .shaders
             .placements()
             .iter()
-            .any(|p| p.alt == self.term.alt_active)
+            .any(|p| p.alt == self.term.alt_active && p.shader.is_some())
         {
             return true;
         }
@@ -2480,6 +2518,48 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ExtensionWake => {
                 if let Some(w) = &self.window {
                     w.request_redraw();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::ShaderCompiled {
+                tab_id,
+                uid,
+                result,
+            } => {
+                let changed = if tab_id == self.active_tab {
+                    self.state
+                        .as_mut()
+                        .map(|st| st.term.shaders.finish_compile(uid, result))
+                        .unwrap_or(false)
+                } else {
+                    self.inactive_tabs
+                        .get_mut(&tab_id)
+                        .map(|tab| tab.term.shaders.finish_compile(uid, result))
+                        .unwrap_or(false)
+                };
+                if changed {
+                    self.preview_dirty.insert(tab_id);
+                    self.frame_dirty = true;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            UserEvent::BackgroundShaderCompiled {
+                key,
+                generation,
+                result,
+            } => {
+                if self
+                    .background
+                    .finish_shader_compile(key, generation, result)
+                {
+                    self.preview_dirty.insert(self.active_tab);
+                    self.frame_dirty = true;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -3030,6 +3110,8 @@ impl App {
         let track_foreground = !self.config.ui.text_fade_exclude_apps.is_empty();
         let window = self.window.clone();
         let default_title = self.config.window.title.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let proxy = self.proxy.clone();
         let Some(st) = self.state.as_mut() else {
             return;
         };
@@ -3039,6 +3121,12 @@ impl App {
         let was_following = st.term.display_offset == 0 && st.scroll.target <= 0.01;
         let was_sync = st.term.modes.synchronized_output;
         crate::term::parser::feed(&mut st.parser, &mut st.term, &bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        for req in st.term.take_pending_shader_compiles() {
+            spawn_terminal_shader_compile(proxy.clone(), active_id, req);
+        }
+        #[cfg(target_arch = "wasm32")]
+        compile_pending_terminal_shaders(&mut st.term);
         if track_foreground {
             st.refresh_foreground_app();
         }

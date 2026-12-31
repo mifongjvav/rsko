@@ -34,6 +34,20 @@ pub enum UserEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// Off-thread terminal GLSL compilation finished for `tab_id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ShaderCompiled {
+        tab_id: u64,
+        uid: u64,
+        result: Result<crate::term::shaders::CompiledShader, String>,
+    },
+    /// Off-thread background GLSL compilation finished.
+    #[cfg(not(target_arch = "wasm32"))]
+    BackgroundShaderCompiled {
+        key: String,
+        generation: u64,
+        result: Result<crate::term::shaders::CompiledShader, String>,
+    },
 }
 
 #[cfg(unix)]

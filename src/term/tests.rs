@@ -20,6 +20,13 @@ fn feed_str(t: &mut Terminal, p: &mut vte::Parser, s: &str) {
     feed(p, t, s.as_bytes());
 }
 
+fn compile_pending_shaders(t: &mut Terminal) {
+    for req in t.take_pending_shader_compiles() {
+        let result = super::shaders::compile_glsl_with_mode(&req.source, &req.mode);
+        let _ = t.shaders.finish_compile(req.uid, result);
+    }
+}
+
 fn row_text(t: &Terminal, abs: usize) -> String {
     let Some(row) = t.row_abs(abs) else {
         return String::new();
@@ -554,6 +561,13 @@ fn custom_shader_dcs_places_advances_and_deletes() {
     for chunk in seq.as_bytes().chunks(7) {
         feed(&mut p, &mut t, chunk);
     }
+    // The placeholder is reserved and cursor advanced immediately; GLSL
+    // compilation is queued for off-thread completion.
+    assert_eq!(t.pending_shader_compiles.len(), 1);
+    assert_eq!(t.shaders.placements().len(), 1);
+    assert!(t.shaders.placements()[0].shader.is_none());
+    assert_eq!((t.cursor_col, t.cursor_row), (0, 5));
+    compile_pending_shaders(&mut t);
     assert_eq!(t.shaders.placements().len(), 1);
     let pl = &t.shaders.placements()[0];
     assert_eq!(
@@ -574,6 +588,7 @@ fn custom_shader_dcs_places_advances_and_deletes() {
         &mut t,
         b"\x1bP+s cmd=set id=8 cols=4 rows=2\nvoid mainImage(out vec4 c, in vec2 p) { c = nope; }\x1b\\",
     );
+    compile_pending_shaders(&mut t);
     assert!(t.shaders.placements().is_empty());
 
     // ED 2 clears shader placements on the main screen.
@@ -582,6 +597,7 @@ fn custom_shader_dcs_places_advances_and_deletes() {
         &mut t,
         format!("\x1bP+s cmd=set id=9 cols=4 rows=2\n{glsl}\x1b\\").as_bytes(),
     );
+    compile_pending_shaders(&mut t);
     assert_eq!(t.shaders.placements().len(), 1);
     feed(&mut p, &mut t, b"\x1b[2J");
     assert!(t.shaders.placements().is_empty());
@@ -600,6 +616,7 @@ void main() {
 "#;
     let seq = format!("\x1bP+s cmd=set id=11 mode=full cols=8 rows=3\n{glsl}\x1b\\");
     feed(&mut p, &mut t, seq.as_bytes());
+    compile_pending_shaders(&mut t);
     assert_eq!(t.shaders.placements().len(), 1);
     let pl = &t.shaders.placements()[0];
     assert_eq!((pl.id, pl.cols, pl.rows), (11, 8, 3));

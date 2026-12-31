@@ -4,6 +4,8 @@
 
 A custom DCS sequence `ESC P + s <header>\n<GLSL source> ESC \` embeds and renders a GLSL fragment shader inside the terminal grid in real time.
 
+On native builds, compiling a new shader on first render happens on a background thread (`glslangValidator`/naga), so terminal input and rendering do not stall; the browser build compiles synchronously because it has no worker threads. Identical sources hit a compilation cache.
+
 ## Protocol
 
 The header is whitespace-separated `key=value` pairs:

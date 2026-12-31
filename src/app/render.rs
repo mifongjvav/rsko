@@ -1541,6 +1541,9 @@ impl App {
                 if p.alt != alt {
                     continue;
                 }
+                let Some(compiled) = &p.shader else {
+                    continue;
+                };
                 let x = pad_x + p.col as f32 * cw;
                 let y = pad_y + (p.anchor_abs as f32 - (h as f32 - v_off)) * ch;
                 let w = p.cols as f32 * cw;
@@ -1551,7 +1554,7 @@ impl App {
                 let elapsed = now.saturating_duration_since(p.created).as_secs_f32();
                 frame.shaders.push(ShaderDraw {
                     uid: p.uid,
-                    compiled: p.shader.clone(),
+                    compiled: compiled.clone(),
                     rect: [x, y, w, hgt],
                     time: elapsed,
                     frame: (elapsed * 60.0).floor(),
