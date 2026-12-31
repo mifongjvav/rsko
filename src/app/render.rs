@@ -1218,6 +1218,7 @@ impl App {
         // ---- Configurable background (image / video / GLSL) -------------
         if let Some(info) = bg_info {
             frame.background_text_scale = info.text_scale;
+            frame.background_text_alpha = info.alpha;
             if let Some(asset) = &info.asset {
                 let sf = st.scale_factor;
                 let win_wf = win_w as f32;
@@ -1229,7 +1230,7 @@ impl App {
                 let off_y = spec.offset_y * sf;
                 let bg_scale = info.bg_scale.max(0.01);
                 let user_scale = spec.scale.clamp(0.05, 16.0) * sf;
-                let alpha = spec.opacity.clamp(0.0, 1.0);
+                let alpha = spec.opacity.clamp(0.0, 1.0) * info.alpha.clamp(0.0, 1.0);
                 let dim = spec.dim.clamp(0.0, 1.0);
                 let blur_px = spec.blur.max(0.0) * sf;
                 match asset {

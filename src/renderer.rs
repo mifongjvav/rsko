@@ -353,6 +353,7 @@ impl Frame {
         self.clear = [0.0; 4];
         self.background = None;
         self.background_text_scale = 1.0;
+        self.background_text_alpha = 1.0;
         self.scissor = [0; 4];
         self.ui_full.clear();
         self.ui_bg.clear();
@@ -384,9 +385,12 @@ pub struct Frame {
     pub clear: [f32; 4],
     /// Optional full-window background (image/video or GLSL shader).
     pub background: Option<BackgroundDraw>,
-    /// Scale applied to terminal foreground content during the background
-    /// entry animation (1.0 = normal; < 1 scales the terminal text up-to-size).
+    /// Scale applied to terminal foreground content during the entry
+    /// animation (1.0 = normal; < 1 scales the terminal text up-to-size).
     pub background_text_scale: f32,
+    /// Fade-in alpha for terminal foreground content / background during the
+    /// entry animation (1.0 = fully visible).
+    pub background_text_alpha: f32,
     /// Terminal grid clip rectangle: x, y, width, height.
     pub scissor: [u32; 4],
     /// Full-window elements (background gradient).
@@ -785,6 +789,7 @@ pub struct Renderer {
     glyph_pipeline: wgpu::RenderPipeline,
     cursor_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
+    fg_comp_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     preview_blit_pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
@@ -1115,6 +1120,10 @@ impl Renderer {
             label: Some("rsko image shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/image.wgsl").into()),
         });
+        let fg_comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsko fg composite shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/fg_comp.wgsl").into()),
+        });
         let shader_quad = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rsko custom shader quad"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/shader_quad.wgsl").into()),
@@ -1310,6 +1319,39 @@ impl Renderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &image_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(premul_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        let fg_comp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rsko fg composite pipeline"),
+            layout: Some(&glyph_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &fg_comp_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ImageVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &IMAGE_ATTRS,
+                }],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fg_comp_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -1816,6 +1858,7 @@ impl Renderer {
             glyph_pipeline,
             cursor_pipeline,
             image_pipeline,
+            fg_comp_pipeline,
             blit_pipeline,
             preview_blit_pipeline,
             fxaa_pipeline,
@@ -3505,7 +3548,7 @@ impl Renderer {
         } else {
             None
         };
-        let split_fg = frame.background_text_scale < 0.999;
+        let split_fg = frame.background_text_scale < 0.999 || frame.background_text_alpha < 0.999;
         if split_fg {
             self.ensure_fg_target();
             let s = frame.background_text_scale.clamp(0.1, 1.0);
@@ -3519,7 +3562,7 @@ impl Renderer {
                     rh,
                 ],
                 uv: [0.0, 0.0, 1.0, 1.0],
-                params: [1.0, 0.0, 0.0, 0.0],
+                params: [frame.background_text_alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
             }];
             self.buf_fg_comp.write(&self.device, &self.queue, &fg_verts);
         } else {
@@ -3678,7 +3721,7 @@ impl Renderer {
                     });
                     if self.buf_fg_comp.len > 0 {
                         if let Some(fg) = self.fg_target.as_ref() {
-                            rp.set_pipeline(&self.image_pipeline);
+                            rp.set_pipeline(&self.fg_comp_pipeline);
                             rp.set_bind_group(0, &self.screen_bind_group, &[]);
                             rp.set_bind_group(1, &fg.bind_group, &[]);
                             rp.set_vertex_buffer(

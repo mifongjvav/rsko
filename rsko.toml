@@ -44,8 +44,8 @@ decorations = true
 # kind: none | image | glsl | video
 # path 相对于本配置文件目录（支持 ~/）；glsl 可直接写 path 文件或下面的 source 内联源码。
 # 视频背景需要系统安装 ffmpeg / ffprobe（按窗口尺寸等比解码播放）。
-# 进入/切换标签页时的文字缩放动画参数（entry_zoom / entry_ms）默认已给出，未配置背景时也会生效；
-# 配置背景后背景同时做反向缩放。
+# 进入/切换标签页时的文字渐入与缓入缩放动画参数（entry_zoom / entry_ms）默认已给出，
+# 未配置背景时也会生效；配置背景后背景同时渐入并做反向缩放。
 kind = "none"
 # path = "~/Pictures/background.png"
 # source = """

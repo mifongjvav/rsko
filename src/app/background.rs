@@ -17,22 +17,48 @@ use crate::term::shaders::{compile_glsl_fragment, CompiledShader};
 
 const FIRST_UID: u64 = 1u64 << 50;
 
-/// Entry-animation scales for a background spec at `elapsed_ms` since the
-/// animation started: returns `(bg_scale, text_scale, active)`. Text scaling
-/// applies even when no background is configured (`kind = "none"`).
-fn entry_scales(spec: &BackgroundSpec, elapsed_ms: f32) -> (f32, f32, bool) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EntryTransform {
+    bg_scale: f32,
+    text_scale: f32,
+    alpha: f32,
+    active: bool,
+}
+
+impl EntryTransform {
+    const IDENTITY: Self = Self {
+        bg_scale: 1.0,
+        text_scale: 1.0,
+        alpha: 1.0,
+        active: false,
+    };
+}
+
+/// Entry-animation transform for a background spec at `elapsed_ms` since the
+/// animation started. Text scaling and the fade-in apply even when no
+/// background is configured (`kind = "none"`).
+fn entry_scales(spec: &BackgroundSpec, elapsed_ms: f32) -> EntryTransform {
     if spec.entry_ms == 0 || spec.entry_zoom <= 1.0001 {
-        return (1.0, 1.0, false);
+        return EntryTransform::IDENTITY;
     }
     let t = (elapsed_ms / spec.entry_ms as f32).clamp(0.0, 1.0);
     if t >= 1.0 {
-        return (1.0, 1.0, false);
+        return EntryTransform::IDENTITY;
     }
-    // Cubic ease-out: fast start, gentle settle.
-    let eased = 1.0 - (1.0 - t).powi(3);
+    // Cubic ease-in-out: gentle start (缓入), accelerate, then settle. The
+    // same curve drives the fade-in alpha.
+    let eased = if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    };
     let bg_scale = 1.0 + (spec.entry_zoom - 1.0) * (1.0 - eased);
-    let text_scale = 1.0 / bg_scale;
-    (bg_scale, text_scale, true)
+    EntryTransform {
+        bg_scale,
+        text_scale: 1.0 / bg_scale,
+        alpha: eased,
+        active: true,
+    }
 }
 
 pub enum BackgroundAsset {
@@ -49,6 +75,7 @@ pub struct BackgroundFrameInfo {
     pub asset: Option<BackgroundAsset>,
     pub bg_scale: f32,
     pub text_scale: f32,
+    pub alpha: f32,
 }
 
 pub struct BackgroundManager {
@@ -141,19 +168,19 @@ impl BackgroundManager {
         resolve_background_path(raw, &self.config_dir)
     }
 
-    /// Returns `(bg_scale, text_scale, active)` for a tab's entry animation.
+    /// Entry transform for a tab's animation.
     fn entry_transform(
         &self,
         cfg: &Config,
         now: Instant,
         tab_id: u64,
         spec: &BackgroundSpec,
-    ) -> (f32, f32, bool) {
+    ) -> EntryTransform {
         if !cfg.ui.animations || spec.entry_ms == 0 || spec.entry_zoom <= 1.0001 {
-            return (1.0, 1.0, false);
+            return EntryTransform::IDENTITY;
         }
         let Some(start) = self.entry_start.get(&tab_id).copied() else {
-            return (1.0, 1.0, false);
+            return EntryTransform::IDENTITY;
         };
         let elapsed_ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
         entry_scales(spec, elapsed_ms)
@@ -163,7 +190,7 @@ impl BackgroundManager {
         let spec = cfg.background.spec_for_tab(tab_pos);
         match spec.kind {
             // Text scaling still animates with no background configured.
-            BackgroundKind::None => self.entry_transform(cfg, now, tab_id, &spec).2,
+            BackgroundKind::None => self.entry_transform(cfg, now, tab_id, &spec).active,
             BackgroundKind::Glsl => true,
             BackgroundKind::Video => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -177,14 +204,14 @@ impl BackgroundManager {
                     }
                     // Still counting down the entry animation (e.g. while the
                     // first video frame is being decoded) keeps redraws alive.
-                    self.entry_transform(cfg, now, tab_id, &spec).2
+                    self.entry_transform(cfg, now, tab_id, &spec).active
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     false
                 }
             }
-            BackgroundKind::Image => self.entry_transform(cfg, now, tab_id, &spec).2,
+            BackgroundKind::Image => self.entry_transform(cfg, now, tab_id, &spec).active,
         }
     }
 
@@ -253,21 +280,21 @@ impl BackgroundManager {
         {
             self.entry_start.insert(tab_id, now);
         }
-        let (bg_scale, text_scale, entry_active) = if animate_entry {
+        let entry = if animate_entry {
             self.entry_transform(cfg, now, tab_id, &spec)
         } else {
-            (1.0, 1.0, false)
+            EntryTransform::IDENTITY
         };
-        let _ = entry_active;
-        // No background and no active text scale animation: skip the frame.
-        if asset.is_none() && text_scale >= 0.9999 {
+        // No background and no active entry animation: skip the frame.
+        if asset.is_none() && !entry.active {
             return None;
         }
         Some(BackgroundFrameInfo {
             spec,
             asset,
-            bg_scale,
-            text_scale,
+            bg_scale: entry.bg_scale,
+            text_scale: entry.text_scale,
+            alpha: entry.alpha,
         })
     }
 
@@ -692,15 +719,20 @@ mod tests {
         assert_eq!(spec.kind, BackgroundKind::None);
         spec.entry_zoom = 4.0;
         spec.entry_ms = 500;
-        let (bg, text, active) = entry_scales(&spec, 0.0);
-        assert!(active);
-        assert!((bg - 4.0).abs() < 1e-6);
-        assert!((text - 0.25).abs() < 1e-6);
-        let (bg_mid, text_mid, active_mid) = entry_scales(&spec, 250.0);
-        assert!(active_mid);
-        assert!(bg_mid > 1.0 && bg_mid < 4.0);
-        assert!((bg_mid * text_mid - 1.0).abs() < 1e-6);
-        assert_eq!(entry_scales(&spec, 500.0), (1.0, 1.0, false));
+        let start = entry_scales(&spec, 0.0);
+        assert!(start.active);
+        assert!((start.bg_scale - 4.0).abs() < 1e-6);
+        assert!((start.text_scale - 0.25).abs() < 1e-6);
+        assert!(start.alpha.abs() < 1e-6, "starts fully faded out");
+        let early = entry_scales(&spec, 100.0);
+        let mid = entry_scales(&spec, 250.0);
+        assert!(early.active && mid.active);
+        // Ease-in: slow start, then speeds up toward the middle.
+        assert!(early.alpha < 0.1);
+        assert!(mid.bg_scale > 1.0 && mid.bg_scale < 4.0);
+        assert!(mid.alpha > early.alpha && mid.alpha < 1.0);
+        assert!((mid.bg_scale * mid.text_scale - 1.0).abs() < 1e-6);
+        assert_eq!(entry_scales(&spec, 500.0), EntryTransform::IDENTITY);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
