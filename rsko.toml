@@ -44,8 +44,8 @@ decorations = true
 # kind: none | image | glsl | video
 # path 相对于本配置文件目录（支持 ~/）；glsl 可直接写 path 文件或下面的 source 内联源码。
 # 视频背景需要系统安装 ffmpeg / ffprobe（按窗口尺寸等比解码播放）。
-# 进入/切换标签页时的文字渐入与缓入缩放动画参数（entry_zoom / entry_ms）默认已给出，
-# 未配置背景时也会生效；配置背景后背景同时渐入并做反向缩放。
+# 进入/切换标签页时的文字渐入与弹簧缩放动画参数（entry_zoom / entry_ms）默认已给出，
+# 类似 Hyprland 的 popin 弹簧 + 独立渐入；未配置背景时也会生效，配置背景后背景反向缩放。
 kind = "none"
 # path = "~/Pictures/background.png"
 # source = """
@@ -68,8 +68,8 @@ dim = 0.0
 blur = 0.0
 # 进入（启动/切换标签页）时背景从 entry_zoom 倍缩放到 1.0，终端文字反向从小到大
 # entry_ms = 0 可关闭此动画
-entry_zoom = 1.12
-entry_ms = 450
+entry_zoom = 1.15
+entry_ms = 600
 # 视频是否循环播放
 loop = true
 # 为单个标签页指定背景（tab 为从 1 开始的标签页序号；未列出的标签页使用上面的默认值）

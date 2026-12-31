@@ -23,7 +23,7 @@
 
 ## 背景（`[background]`）
 
-背景默认关闭（`kind = "none"`，使用主题纯色或 `window.background_gradient`），但 `[background]` 的默认配置已包含进入缩放动画参数（`entry_zoom = 1.12`、`entry_ms = 450`）：即使未配置背景，启动或切换标签页时终端文字也会渐入并由小放大；配置背景后背景同时渐入并从大缩放到正常大小，缩放使用先缓后急再缓停的缓入缓出曲线。配置后在终端内容下方绘制图片、GLSL 或视频背景，支持每个标签页单独设置：
+背景默认关闭（`kind = "none"`，使用主题纯色或 `window.background_gradient`），但 `[background]` 的默认配置已包含进入缩放动画参数（`entry_zoom = 1.15`、`entry_ms = 600`）：即使未配置背景，启动或切换标签页时终端文字也会渐入并由小放大；配置背景后背景同时渐入并从大缩放到正常大小。动画参考 Hyprland：缩放使用 `windowsIn` 的 `easy` 弹簧（带轻微回弹），渐入使用独立的 `almostLinear` 贝塞尔曲线并在约 30% 时长内完成。配置后在终端内容下方绘制图片、GLSL 或视频背景，支持每个标签页单独设置：
 
 ```toml
 [background]
@@ -46,8 +46,8 @@ dim = 0.0
 # 模糊半径（逻辑像素，0 关闭）
 blur = 0.0
 # 进入/切换标签页时背景从 entry_zoom 倍缩放到 1.0，终端文字反向从 1/entry_zoom 放大到 1.0
-entry_zoom = 1.12
-entry_ms = 450
+entry_zoom = 1.15
+entry_ms = 600
 # 视频循环播放
 loop = true
 
@@ -62,7 +62,7 @@ loop = true
 
 - `image` 支持 PNG / JPEG / GIF（首帧）/ BMP，过长边会缩放到 4096 以内；`video` 通过 `ffmpeg`/`ffprobe` 解码循环播放（最长边限制为 1920），需要系统安装这两个命令。
 - `glsl` 与终端内自定义 shader 共用编译链（优先 `glslangValidator`，缺失时回退 naga）；背景 shader 的 `iResolution` 为窗口尺寸。浏览器版支持内联 GLSL 背景，图片/视频背景仅桌面版支持。
-- 进入缩放动画默认参数为 `entry_zoom = 1.12`、`entry_ms = 450`，需要 `ui.animations = true`、`entry_ms > 0` 且 `entry_zoom > 1.0`；设为 `entry_ms = 0` 或 `entry_zoom = 1.0` 可关闭。每个 `[[background.tabs]]` 是完整配置，未写字段取默认值。
+- 进入缩放动画默认参数为 `entry_zoom = 1.15`、`entry_ms = 600`，需要 `ui.animations = true`、`entry_ms > 0` 且 `entry_zoom > 1.0`（上限 4.0）；设为 `entry_ms = 0` 或 `entry_zoom = 1.0` 可关闭。每个 `[[background.tabs]]` 是完整配置，未写字段取默认值。
 
 ## 热重载
 

@@ -49,7 +49,7 @@ shaders/
 ## 背景与进入动画
 
 - 背景资源由 `app/background.rs` 管理：图片用 `image` 解码为 `ImageData`，GLSL 走 `term/shaders.rs` 编译并缓存，视频通过 `ffmpeg` 以原始 RGBA 帧经后台线程送入 `UserEvent::BackgroundFrame`。
-- `Renderer` 在场景 pass 之前绘制背景层（可带 cover/contain/stretch/center/tile 裁剪、偏移、缩放、压暗、模糊与透明度）；背景进入动画期间终端前景先渲染到透明 Rgba16Float 离屏纹理，再按反向缩放（背景大→小、文字小→大）合成到场景目标，动画结束后恢复单 pass 路径并释放离屏纹理。
+- `Renderer` 在场景 pass 之前绘制背景层（可带 cover/contain/stretch/center/tile 裁剪、偏移、缩放、压暗、模糊与透明度）；背景进入动画期间终端前景先渲染到透明 Rgba16Float 离屏纹理，再按反向缩放（背景大→小、文字小→大）与渐入合成到场景目标，动画结束后恢复单 pass 路径并释放离屏纹理。缩放曲线参考 Hyprland 的 `easy` 弹簧（轻微过冲回弹），渐入用独立的 `almostLinear` 贝塞尔曲线（约占总时长 30%）。
 
 ## 内存模型
 

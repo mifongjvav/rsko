@@ -23,7 +23,7 @@ The comments in [`rsko.toml`](../../rsko.toml) also describe each field.
 
 ## Background (`[background]`)
 
-Backgrounds are disabled by default (`kind = "none"`, using the themed solid color or `window.background_gradient`), but the default `[background]` settings already include the entry zoom animation parameters (`entry_zoom = 1.12`, `entry_ms = 450`): even with no background configured, terminal text fades in and grows up from small on startup or tab switch; with a background configured, the background also fades in and zooms down from large to normal, using an ease-in-out curve. When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides:
+Backgrounds are disabled by default (`kind = "none"`, using the themed solid color or `window.background_gradient`), but the default `[background]` settings already include the entry zoom animation parameters (`entry_zoom = 1.15`, `entry_ms = 600`): even with no background configured, terminal text fades in and grows up from small on startup or tab switch; with a background configured, the background also fades in and zooms down from large to normal. The animation mirrors Hyprland: scaling uses the `windowsIn` `easy` spring with a slight bounce, while the fade-in uses the independent `almostLinear` bezier and completes in about 30% of the duration. When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides:
 
 ```toml
 [background]
@@ -46,8 +46,8 @@ dim = 0.0
 # Blur radius in logical pixels (0 disables)
 blur = 0.0
 # On entry/tab switch the background zooms from entry_zoom down to 1.0 while terminal text grows from 1/entry_zoom to 1.0
-entry_zoom = 1.12
-entry_ms = 450
+entry_zoom = 1.15
+entry_ms = 600
 # Loop video playback
 loop = true
 
@@ -62,7 +62,7 @@ loop = true
 
 - `image` supports PNG / JPEG / GIF (first frame) / BMP and downscales images whose longest side exceeds 4096; `video` decodes and loops through `ffmpeg`/`ffprobe` (longest side capped at 1920) and requires those commands to be installed.
 - `glsl` shares the terminal custom-shader compilation pipeline (prefers `glslangValidator`, falls back to naga); `iResolution` is the window size. The browser build supports inline GLSL backgrounds; image/video backgrounds are desktop-only.
-- The entry zoom animation defaults to `entry_zoom = 1.12`, `entry_ms = 450` and requires `ui.animations = true`, `entry_ms > 0`, and `entry_zoom > 1.0`; disable it with `entry_ms = 0` or `entry_zoom = 1.0`. Each `[[background.tabs]]` entry is a complete config; omitted fields use defaults.
+- The entry zoom animation defaults to `entry_zoom = 1.15`, `entry_ms = 600` and requires `ui.animations = true`, `entry_ms > 0`, and `entry_zoom > 1.0` (max 4.0); disable it with `entry_ms = 0` or `entry_zoom = 1.0`. Each `[[background.tabs]]` entry is a complete config; omitted fields use defaults.
 
 ## Hot reload
 

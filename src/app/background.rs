@@ -17,6 +17,92 @@ use crate::term::shaders::{compile_glsl_fragment, CompiledShader};
 
 const FIRST_UID: u64 = 1u64 << 50;
 
+// Hyprland's default `windowsIn` uses the "easy" spring (popin) while
+// `fadeIn` uses the `almostLinear` bezier over a shorter, independent time.
+const SPRING_STIFFNESS: f32 = 238.1191;
+const SPRING_DAMPING: f32 = 24.21279333;
+const SPRING_MASS: f32 = 1.0;
+/// Time for the Hyprland "easy" spring to settle (both epsilons <= 0.001).
+const SPRING_REFERENCE_MS: f32 = 647.0;
+const FADE_FRACTION: f32 = 0.30;
+const FADE_BEZIER: (f32, f32, f32, f32) = (0.5, 0.5, 0.75, 1.0);
+
+/// Closed-form step response of Hyprland's under-damped "easy" spring
+/// (initial value 0, velocity 0, target 1), matching hyprutils `advanceSpring`.
+fn spring_progress(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let mass = SPRING_MASS.max(0.0001);
+    let stiffness = SPRING_STIFFNESS.max(0.0001);
+    let damping = SPRING_DAMPING.max(0.0);
+    let omega0 = (stiffness / mass).sqrt();
+    let gamma = damping / (2.0 * mass);
+    let displacement = -1.0f32;
+    let velocity = 0.0f32;
+    let (value, vel) = if gamma < omega0 {
+        let omegad = (omega0 * omega0 - gamma * gamma).sqrt();
+        let e = (-gamma * t).exp();
+        let sin = (omegad * t).sin();
+        let cos = (omegad * t).cos();
+        let value =
+            1.0 + e * (displacement * cos + ((velocity + gamma * displacement) / omegad) * sin);
+        let vel = e
+            * (velocity * cos
+                - ((gamma * velocity + omega0 * omega0 * displacement) / omegad) * sin);
+        (value, vel)
+    } else {
+        // Overdamped / critical fallback (the configured spring is underdamped).
+        let diff = (gamma * gamma - omega0 * omega0).max(0.0).sqrt();
+        let r1 = -gamma + diff;
+        let r2 = -gamma - diff;
+        let a = if (r1 - r2).abs() < 1e-6 {
+            displacement
+        } else {
+            (velocity - r2 * displacement) / (r1 - r2)
+        };
+        let b = displacement - a;
+        let e1 = (r1 * t).exp();
+        let e2 = (r2 * t).exp();
+        (1.0 + a * e1 + b * e2, a * r1 * e1 + b * r2 * e2)
+    };
+    if (1.0 - value).abs() <= 0.001 && vel.abs() <= 0.001 {
+        1.0
+    } else {
+        value
+    }
+}
+
+/// Evaluate a CSS-style cubic bezier curve's y for `x` in [0, 1].
+fn cubic_bezier_y(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut t = x;
+    for _ in 0..20 {
+        let mt = 1.0 - t;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let xt = 3.0 * mt * mt * t * x1 + 3.0 * mt * t2 * x2 + t3;
+        if xt < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        t = 0.5 * (lo + hi);
+    }
+    let mt = 1.0 - t;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    3.0 * mt * mt * t * y1 + 3.0 * mt * t2 * y2 + t3
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EntryTransform {
     bg_scale: f32,
@@ -35,28 +121,31 @@ impl EntryTransform {
 }
 
 /// Entry-animation transform for a background spec at `elapsed_ms` since the
-/// animation started. Text scaling and the fade-in apply even when no
-/// background is configured (`kind = "none"`).
+/// animation started. Scale uses Hyprland's spring popin and alpha uses its
+/// faster `almostLinear` fade-in. Both apply even with no configured
+/// background (`kind = "none"`).
 fn entry_scales(spec: &BackgroundSpec, elapsed_ms: f32) -> EntryTransform {
     if spec.entry_ms == 0 || spec.entry_zoom <= 1.0001 {
         return EntryTransform::IDENTITY;
     }
-    let t = (elapsed_ms / spec.entry_ms as f32).clamp(0.0, 1.0);
-    if t >= 1.0 {
+    let duration = spec.entry_ms as f32;
+    if elapsed_ms >= duration {
         return EntryTransform::IDENTITY;
     }
-    // Cubic ease-in-out: gentle start (缓入), accelerate, then settle. The
-    // same curve drives the fade-in alpha.
-    let eased = if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    };
-    let bg_scale = 1.0 + (spec.entry_zoom - 1.0) * (1.0 - eased);
+    // Normalize the configured entry_ms to the natural settle time of the
+    // Hyprland "easy" spring so entry_ms still controls total duration.
+    let spring_t = (elapsed_ms / duration) * SPRING_REFERENCE_MS / 1000.0;
+    let progress = spring_progress(spring_t);
+    // Interpolate in log-scale/space: the spring's small overshoot stays a
+    // small relative bounce even for large entry_zoom values.
+    let bg_scale = spec.entry_zoom.powf(1.0 - progress);
+    let fade_ms = (duration * FADE_FRACTION).max(1.0);
+    let (x1, y1, x2, y2) = FADE_BEZIER;
+    let alpha = cubic_bezier_y((elapsed_ms / fade_ms).clamp(0.0, 1.0), x1, y1, x2, y2);
     EntryTransform {
         bg_scale,
         text_scale: 1.0 / bg_scale,
-        alpha: eased,
+        alpha,
         active: true,
     }
 }
@@ -718,21 +807,25 @@ mod tests {
         let mut spec = BackgroundSpec::default();
         assert_eq!(spec.kind, BackgroundKind::None);
         spec.entry_zoom = 4.0;
-        spec.entry_ms = 500;
+        spec.entry_ms = 600;
         let start = entry_scales(&spec, 0.0);
         assert!(start.active);
         assert!((start.bg_scale - 4.0).abs() < 1e-6);
         assert!((start.text_scale - 0.25).abs() < 1e-6);
         assert!(start.alpha.abs() < 1e-6, "starts fully faded out");
-        let early = entry_scales(&spec, 100.0);
-        let mid = entry_scales(&spec, 250.0);
-        assert!(early.active && mid.active);
-        // Ease-in: slow start, then speeds up toward the middle.
-        assert!(early.alpha < 0.1);
-        assert!(mid.bg_scale > 1.0 && mid.bg_scale < 4.0);
-        assert!(mid.alpha > early.alpha && mid.alpha < 1.0);
-        assert!((mid.bg_scale * mid.text_scale - 1.0).abs() < 1e-6);
-        assert_eq!(entry_scales(&spec, 500.0), EntryTransform::IDENTITY);
+        // Hyprland-style spring starts quickly (unlike a cubic ease-in).
+        let early = entry_scales(&spec, 50.0);
+        assert!(early.active);
+        assert!(early.bg_scale < 3.3 && early.text_scale > 0.3);
+        assert!(early.alpha > 0.1 && early.alpha < 0.5);
+        assert!((early.bg_scale * early.text_scale - 1.0).abs() < 1e-6);
+        // Independent almostLinear fade finishes well before the spring.
+        let fade_done = entry_scales(&spec, 300.0);
+        assert!(fade_done.alpha > 0.999);
+        // Spring overshoots slightly past 1.0, producing a small bounce.
+        let bounce = entry_scales(&spec, 280.0);
+        assert!(bounce.bg_scale < 1.0 && bounce.text_scale > 1.0);
+        assert_eq!(entry_scales(&spec, 600.0), EntryTransform::IDENTITY);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

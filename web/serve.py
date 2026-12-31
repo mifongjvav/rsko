@@ -31,7 +31,7 @@ from urllib.parse import unquote, urlparse
 
 WEB_DIR = Path(__file__).resolve().parent
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-RSKO_VERSION = "0.3.4"
+RSKO_VERSION = "0.3.5"
 
 def local_config_path():
     xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")

@@ -161,8 +161,8 @@ impl Default for BackgroundSpec {
             opacity: 1.0,
             dim: 0.0,
             blur: 0.0,
-            entry_zoom: 1.12,
-            entry_ms: 450,
+            entry_zoom: 1.15,
+            entry_ms: 600,
             loop_video: true,
         }
     }
