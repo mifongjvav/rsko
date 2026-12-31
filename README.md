@@ -7,7 +7,7 @@
 中文 | [English](README.en.md)
 
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.1-informational.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.3.2-informational.svg)](Cargo.toml)
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20WebGPU-lightgrey.svg)
 [![Build](https://img.shields.io/github/actions/workflow/status/mifongjvav/rsko/build.yml?branch=main&label=build)](https://github.com/mifongjvav/rsko/actions/workflows/build.yml)
@@ -20,7 +20,7 @@ rsko 是一个用 Rust + wgpu 编写的 GPU 终端模拟器，主要面向 Linux
 - **终端**：常用 VT/ANSI、真彩色、备用屏、括号粘贴、同步输出 2026、Kitty 键盘协议、鼠标上报、宽字符/组合字符、DECSCUSR；OSC 52/8/7/133；Linux/Wayland、Windows、浏览器剪贴板。
 - **查找与链接**：`Ctrl+Shift+F` 增量查找（正则、大小写、整词、OSC 133 命令块范围）；URL 与本地路径悬停波浪线，`Ctrl+单击` 或 `Ctrl+Shift+U` 打开，`Ctrl+Shift+P` 复制路径，`Ctrl+Shift+X` 复制命令输出。
 - **标签页与概览**：`Ctrl+Shift+O` 打开概览，默认堆叠卡片样式，按 `S` 切换 3D 立方体样式；实时标签预览；Unix 下可把标签页拖为独立窗口或移动到其他 rsko 窗口。
-- **背景**：默认启用内置暗色 GLSL 背景与进入缩放动画（进入或切换标签页时背景从大缩放到正常大小，终端文字同时由小放大）；也可为每个标签页配置图片、GLSL 或视频背景（视频需 `ffmpeg`/`ffprobe`），支持 `cover` / `contain` / `stretch` / `center` / `tile` 裁剪、位置、偏移、缩放、透明度、压暗与模糊；`kind = "none"` 可关闭。
+- **背景**：默认关闭（`kind = "none"`），可为每个标签页配置图片、GLSL 或视频背景（视频需 `ffmpeg`/`ffprobe`）；支持 `cover` / `contain` / `stretch` / `center` / `tile` 裁剪、位置、偏移、缩放、透明度、压暗与模糊；进入或切换标签页时背景从大缩放到正常大小，终端文字同时由小放大。
 - **动效**：Neovide 风格光标弹簧、拖尾与粒子；平滑滚动；新文本淡入；ANSI 闪烁淡入淡出；固定节奏帧提交。
 - **终端内 GLSL shader**：`rsko-cli shader` 在终端网格中实时渲染 fragment shader，内置 `iTime`、`iResolution` 等 uniform；协议与示例见 [docs/custom-shaders.md](docs/custom-shaders.md)。
 - **原生扩展**：ABI v2 动态库扩展，可热改配置、拦截输入输出、操作标签页并绘制覆盖层；格式与 API 见 [docs/extensions.md](docs/extensions.md)。
@@ -86,7 +86,7 @@ cargo test --locked -p extension-wayland-wm
 ./target/release/rsko-cli ansi-test
 ```
 
-当前包含 129 项单元测试（根包 124 + `rsko-cli` 5）与插件测试 10 项。架构与实现细节见 [docs/architecture.md](docs/architecture.md) 与 [AGENTS.md](AGENTS.md)。
+当前包含 128 项单元测试（根包 123 + `rsko-cli` 5）与插件测试 10 项。架构与实现细节见 [docs/architecture.md](docs/architecture.md) 与 [AGENTS.md](AGENTS.md)。
 
 ## 已知限制
 

@@ -23,15 +23,14 @@
 
 ## 背景（`[background]`）
 
-默认启用内置暗色 GLSL 背景（`kind = "glsl"` 且 `path` / `source` 均留空）以及进入缩放动画。配置后在终端内容下方绘制图片、GLSL 或视频背景，支持每个标签页单独设置；设为 `kind = "none"` 可关闭背景，回到主题纯色或 `window.background_gradient`：
+背景默认关闭（`kind = "none"`，使用主题纯色或 `window.background_gradient`），但 `[background]` 的默认配置已包含进入缩放动画参数（`entry_zoom = 1.12`、`entry_ms = 450`）；配置背景后启动或切换标签页时自动生效。配置后在终端内容下方绘制图片、GLSL 或视频背景，支持每个标签页单独设置：
 
 ```toml
 [background]
 # kind: none | image | glsl | video
-kind = "glsl"
-# glsl 留空 path 与 source 时使用内置默认背景；image/video 必须填写 path
+kind = "image"
 # 图片/视频/GLSL 文件路径；相对本配置文件目录，支持 ~/ 开头
-# path = "~/Pictures/background.png"
+path = "~/Pictures/background.png"
 # kind = "glsl" 时也可以用 source = """...""" 直接写 GLSL（支持 Shadertoy mainImage 或完整 GLSL 450）
 # fit: cover 裁剪填满 | contain 完整显示 | stretch 拉伸 | center 原始大小 | tile 平铺
 fit = "cover"
@@ -62,8 +61,8 @@ loop = true
 ```
 
 - `image` 支持 PNG / JPEG / GIF（首帧）/ BMP，过长边会缩放到 4096 以内；`video` 通过 `ffmpeg`/`ffprobe` 解码循环播放（最长边限制为 1920），需要系统安装这两个命令。
-- `glsl` 与终端内自定义 shader 共用编译链（优先 `glslangValidator`，缺失时回退 naga）；背景 shader 的 `iResolution` 为窗口尺寸。内置默认背景是静态暗色渐变，不依赖 `iTime`，无动画时不会持续重绘；自定义 GLSL 可使用 `iTime`。浏览器版支持内联 GLSL 背景，图片/视频背景仅桌面版支持。
-- 进入缩放动画默认开启（`entry_zoom = 1.12`、`entry_ms = 450`），需要 `ui.animations = true`、`entry_ms > 0` 且 `entry_zoom > 1.0`；设为 `kind = "none"`、`entry_ms = 0` 或 `entry_zoom = 1.0` 可关闭。每个 `[[background.tabs]]` 是完整配置，未写字段取默认值。
+- `glsl` 与终端内自定义 shader 共用编译链（优先 `glslangValidator`，缺失时回退 naga）；背景 shader 的 `iResolution` 为窗口尺寸。浏览器版支持内联 GLSL 背景，图片/视频背景仅桌面版支持。
+- 进入缩放动画默认参数为 `entry_zoom = 1.12`、`entry_ms = 450`，需要 `ui.animations = true`、`entry_ms > 0` 且 `entry_zoom > 1.0`；设为 `entry_ms = 0` 或 `entry_zoom = 1.0` 可关闭。每个 `[[background.tabs]]` 是完整配置，未写字段取默认值。
 
 ## 热重载
 

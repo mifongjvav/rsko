@@ -23,15 +23,14 @@ The comments in [`rsko.toml`](../../rsko.toml) also describe each field.
 
 ## Background (`[background]`)
 
-By default a built-in dark GLSL background (`kind = "glsl"` with empty `path` / `source`) and the entry zoom animation are enabled. When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides; set `kind = "none"` to disable the background and return to the themed solid color or `window.background_gradient`:
+Backgrounds are disabled by default (`kind = "none"`, using the themed solid color or `window.background_gradient`), but the default `[background]` settings already include the entry zoom animation parameters (`entry_zoom = 1.12`, `entry_ms = 450`); they take effect once a background is configured. When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides:
 
 ```toml
 [background]
 # kind: none | image | glsl | video
-kind = "glsl"
-# For glsl, leaving path and source empty uses the built-in default background;
-# image/video require path. Paths are relative to this config file and support ~/
-# path = "~/Pictures/background.png"
+kind = "image"
+# Path to an image/video/GLSL file; relative to this config file, supports ~/
+path = "~/Pictures/background.png"
 # For kind = "glsl", source = """...""" can inline GLSL instead (Shadertoy mainImage or full GLSL 450)
 # fit: cover crops to fill | contain shows all | stretch | center natural size | tile
 fit = "cover"
@@ -62,8 +61,8 @@ loop = true
 ```
 
 - `image` supports PNG / JPEG / GIF (first frame) / BMP and downscales images whose longest side exceeds 4096; `video` decodes and loops through `ffmpeg`/`ffprobe` (longest side capped at 1920) and requires those commands to be installed.
-- `glsl` shares the terminal custom-shader compilation pipeline (prefers `glslangValidator`, falls back to naga); `iResolution` is the window size. The built-in default background is a static dark gradient that does not depend on `iTime`, so it stops redrawing when idle; custom GLSL can animate through `iTime`. The browser build supports inline GLSL backgrounds; image/video backgrounds are desktop-only.
-- The entry zoom animation is enabled by default (`entry_zoom = 1.12`, `entry_ms = 450`) and requires `ui.animations = true`, `entry_ms > 0`, and `entry_zoom > 1.0`; disable it with `kind = "none"`, `entry_ms = 0`, or `entry_zoom = 1.0`. Each `[[background.tabs]]` entry is a complete config; omitted fields use defaults.
+- `glsl` shares the terminal custom-shader compilation pipeline (prefers `glslangValidator`, falls back to naga); `iResolution` is the window size. The browser build supports inline GLSL backgrounds; image/video backgrounds are desktop-only.
+- The entry zoom animation defaults to `entry_zoom = 1.12`, `entry_ms = 450` and requires `ui.animations = true`, `entry_ms > 0`, and `entry_zoom > 1.0`; disable it with `entry_ms = 0` or `entry_zoom = 1.0`. Each `[[background.tabs]]` entry is a complete config; omitted fields use defaults.
 
 ## Hot reload
 

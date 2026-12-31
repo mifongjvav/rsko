@@ -146,14 +146,10 @@ pub struct BackgroundSpec {
     pub loop_video: bool,
 }
 
-/// Built-in default background shader used when `kind = "glsl"` and both
-/// `path` and `source` are empty.
-pub const BUILTIN_BACKGROUND_SHADER: &str = include_str!("../shaders/background.glsl");
-
 impl Default for BackgroundSpec {
     fn default() -> Self {
         Self {
-            kind: BackgroundKind::Glsl,
+            kind: BackgroundKind::None,
             path: String::new(),
             source: String::new(),
             fit: BackgroundFit::Cover,
@@ -647,8 +643,11 @@ fn validate_background_spec(spec: &BackgroundSpec, label: &str) -> Result<()> {
                 bail!("{label}.path is required when kind = \"{kind}\"");
             }
         }
-        // Empty path and source for `glsl` selects the built-in background.
-        BackgroundKind::Glsl => {}
+        BackgroundKind::Glsl => {
+            if spec.path.trim().is_empty() && spec.source.trim().is_empty() {
+                bail!("{label}.path or {label}.source is required when kind = \"glsl\"");
+            }
+        }
     }
     if !(0.0..=1.0).contains(&spec.opacity) {
         bail!("{label}.opacity must be between 0.0 and 1.0");
@@ -943,13 +942,12 @@ mod tests {
                 .background
                 .base
                 .kind
-                == BackgroundKind::Glsl
+                == BackgroundKind::None
         );
         assert!(Config::parse_text("[background]\nkind = \"image\"\n")
             .unwrap_err()
             .to_string()
             .contains("path"));
-        assert!(Config::parse_text("[background]\nkind = \"glsl\"\n").is_ok());
         assert!(Config::parse_text("[background]\nopacity = 2.0\n").is_err());
         assert!(Config::parse_text("[background]\nfit = \"bogus\"\n").is_err());
         assert!(Config::parse_text("[[background.tabs]]\ntab = 1\nkind = \"glsl\"\nsource = \"x\"\n[[background.tabs]]\ntab = 1\nkind = \"glsl\"\nsource = \"y\"\n").is_err());
