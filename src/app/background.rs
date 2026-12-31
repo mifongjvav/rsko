@@ -17,6 +17,24 @@ use crate::term::shaders::{compile_glsl_fragment, CompiledShader};
 
 const FIRST_UID: u64 = 1u64 << 50;
 
+/// Entry-animation scales for a background spec at `elapsed_ms` since the
+/// animation started: returns `(bg_scale, text_scale, active)`. Text scaling
+/// applies even when no background is configured (`kind = "none"`).
+fn entry_scales(spec: &BackgroundSpec, elapsed_ms: f32) -> (f32, f32, bool) {
+    if spec.entry_ms == 0 || spec.entry_zoom <= 1.0001 {
+        return (1.0, 1.0, false);
+    }
+    let t = (elapsed_ms / spec.entry_ms as f32).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return (1.0, 1.0, false);
+    }
+    // Cubic ease-out: fast start, gentle settle.
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let bg_scale = 1.0 + (spec.entry_zoom - 1.0) * (1.0 - eased);
+    let text_scale = 1.0 / bg_scale;
+    (bg_scale, text_scale, true)
+}
+
 pub enum BackgroundAsset {
     Image(Arc<ImageData>),
     Shader {
@@ -28,7 +46,7 @@ pub enum BackgroundAsset {
 
 pub struct BackgroundFrameInfo {
     pub spec: BackgroundSpec,
-    pub asset: BackgroundAsset,
+    pub asset: Option<BackgroundAsset>,
     pub bg_scale: f32,
     pub text_scale: f32,
 }
@@ -131,32 +149,21 @@ impl BackgroundManager {
         tab_id: u64,
         spec: &BackgroundSpec,
     ) -> (f32, f32, bool) {
-        if !cfg.ui.animations
-            || spec.entry_ms == 0
-            || spec.entry_zoom <= 1.0001
-            || spec.kind == BackgroundKind::None
-        {
+        if !cfg.ui.animations || spec.entry_ms == 0 || spec.entry_zoom <= 1.0001 {
             return (1.0, 1.0, false);
         }
         let Some(start) = self.entry_start.get(&tab_id).copied() else {
             return (1.0, 1.0, false);
         };
         let elapsed_ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
-        let t = (elapsed_ms / spec.entry_ms as f32).clamp(0.0, 1.0);
-        if t >= 1.0 {
-            return (1.0, 1.0, false);
-        }
-        // Cubic ease-out: fast start, gentle settle.
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let bg_scale = 1.0 + (spec.entry_zoom - 1.0) * (1.0 - eased);
-        let text_scale = 1.0 / bg_scale;
-        (bg_scale, text_scale, true)
+        entry_scales(spec, elapsed_ms)
     }
 
     pub fn is_animating(&self, cfg: &Config, now: Instant, tab_id: u64, tab_pos: usize) -> bool {
         let spec = cfg.background.spec_for_tab(tab_pos);
         match spec.kind {
-            BackgroundKind::None => false,
+            // Text scaling still animates with no background configured.
+            BackgroundKind::None => self.entry_transform(cfg, now, tab_id, &spec).2,
             BackgroundKind::Glsl => true,
             BackgroundKind::Video => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -194,20 +201,18 @@ impl BackgroundManager {
         active: bool,
     ) -> Option<BackgroundFrameInfo> {
         let spec = cfg.background.spec_for_tab(tab_pos);
-        if spec.kind == BackgroundKind::None {
-            if active {
-                self.stop_video_if_any();
-            }
-            return None;
-        }
-
         let asset = match spec.kind {
-            BackgroundKind::None => return None,
+            BackgroundKind::None => {
+                if active {
+                    self.stop_video_if_any();
+                }
+                None
+            }
             BackgroundKind::Image => {
                 if active {
                     self.stop_video_if_any();
                 }
-                BackgroundAsset::Image(self.load_image_asset(&spec)?)
+                Some(BackgroundAsset::Image(self.load_image_asset(&spec)?))
             }
             BackgroundKind::Glsl => {
                 if active {
@@ -217,11 +222,11 @@ impl BackgroundManager {
                 let time = now
                     .saturating_duration_since(self.shader_started)
                     .as_secs_f32();
-                BackgroundAsset::Shader {
+                Some(BackgroundAsset::Shader {
                     uid,
                     compiled,
                     time,
-                }
+                })
             }
             BackgroundKind::Video => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -230,7 +235,7 @@ impl BackgroundManager {
                         self.ensure_video(tab_id, &spec)?;
                     }
                     let frame = self.video_frames.get(&tab_id).cloned()?;
-                    BackgroundAsset::Image(frame)
+                    Some(BackgroundAsset::Image(frame))
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -240,7 +245,12 @@ impl BackgroundManager {
             }
         };
 
-        if animate_entry && active && !self.entry_start.contains_key(&tab_id) {
+        if animate_entry
+            && active
+            && spec.entry_ms > 0
+            && spec.entry_zoom > 1.0001
+            && !self.entry_start.contains_key(&tab_id)
+        {
             self.entry_start.insert(tab_id, now);
         }
         let (bg_scale, text_scale, entry_active) = if animate_entry {
@@ -249,6 +259,10 @@ impl BackgroundManager {
             (1.0, 1.0, false)
         };
         let _ = entry_active;
+        // No background and no active text scale animation: skip the frame.
+        if asset.is_none() && text_scale >= 0.9999 {
+            return None;
+        }
         Some(BackgroundFrameInfo {
             spec,
             asset,
@@ -670,6 +684,23 @@ mod tests {
                 PathBuf::from(home).join("bg.png")
             );
         }
+    }
+
+    #[test]
+    fn entry_scales_work_without_background() {
+        let mut spec = BackgroundSpec::default();
+        assert_eq!(spec.kind, BackgroundKind::None);
+        spec.entry_zoom = 4.0;
+        spec.entry_ms = 500;
+        let (bg, text, active) = entry_scales(&spec, 0.0);
+        assert!(active);
+        assert!((bg - 4.0).abs() < 1e-6);
+        assert!((text - 0.25).abs() < 1e-6);
+        let (bg_mid, text_mid, active_mid) = entry_scales(&spec, 250.0);
+        assert!(active_mid);
+        assert!(bg_mid > 1.0 && bg_mid < 4.0);
+        assert!((bg_mid * text_mid - 1.0).abs() < 1e-6);
+        assert_eq!(entry_scales(&spec, 500.0), (1.0, 1.0, false));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

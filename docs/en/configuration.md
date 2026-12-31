@@ -23,7 +23,7 @@ The comments in [`rsko.toml`](../../rsko.toml) also describe each field.
 
 ## Background (`[background]`)
 
-Backgrounds are disabled by default (`kind = "none"`, using the themed solid color or `window.background_gradient`), but the default `[background]` settings already include the entry zoom animation parameters (`entry_zoom = 1.12`, `entry_ms = 450`); they take effect once a background is configured. When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides:
+Backgrounds are disabled by default (`kind = "none"`, using the themed solid color or `window.background_gradient`), but the default `[background]` settings already include the entry zoom animation parameters (`entry_zoom = 1.12`, `entry_ms = 450`): even with no background configured, terminal text grows up from small on startup or tab switch; with a background configured, the background also zooms down from large to normal. When configured, an image, GLSL shader, or video is drawn behind terminal content, with optional per-tab overrides:
 
 ```toml
 [background]

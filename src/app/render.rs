@@ -1218,124 +1218,126 @@ impl App {
         // ---- Configurable background (image / video / GLSL) -------------
         if let Some(info) = bg_info {
             frame.background_text_scale = info.text_scale;
-            let sf = st.scale_factor;
-            let win_wf = win_w as f32;
-            let win_hf = win_h as f32;
-            let spec = &info.spec;
-            let pos_x = spec.position_x.clamp(0.0, 1.0);
-            let pos_y = spec.position_y.clamp(0.0, 1.0);
-            let off_x = spec.offset_x * sf;
-            let off_y = spec.offset_y * sf;
-            let bg_scale = info.bg_scale.max(0.01);
-            let user_scale = spec.scale.clamp(0.05, 16.0) * sf;
-            let alpha = spec.opacity.clamp(0.0, 1.0);
-            let dim = spec.dim.clamp(0.0, 1.0);
-            let blur_px = spec.blur.max(0.0) * sf;
-            match &info.asset {
-                super::background::BackgroundAsset::Image(img) => {
-                    let iw = img.width.max(1) as f32;
-                    let ih = img.height.max(1) as f32;
-                    let (rect, uv, tile, blur_src) = match spec.fit {
-                        BackgroundFit::Cover | BackgroundFit::Contain => {
-                            let fit_scale = if spec.fit == BackgroundFit::Cover {
-                                (win_wf / iw).max(win_hf / ih)
+            if let Some(asset) = &info.asset {
+                let sf = st.scale_factor;
+                let win_wf = win_w as f32;
+                let win_hf = win_h as f32;
+                let spec = &info.spec;
+                let pos_x = spec.position_x.clamp(0.0, 1.0);
+                let pos_y = spec.position_y.clamp(0.0, 1.0);
+                let off_x = spec.offset_x * sf;
+                let off_y = spec.offset_y * sf;
+                let bg_scale = info.bg_scale.max(0.01);
+                let user_scale = spec.scale.clamp(0.05, 16.0) * sf;
+                let alpha = spec.opacity.clamp(0.0, 1.0);
+                let dim = spec.dim.clamp(0.0, 1.0);
+                let blur_px = spec.blur.max(0.0) * sf;
+                match asset {
+                    super::background::BackgroundAsset::Image(img) => {
+                        let iw = img.width.max(1) as f32;
+                        let ih = img.height.max(1) as f32;
+                        let (rect, uv, tile, blur_src) = match spec.fit {
+                            BackgroundFit::Cover | BackgroundFit::Contain => {
+                                let fit_scale = if spec.fit == BackgroundFit::Cover {
+                                    (win_wf / iw).max(win_hf / ih)
+                                } else {
+                                    (win_wf / iw).min(win_hf / ih)
+                                };
+                                let zoom = (fit_scale * spec.scale * bg_scale).max(0.0001);
+                                let dw = iw * zoom;
+                                let dh = ih * zoom;
+                                let x = (win_wf - dw) * pos_x + off_x;
+                                let y = (win_hf - dh) * pos_y + off_y;
+                                (
+                                    [x, y, dw, dh],
+                                    [0.0, 0.0, 1.0, 1.0],
+                                    false,
+                                    if blur_px > 0.0 { blur_px / zoom } else { 0.0 },
+                                )
+                            }
+                            BackgroundFit::Stretch => {
+                                let dw = win_wf * spec.scale * bg_scale;
+                                let dh = win_hf * spec.scale * bg_scale;
+                                let x = (win_wf - dw) * pos_x + off_x;
+                                let y = (win_hf - dh) * pos_y + off_y;
+                                let zoom = (dw / iw).max(0.0001);
+                                (
+                                    [x, y, dw, dh],
+                                    [0.0, 0.0, 1.0, 1.0],
+                                    false,
+                                    if blur_px > 0.0 { blur_px / zoom } else { 0.0 },
+                                )
+                            }
+                            BackgroundFit::Center => {
+                                let unit = (user_scale * bg_scale).max(0.0001);
+                                let dw = iw * unit;
+                                let dh = ih * unit;
+                                let x = (win_wf - dw) * pos_x + off_x;
+                                let y = (win_hf - dh) * pos_y + off_y;
+                                (
+                                    [x, y, dw, dh],
+                                    [0.0, 0.0, 1.0, 1.0],
+                                    false,
+                                    if blur_px > 0.0 { blur_px / unit } else { 0.0 },
+                                )
+                            }
+                            BackgroundFit::Tile => {
+                                let unit = (user_scale * bg_scale).max(0.0001);
+                                let pw = (iw * unit).max(1.0);
+                                let ph = (ih * unit).max(1.0);
+                                let u0 = off_x / pw;
+                                let v0 = off_y / ph;
+                                (
+                                    [0.0, 0.0, win_wf, win_hf],
+                                    [u0, v0, u0 + win_wf / pw, v0 + win_hf / ph],
+                                    true,
+                                    if blur_px > 0.0 { blur_px / unit } else { 0.0 },
+                                )
+                            }
+                        };
+                        frame.background = Some(BackgroundDraw {
+                            image: Some(img.clone()),
+                            shader: None,
+                            rect,
+                            uv,
+                            alpha,
+                            tile,
+                            dim,
+                            blur: blur_src.clamp(0.0, 64.0),
+                        });
+                    }
+                    super::background::BackgroundAsset::Shader {
+                        uid,
+                        compiled,
+                        time,
+                    } => {
+                        let zoom = (spec.scale * bg_scale).max(0.0001);
+                        let dw = win_wf * zoom;
+                        let dh = win_hf * zoom;
+                        let x = (win_wf - dw) * pos_x + off_x;
+                        let y = (win_hf - dh) * pos_y + off_y;
+                        let full_rect = [0.0, 0.0, win_wf, win_hf];
+                        frame.background = Some(BackgroundDraw {
+                            image: None,
+                            shader: Some(ShaderDraw {
+                                uid: *uid,
+                                compiled: compiled.clone(),
+                                rect: full_rect,
+                                time: *time,
+                                frame: (*time * 60.0).floor(),
+                            }),
+                            rect: [x, y, dw, dh],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            alpha,
+                            tile: false,
+                            dim,
+                            blur: if blur_px > 0.0 {
+                                (blur_px / zoom).clamp(0.0, 64.0)
                             } else {
-                                (win_wf / iw).min(win_hf / ih)
-                            };
-                            let zoom = (fit_scale * spec.scale * bg_scale).max(0.0001);
-                            let dw = iw * zoom;
-                            let dh = ih * zoom;
-                            let x = (win_wf - dw) * pos_x + off_x;
-                            let y = (win_hf - dh) * pos_y + off_y;
-                            (
-                                [x, y, dw, dh],
-                                [0.0, 0.0, 1.0, 1.0],
-                                false,
-                                if blur_px > 0.0 { blur_px / zoom } else { 0.0 },
-                            )
-                        }
-                        BackgroundFit::Stretch => {
-                            let dw = win_wf * spec.scale * bg_scale;
-                            let dh = win_hf * spec.scale * bg_scale;
-                            let x = (win_wf - dw) * pos_x + off_x;
-                            let y = (win_hf - dh) * pos_y + off_y;
-                            let zoom = (dw / iw).max(0.0001);
-                            (
-                                [x, y, dw, dh],
-                                [0.0, 0.0, 1.0, 1.0],
-                                false,
-                                if blur_px > 0.0 { blur_px / zoom } else { 0.0 },
-                            )
-                        }
-                        BackgroundFit::Center => {
-                            let unit = (user_scale * bg_scale).max(0.0001);
-                            let dw = iw * unit;
-                            let dh = ih * unit;
-                            let x = (win_wf - dw) * pos_x + off_x;
-                            let y = (win_hf - dh) * pos_y + off_y;
-                            (
-                                [x, y, dw, dh],
-                                [0.0, 0.0, 1.0, 1.0],
-                                false,
-                                if blur_px > 0.0 { blur_px / unit } else { 0.0 },
-                            )
-                        }
-                        BackgroundFit::Tile => {
-                            let unit = (user_scale * bg_scale).max(0.0001);
-                            let pw = (iw * unit).max(1.0);
-                            let ph = (ih * unit).max(1.0);
-                            let u0 = off_x / pw;
-                            let v0 = off_y / ph;
-                            (
-                                [0.0, 0.0, win_wf, win_hf],
-                                [u0, v0, u0 + win_wf / pw, v0 + win_hf / ph],
-                                true,
-                                if blur_px > 0.0 { blur_px / unit } else { 0.0 },
-                            )
-                        }
-                    };
-                    frame.background = Some(BackgroundDraw {
-                        image: Some(img.clone()),
-                        shader: None,
-                        rect,
-                        uv,
-                        alpha,
-                        tile,
-                        dim,
-                        blur: blur_src.clamp(0.0, 64.0),
-                    });
-                }
-                super::background::BackgroundAsset::Shader {
-                    uid,
-                    compiled,
-                    time,
-                } => {
-                    let zoom = (spec.scale * bg_scale).max(0.0001);
-                    let dw = win_wf * zoom;
-                    let dh = win_hf * zoom;
-                    let x = (win_wf - dw) * pos_x + off_x;
-                    let y = (win_hf - dh) * pos_y + off_y;
-                    let full_rect = [0.0, 0.0, win_wf, win_hf];
-                    frame.background = Some(BackgroundDraw {
-                        image: None,
-                        shader: Some(ShaderDraw {
-                            uid: *uid,
-                            compiled: compiled.clone(),
-                            rect: full_rect,
-                            time: *time,
-                            frame: (*time * 60.0).floor(),
-                        }),
-                        rect: [x, y, dw, dh],
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        alpha,
-                        tile: false,
-                        dim,
-                        blur: if blur_px > 0.0 {
-                            (blur_px / zoom).clamp(0.0, 64.0)
-                        } else {
-                            0.0
-                        },
-                    });
+                                0.0
+                            },
+                        });
+                    }
                 }
             }
         }

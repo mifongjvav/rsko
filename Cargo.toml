@@ -1,6 +1,6 @@
 [package]
 name = "rsko"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.88"
 description = "A modern, GPU-accelerated terminal emulator for Wayland and Windows, written in Rust"

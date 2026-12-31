@@ -3505,7 +3505,7 @@ impl Renderer {
         } else {
             None
         };
-        let split_fg = bg_source.is_some() && frame.background_text_scale < 0.999;
+        let split_fg = frame.background_text_scale < 0.999;
         if split_fg {
             self.ensure_fg_target();
             let s = frame.background_text_scale.clamp(0.1, 1.0);
