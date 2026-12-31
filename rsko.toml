@@ -40,11 +40,12 @@ decorations = true
 # background_gradient = ["#282c34", "#1b1f27"]
 
 [background]
-# 可选背景（One Half Dark 纯色背景之外的图片 / GLSL / 视频）。
-# kind: none | image | glsl | video
-# path 相对于本配置文件目录（支持 ~/）；glsl 可直接写 path 文件或下面的 source 内联源码。
-# 视频背景需要系统安装 ffmpeg / ffprobe（按窗口尺寸等比解码播放）。
-kind = "none"
+# 背景与进入缩放动画默认开启：使用内置暗色 GLSL 背景，启动/切换标签页时
+# 背景从大缩放到正常大小，终端文字同时由小放大。
+# kind: none | image | glsl | video；设为 none 可关闭背景（同时关闭缩放动画）。
+# path 相对于本配置文件目录（支持 ~/）；glsl 留空 path/source 时使用内置默认背景，
+# 也可写 path 文件或下面的 source 内联源码。视频背景需要 ffmpeg / ffprobe。
+kind = "glsl"
 # path = "~/Pictures/background.png"
 # source = """
 # void mainImage(out vec4 color, in vec2 uv) {

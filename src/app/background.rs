@@ -10,7 +10,7 @@ use std::sync::Arc;
 use web_time::Instant;
 use winit::event_loop::EventLoopProxy;
 
-use crate::config::{BackgroundKind, BackgroundSpec, Config};
+use crate::config::{BackgroundKind, BackgroundSpec, Config, BUILTIN_BACKGROUND_SHADER};
 use crate::pty::UserEvent;
 use crate::term::images::ImageData;
 use crate::term::shaders::{compile_glsl_fragment, CompiledShader};
@@ -157,7 +157,15 @@ impl BackgroundManager {
         let spec = cfg.background.spec_for_tab(tab_pos);
         match spec.kind {
             BackgroundKind::None => false,
-            BackgroundKind::Glsl => true,
+            BackgroundKind::Glsl => {
+                if self.entry_transform(cfg, now, tab_id, &spec).2 {
+                    true
+                } else {
+                    // The built-in default shader is static; custom GLSL
+                    // backgrounds can animate with iTime and keep redrawing.
+                    !is_builtin_shader(&spec)
+                }
+            }
             BackgroundKind::Video => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -312,10 +320,12 @@ impl BackgroundManager {
                 return None;
             };
             (key, source)
-        } else {
+        } else if !spec.source.trim().is_empty() {
             let source = spec.source.clone();
             let key = format!("inline:{:x}", fnv1a(&source));
             (key, source)
+        } else {
+            ("builtin".to_string(), BUILTIN_BACKGROUND_SHADER.to_string())
         };
         if let Some(cached) = self.shader_cache.get(&key) {
             return match cached {
@@ -465,6 +475,12 @@ fn load_image_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 #[cfg(target_arch = "wasm32")]
 fn load_image_file(_path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     Err("image background files are not supported in the browser build".into())
+}
+
+fn is_builtin_shader(spec: &BackgroundSpec) -> bool {
+    spec.kind == BackgroundKind::Glsl
+        && spec.path.trim().is_empty()
+        && spec.source.trim().is_empty()
 }
 
 /// Resolve a background path relative to the config file directory. `~/` is
@@ -670,6 +686,14 @@ mod tests {
                 PathBuf::from(home).join("bg.png")
             );
         }
+    }
+
+    #[test]
+    fn builtin_background_shader_compiles() {
+        let compiled = crate::term::shaders::compile_glsl_fragment(BUILTIN_BACKGROUND_SHADER)
+            .expect("built-in background GLSL compiles");
+        assert!(compiled.wgsl.contains("@fragment"));
+        naga::front::wgsl::parse_str(&compiled.wgsl).expect("built-in background WGSL is valid");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
