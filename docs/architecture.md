@@ -30,6 +30,7 @@ src/
   app/
     mod.rs         winit ApplicationHandler、状态、布局、动画时钟
     background.rs  图片/GLSL/视频背景加载、每标签页配置解析与进入动画、ffmpeg 视频线程
+    anim.rs        缓动与弹性/回弹动画辅助（ui.spring_animations）
     input.rs       键盘/IME/鼠标/选区/菜单/滚动交互
     links.rs       URL/本地路径识别、光标处链接操作与 OSC 133 命令输出提取
     clipboard.rs   系统剪贴板（wl-clipboard/xclip/xsel 与 Win32）与 OSC 52
@@ -45,6 +46,10 @@ shaders/
   glyph.wgsl       字形图集采样（灰度文字 + 彩色 Emoji）
   blit.wgsl        线性 HDR 场景 → sRGB 表面最终输出（支持预乘 alpha 透明）
 ```
+
+## 弹性动画
+
+- `ui.spring_animations`（默认开启）统一控制回弹效果：`app/anim.rs` 提供 overshoot 的 back-out 进度、欠阻尼弹簧解析步进以及缓动函数；界面中的位移/缩放/补位动画使用弹性进度，平滑滚动与光标四角使用欠阻尼弹簧，概览的堆叠滚动、立方体旋转/俯仰/缩放使用较小的阻尼系数，背景/文字进入动画在弹性开启时使用 Hyprland 弹簧。透明度淡入淡出保持单调。
 
 ## 背景与进入动画
 

@@ -30,6 +30,7 @@ src/
   app/
     mod.rs         winit ApplicationHandler, state, layout, animation clock
     background.rs  image/GLSL/video background loading, per-tab config, entry animation, ffmpeg video thread
+    anim.rs        easing and elastic/rebound helpers (ui.spring_animations)
     input.rs       keyboard/IME/mouse/selection/menu/scrolling interaction
     links.rs       URL/local-path detection, link actions, OSC 133 command-output extraction
     clipboard.rs   system clipboard (wl-clipboard/xclip/xsel and Win32) and OSC 52
@@ -45,6 +46,10 @@ shaders/
   glyph.wgsl       glyph atlas sampling (grayscale text + color emoji)
   blit.wgsl        linear HDR scene -> sRGB surface composite (supports premultiplied alpha)
 ```
+
+## Elastic animations
+
+- `ui.spring_animations` (enabled by default) controls the rebound effect: `app/anim.rs` provides overshooting back-out progress, an analytic under-damped spring step, and easing helpers; slide/scale/shift animations use elastic progress, smooth scrolling and the four cursor corners use under-damped springs, overview stack scrolling and cube rotation/pitch/zoom use lower damping, and background/text entry uses the Hyprland spring when enabled. Opacity fades stay monotonic.
 
 ## Backgrounds and entry animation
 

@@ -18,11 +18,6 @@ use crate::renderer::{
 use crate::term::cell::*;
 use crate::theme::{mix_linear, COLOR_DEFAULT_BG, COLOR_DEFAULT_FG};
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
 struct PendingRun {
     text: String,
     cells: usize,
@@ -2275,13 +2270,47 @@ fn render_preedit_overlay(
     ));
 }
 
+/// Scale newly appended overlay UI quads and glyphs around `anchor` for the
+/// elastic pop-in effect.
+fn scale_overlay_range(
+    frame: &mut Frame,
+    ui_start: usize,
+    glyph_start: usize,
+    anchor: [f32; 2],
+    scale: f32,
+) {
+    if (scale - 1.0).abs() < 1e-4 {
+        return;
+    }
+    for inst in &mut frame.ui_fg[ui_start..] {
+        let [x, y, w, h] = inst.rect;
+        inst.rect = [
+            anchor[0] + (x - anchor[0]) * scale,
+            anchor[1] + (y - anchor[1]) * scale,
+            w * scale,
+            h * scale,
+        ];
+    }
+    for glyph in &mut frame.glyphs_ui[glyph_start..] {
+        let [x, y, w, h] = glyph.rect;
+        glyph.rect = [
+            anchor[0] + (x - anchor[0]) * scale,
+            anchor[1] + (y - anchor[1]) * scale,
+            w * scale,
+            h * scale,
+        ];
+    }
+}
+
 fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: Instant) {
     if !st.search.open {
         st.search_hits = SearchHits::default();
         return;
     }
+    let ui_start = frame.ui_fg.len();
+    let glyph_start = frame.glyphs_ui.len();
     let anim = if cfg.ui.animations {
-        ease_out_cubic(st.search_anim)
+        super::anim::progress_out(st.search_anim, cfg.ui.spring_animations)
     } else {
         1.0
     };
@@ -2293,13 +2322,14 @@ fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: I
     let pad_y = st.pad_y;
     let vp_w = st.term.cols as f32 * cw;
     let scale = (cw / 8.0).clamp(0.7, 2.4);
+    let slide_amp = if cfg.ui.spring_animations { 14.0 } else { 8.0 } * scale;
     let margin = 10.0 * scale;
     let bar_w = (cw * 50.0 + 18.0 * scale)
         .max(420.0 * scale)
         .min((vp_w - 2.0 * margin).max(180.0));
     let bar_h = (ch + 14.0 * scale).max(34.0 * scale);
     let bx = pad_x + vp_w - bar_w - margin;
-    let by = pad_y + margin - (1.0 - anim) * 8.0 * scale;
+    let by = pad_y + margin - (1.0 - anim) * slide_amp;
     let radius = 9.0 * scale;
 
     st.search_hits.bar = [bx, by, bar_w, bar_h];
@@ -2579,14 +2609,26 @@ fn render_search_overlay(st: &mut State, cfg: &Config, frame: &mut Frame, now: I
             ));
         }
     }
+    if cfg.ui.spring_animations {
+        let pop = 0.82 + 0.18 * anim;
+        scale_overlay_range(
+            frame,
+            ui_start,
+            glyph_start,
+            [bx + bar_w * 0.5, by + bar_h * 0.5],
+            pop,
+        );
+    }
 }
 
 fn render_menu_overlay(st: &mut State, cfg: &Config, frame: &mut Frame) {
     let Some(menu) = st.menu.as_mut() else {
         return;
     };
+    let ui_start = frame.ui_fg.len();
+    let glyph_start = frame.glyphs_ui.len();
     let anim = if cfg.ui.animations {
-        ease_out_cubic(st.menu_anim)
+        super::anim::progress_out(st.menu_anim, cfg.ui.spring_animations)
     } else {
         1.0
     };
@@ -2625,8 +2667,10 @@ fn render_menu_overlay(st: &mut State, cfg: &Config, frame: &mut Frame) {
         vp_y + margin,
         (vp_y + vp_h - margin - menu_h).max(vp_y + margin),
     );
-    y += (1.0 - anim) * 5.0 * scale;
-    x += (1.0 - anim) * 3.0 * scale;
+    let slide_y = if cfg.ui.spring_animations { 11.0 } else { 5.0 } * scale;
+    let slide_x = if cfg.ui.spring_animations { 7.0 } else { 3.0 } * scale;
+    y += (1.0 - anim) * slide_y;
+    x += (1.0 - anim) * slide_x;
     let radius = 10.0 * scale;
 
     frame.ui_fg.push(UiInstance::glow(
@@ -2727,6 +2771,16 @@ fn render_menu_overlay(st: &mut State, cfg: &Config, frame: &mut Frame) {
         cy += item_h;
     }
     menu.rects = rects;
+    if cfg.ui.spring_animations {
+        let pop = 0.84 + 0.16 * anim;
+        scale_overlay_range(
+            frame,
+            ui_start,
+            glyph_start,
+            [x + menu_w * 0.5, y + menu_h * 0.5],
+            pop,
+        );
+    }
 }
 
 #[cfg(test)]

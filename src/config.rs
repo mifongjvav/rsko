@@ -368,6 +368,9 @@ pub struct UiConfig {
     /// Visual style of the tab overview (`stack` or `cube`).
     pub overview_style: OverviewStyle,
     pub animations: bool,
+    /// Elastic/spring animations: movement, scaling and switching animations
+    /// overshoot and bounce back instead of easing monotonically.
+    pub spring_animations: bool,
     pub fade_ms: u64,
     /// Enable fade-in for newly displayed output text in the active screen.
     /// Also requires `animations = true` and `text_fade_ms > 0`.
@@ -556,6 +559,7 @@ impl Default for UiConfig {
         Self {
             overview_style: OverviewStyle::Stack,
             animations: true,
+            spring_animations: true,
             fade_ms: 120,
             text_fade: true,
             text_fade_ms: 70,
@@ -911,6 +915,13 @@ mod tests {
                 .ui
                 .overview_style,
             OverviewStyle::Cube
+        );
+        assert!(Config::default().ui.spring_animations);
+        assert!(
+            !Config::parse_text("[ui]\nspring_animations = false\n")
+                .unwrap()
+                .ui
+                .spring_animations
         );
         assert!(Config::parse_text("[ui]\noverview_style = \"bogus\"\n").is_err());
         assert_eq!(

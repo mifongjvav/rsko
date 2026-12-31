@@ -649,6 +649,7 @@ impl App {
             if st.term.display_offset > 0 {
                 st.term.scroll_to_bottom();
                 st.scroll.target = 0.0;
+                st.scroll.vel = 0.0;
                 if !self.config.scrolling.smooth {
                     st.scroll.visual = 0.0;
                 }
@@ -855,6 +856,7 @@ impl App {
                     if st.term.display_offset > 0 {
                         st.term.scroll_to_bottom();
                         st.scroll.target = 0.0;
+                        st.scroll.vel = 0.0;
                         if !self.config.scrolling.smooth {
                             st.scroll.visual = 0.0;
                         }
@@ -1145,6 +1147,7 @@ impl App {
         // Snap view to the live bottom.
         st.term.scroll_to_bottom();
         st.scroll.target = 0.0;
+        st.scroll.vel = 0.0;
         if !self.config.scrolling.smooth {
             st.scroll.visual = 0.0;
         }

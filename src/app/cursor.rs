@@ -291,19 +291,46 @@ impl CursorAnim {
                     sp.vx = 0.0;
                     sp.vy = 0.0;
                 } else if dt > 0.0 {
-                    // Critically damped spring (zeta = 1), solved analytically.
-                    // omega is chosen so the destination is reached within ~2%
-                    // after `duration` seconds, mirroring Neovide.
                     let omega = 4.0 / sp.duration;
-                    let e = (-omega * dt).exp();
-                    let ax = sp.ox;
-                    let ay = sp.oy;
-                    let bx = ax * omega + sp.vx;
-                    let by = ay * omega + sp.vy;
-                    sp.ox = (ax + bx * dt) * e;
-                    sp.oy = (ay + by * dt) * e;
-                    sp.vx = e * (-ax * omega - bx * dt * omega + bx);
-                    sp.vy = e * (-ay * omega - by * dt * omega + by);
+                    if cfg.ui.spring_animations {
+                        // Under-damped spring in elastic mode: corners
+                        // overshoot the destination slightly and bounce back.
+                        let elastic_omega = 5.5 / sp.duration;
+                        let (ox, vx) = super::anim::spring_step(
+                            sp.ox,
+                            sp.vx,
+                            0.0,
+                            elastic_omega,
+                            super::anim::ELASTIC_ZETA,
+                            dt,
+                        );
+                        let (oy, vy) = super::anim::spring_step(
+                            sp.oy,
+                            sp.vy,
+                            0.0,
+                            elastic_omega,
+                            super::anim::ELASTIC_ZETA,
+                            dt,
+                        );
+                        sp.ox = ox;
+                        sp.vx = vx;
+                        sp.oy = oy;
+                        sp.vy = vy;
+                    } else {
+                        // Critically damped spring (zeta = 1), solved
+                        // analytically. omega is chosen so the destination is
+                        // reached within ~2% after `duration` seconds,
+                        // mirroring Neovide.
+                        let e = (-omega * dt).exp();
+                        let ax = sp.ox;
+                        let ay = sp.oy;
+                        let bx = ax * omega + sp.vx;
+                        let by = ay * omega + sp.vy;
+                        sp.ox = (ax + bx * dt) * e;
+                        sp.oy = (ay + by * dt) * e;
+                        sp.vx = e * (-ax * omega - bx * dt * omega + bx);
+                        sp.vy = e * (-ay * omega - by * dt * omega + by);
+                    }
                     if sp.ox.abs() < CORNER_EPS
                         && sp.oy.abs() < CORNER_EPS
                         && sp.vx.abs() < VEL_EPS

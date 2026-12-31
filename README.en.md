@@ -7,7 +7,7 @@
 [中文](README.md) | English
 
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.5-informational.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.4.0-informational.svg)](Cargo.toml)
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20WebGPU-lightgrey.svg)
 [![Build](https://img.shields.io/github/actions/workflow/status/mifongjvav/rsko/build.yml?branch=main&label=build)](https://github.com/mifongjvav/rsko/actions/workflows/build.yml)
@@ -21,7 +21,7 @@ rsko is a GPU terminal emulator written in Rust and wgpu, primarily targeting Li
 - **Search and links**: incremental `Ctrl+Shift+F` search (regex, case sensitivity, whole word, OSC 133 command-block scope); URLs and local paths with wavy hover underlines, opened with `Ctrl+Click` or `Ctrl+Shift+U`; `Ctrl+Shift+P` copies the path and `Ctrl+Shift+X` copies command output.
 - **Tabs and overview**: `Ctrl+Shift+O` opens the overview, stacked cards by default, with `S` switching to the 3D cube style; live tab previews; on Unix, tabs can be dragged out into standalone windows or moved between rsko windows.
 - **Background and entry animation**: disabled by default (`kind = "none"`), with optional per-tab image, GLSL, or video backgrounds (video requires `ffmpeg`/`ffprobe`); supports `cover` / `contain` / `stretch` / `center` / `tile` cropping, position, offset, scale, opacity, dimming, and blur; on entry or tab switch terminal text fades in and grows up from small by default (Hyprland-style spring scaling), and a configured background fades in and zooms down from large.
-- **Motion**: Neovide-style cursor spring, trails, and particles; smooth scrolling; new-text fade-in; ANSI blink fade-in/fade-out; fixed-cadence frame pacing.
+- **Motion**: `ui.spring_animations` elastic animations (on by default: scaling, slides, switching, scrolling, and cursor moves overshoot and bounce back); Neovide-style cursor spring, trails, and particles; smooth scrolling; new-text fade-in; ANSI blink fade-in/fade-out; fixed-cadence frame pacing.
 - **In-terminal GLSL shaders**: `rsko-cli shader` renders a fragment shader live inside the terminal grid with built-in `iTime`, `iResolution`, and other uniforms; see [docs/en/custom-shaders.md](docs/en/custom-shaders.md) for the protocol and examples.
 - **Native extensions**: ABI v2 dynamic-library extensions that can hot-edit config, intercept input/output, operate on tabs, and draw overlays; see [docs/en/extensions.md](docs/en/extensions.md) for formats and APIs.
 - **Tools**: `rsko-cli` provides Sixel image output, GLSL shader DCS, ANSI tests, and a nested Wayland WM toggle; the repo also includes man pages, fish/bash/zsh completions, and a desktop entry.
@@ -86,7 +86,7 @@ cargo test --locked -p extension-wayland-wm
 ./target/release/rsko-cli ansi-test
 ```
 
-There are currently 129 unit tests (124 in the root package + 5 in `rsko-cli`) and 10 plugin tests. Architecture and implementation notes are in [docs/en/architecture.md](docs/en/architecture.md) and [AGENTS.md](AGENTS.md).
+There are currently 131 unit tests (126 in the root package + 5 in `rsko-cli`) and 10 plugin tests. Architecture and implementation notes are in [docs/en/architecture.md](docs/en/architecture.md) and [AGENTS.md](AGENTS.md).
 
 ## Known limitations
 

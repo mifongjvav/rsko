@@ -12,6 +12,7 @@ use web_time::Instant;
 use winit::event::ElementState;
 use winit::keyboard::{Key as WinitKey, NamedKey};
 
+use super::anim;
 use super::render::ui_text_width;
 use super::*;
 use crate::config::OverviewStyle;
@@ -80,6 +81,7 @@ pub struct CubeState {
     /// Smooth wheel zoom factor for the cube camera.
     pub zoom: f32,
     pub zoom_target: f32,
+    pub zoom_vel: f32,
     /// Horizontal scroll position (in card indices) for the stack style.
     pub stack_scroll: f32,
     pub stack_scroll_vel: f32,
@@ -125,6 +127,7 @@ impl Default for CubeState {
             target_pitch: CUBE_VIEW_PITCH,
             zoom: 1.0,
             zoom_target: 1.0,
+            zoom_vel: 0.0,
             stack_scroll: 0.0,
             stack_scroll_vel: 0.0,
             selected: 0,
@@ -164,6 +167,7 @@ impl CubeState {
         self.pitch_vel = 0.0;
         self.zoom = 1.0;
         self.zoom_target = 1.0;
+        self.zoom_vel = 0.0;
         self.stack_scroll = self.selected as f32;
         self.stack_scroll_vel = 0.0;
         self.drag = None;
@@ -336,20 +340,6 @@ pub(super) fn taa_jitter(index: u32) -> [f32; 2] {
     [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
 fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -434,6 +424,7 @@ impl App {
                 || (self.cube.pitch - self.cube.target_pitch).abs() > 0.0008
                 || self.cube.pitch_vel.abs() > 0.01
                 || (self.cube.zoom - self.cube.zoom_target).abs() > 0.0008
+                || self.cube.zoom_vel.abs() > 0.01
         }
     }
 
@@ -442,6 +433,7 @@ impl App {
     }
 
     pub(super) fn update_cube(&mut self, now: Instant) {
+        let elastic = self.config.ui.spring_animations;
         let dt = now
             .saturating_duration_since(self.cube.last_tick)
             .as_secs_f32()
@@ -475,16 +467,37 @@ impl App {
             if (self.cube.anim - target_anim).abs() < 0.002 {
                 self.cube.anim = target_anim;
             }
-            let zk = 1.0 - (-dt * 16.0).exp();
-            self.cube.zoom += (self.cube.zoom_target - self.cube.zoom) * zk;
-            if (self.cube.zoom - self.cube.zoom_target).abs() < 0.0006 {
-                self.cube.zoom = self.cube.zoom_target;
+            if elastic {
+                let (z, v) = anim::spring_step(
+                    self.cube.zoom,
+                    self.cube.zoom_vel,
+                    self.cube.zoom_target,
+                    16.0,
+                    anim::ELASTIC_ZETA,
+                    dt,
+                );
+                self.cube.zoom = z;
+                self.cube.zoom_vel = v;
+                if (self.cube.zoom - self.cube.zoom_target).abs() < 0.0006
+                    && self.cube.zoom_vel.abs() < 0.01
+                {
+                    self.cube.zoom = self.cube.zoom_target;
+                    self.cube.zoom_vel = 0.0;
+                }
+            } else {
+                self.cube.zoom_vel = 0.0;
+                let zk = 1.0 - (-dt * 16.0).exp();
+                self.cube.zoom += (self.cube.zoom_target - self.cube.zoom) * zk;
+                if (self.cube.zoom - self.cube.zoom_target).abs() < 0.0006 {
+                    self.cube.zoom = self.cube.zoom_target;
+                }
             }
             if self.cube.drag.is_none() && !holding {
                 if self.overview_style == OverviewStyle::Stack {
                     let target = self.cube.selected as f32;
+                    let damping = if elastic { 15.0 } else { 26.0 };
                     let acc = -200.0 * (self.cube.stack_scroll - target)
-                        - 26.0 * self.cube.stack_scroll_vel;
+                        - damping * self.cube.stack_scroll_vel;
                     self.cube.stack_scroll_vel =
                         (self.cube.stack_scroll_vel + acc * dt).clamp(-40.0, 40.0);
                     self.cube.stack_scroll += self.cube.stack_scroll_vel * dt;
@@ -496,7 +509,7 @@ impl App {
                     }
                 } else {
                     let stiffness = 190.0f32;
-                    let damping = 26.0f32;
+                    let damping = if elastic { 14.0f32 } else { 26.0f32 };
                     let acc = -stiffness * (self.cube.angle - self.cube.target_angle)
                         - damping * self.cube.angle_vel;
                     self.cube.angle_vel = (self.cube.angle_vel + acc * dt).clamp(-40.0, 40.0);
@@ -507,8 +520,9 @@ impl App {
                         self.cube.angle = self.cube.target_angle;
                         self.cube.angle_vel = 0.0;
                     }
+                    let pitch_damping = if elastic { 11.0 } else { 22.0 };
                     let pacc = -140.0 * (self.cube.pitch - self.cube.target_pitch)
-                        - 22.0 * self.cube.pitch_vel;
+                        - pitch_damping * self.cube.pitch_vel;
                     self.cube.pitch_vel = (self.cube.pitch_vel + pacc * dt).clamp(-30.0, 30.0);
                     self.cube.pitch = (self.cube.pitch + self.cube.pitch_vel * dt)
                         .clamp(-CUBE_PITCH_LIMIT, CUBE_PITCH_LIMIT);
@@ -591,6 +605,7 @@ impl App {
             }
             self.cube.zoom = 1.0;
             self.cube.zoom_target = 1.0;
+            self.cube.zoom_vel = 0.0;
         }
         self.cube.target_angle = target;
         self.cube.drag = None;
@@ -633,6 +648,7 @@ impl App {
         self.cube.pitch_vel = 0.0;
         self.cube.zoom = 1.0;
         self.cube.zoom_target = 1.0;
+        self.cube.zoom_vel = 0.0;
         self.cube.drag = None;
         self.cube.pending_switch = None;
         self.cube.transient_switch = false;
@@ -798,7 +814,12 @@ impl App {
         let h = win_h as f32;
         let t =
             (now.saturating_duration_since(start).as_secs_f32() / TAB_ROTATE_SECS).clamp(0.0, 1.0);
-        let e = ease_in_out_cubic(t);
+        let elastic = cfg.ui.spring_animations;
+        let e = if elastic {
+            anim::ease_out_back(t)
+        } else {
+            anim::ease_in_out_cubic(t)
+        };
         let view = CubeView::fullscreen(w, h);
         let hh = view.hh;
         // Current face rotates out in the opposite direction; target rotates in.
@@ -1340,6 +1361,7 @@ impl App {
             self.cube.pitch_vel = 0.0;
             self.cube.zoom = 1.0;
             self.cube.zoom_target = 1.0;
+            self.cube.zoom_vel = 0.0;
         }
         self.cube.pending_switch = Some(target_idx);
         self.cube.drag = None;
@@ -1369,6 +1391,12 @@ impl App {
         if anim <= 0.001 || self.tabs.is_empty() {
             return;
         }
+        let elastic = cfg.ui.spring_animations;
+        let geom_anim = if elastic {
+            anim::ease_out_back(anim)
+        } else {
+            anim
+        };
         frame.cube_blur = anim;
         let style = self.overview_style;
 
@@ -1420,7 +1448,18 @@ impl App {
 
         if style == OverviewStyle::Stack {
             let cube = &mut self.cube;
-            draw_stack_overview(frame, cube, st, &tab_ids, &faces_data, anim, scale, now);
+            draw_stack_overview(
+                frame,
+                cube,
+                st,
+                &tab_ids,
+                &faces_data,
+                anim,
+                geom_anim,
+                elastic,
+                scale,
+                now,
+            );
             return;
         }
 
@@ -1437,7 +1476,7 @@ impl App {
         let fit_scale = (avail_h / h).min(avail_w / w).clamp(0.08, 1.0);
         let cx = w * 0.5;
         let cy = top_margin + avail_h * 0.5;
-        let zoom = self.cube.zoom;
+        let zoom = self.cube.zoom * (0.82 + 0.18 * geom_anim);
         let view = CubeView::new(w, h, cx, cy, fit_scale, zoom, n, jitter);
         let hh = view.hh;
         let d = view.d;
@@ -1590,11 +1629,13 @@ impl App {
                 .iter()
                 .find(|(k, _)| *k == tab_ids[f.idx])
                 .map(|(_, start)| {
-                    ease_out_cubic(
+                    anim::progress_out(
                         (appear_now.saturating_duration_since(*start).as_secs_f32()
                             / APPEAR_ANIM_SECS)
                             .clamp(0.0, 1.0),
+                        elastic,
                     )
+                    .clamp(0.0, 1.0)
                 })
                 .unwrap_or(1.0);
             cube.last_face_quads.insert(tab_ids[f.idx], f.corners);
@@ -1707,7 +1748,7 @@ impl App {
             }
             let t = (now.saturating_duration_since(ghost.start).as_secs_f32() / DELETE_ANIM_SECS)
                 .clamp(0.0, 1.0);
-            let ease = ease_out_cubic(t);
+            let ease = anim::progress_out(t, elastic);
             let shrink = 1.0 - 0.08 * ease;
             let cxm = (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) * 0.25;
             let cym = (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) * 0.25;
@@ -1866,6 +1907,7 @@ fn draw_style_toggle(
 
 /// iOS-style stacked tab overview: live rounded preview cards in a
 /// horizontal overlapping carousel with perspective scaling.
+#[allow(clippy::too_many_arguments)]
 fn draw_stack_overview(
     frame: &mut Frame,
     cube: &mut CubeState,
@@ -1873,6 +1915,8 @@ fn draw_stack_overview(
     tab_ids: &[u64],
     faces_data: &[FaceData],
     anim: f32,
+    geom_anim: f32,
+    elastic: bool,
     scale: f32,
     now: Instant,
 ) {
@@ -1907,7 +1951,7 @@ fn draw_stack_overview(
     for sh in &cube.shift_anims {
         let elapsed = now.saturating_duration_since(sh.start).as_secs_f32();
         let t = ((elapsed - sh.delay) / SHIFT_ANIM_SECS).clamp(0.0, 1.0);
-        let rem = sh.amount * (1.0 - ease_out_cubic(t));
+        let rem = sh.amount * (1.0 - anim::progress_out(t, elastic));
         if rem > 0.0001 {
             *shift_map.entry(sh.key).or_insert(0.0) += rem;
         }
@@ -1928,12 +1972,12 @@ fn draw_stack_overview(
             0.64 * ad - 0.08 * ad * (ad - 1.0).min(2.0)
         };
         let offset = spread * card_w * d.signum();
-        let pop = 0.88 + 0.12 * anim;
+        let pop = 0.88 + 0.12 * geom_anim;
         let sc = depth_scale * pop;
         let cw = card_w * sc;
         let ch = card_h * sc;
         let x = cx + offset;
-        let y = cy + ad.min(2.0) * 7.0 * scale + (1.0 - anim) * 30.0 * scale;
+        let y = cy + ad.min(2.0) * 7.0 * scale + (1.0 - geom_anim) * 30.0 * scale;
         (x, y, cw, ch, sc)
     };
 
@@ -1950,8 +1994,8 @@ fn draw_stack_overview(
         }
         let (appear_ease, appear_s) = match appear_map.get(&key).copied() {
             Some(t) => {
-                let e = ease_out_cubic(t);
-                (e, 0.86 + 0.14 * e)
+                let e = anim::progress_out(t, elastic);
+                (e.clamp(0.0, 1.0), 0.86 + 0.14 * e)
             }
             None => (1.0, 1.0),
         };
@@ -2099,7 +2143,7 @@ fn draw_stack_overview(
         }
         let t = (now.saturating_duration_since(ghost.start).as_secs_f32() / DELETE_ANIM_SECS)
             .clamp(0.0, 1.0);
-        let ease = ease_out_cubic(t);
+        let ease = anim::progress_out(t, elastic);
         let d = ghost.old_index as f32 - ghost.old_scroll;
         let (x, y0, cw0, ch0, _sc) = card_geom(d);
         let shrink = 1.0 - 0.08 * ease;

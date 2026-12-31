@@ -2,6 +2,7 @@
 //!
 //! SPDX-License-Identifier: MPL-2.0
 
+mod anim;
 mod background;
 mod clipboard;
 mod cube;
@@ -116,6 +117,8 @@ pub struct DragSel {
 pub struct ScrollAnim {
     pub visual: f32,
     pub target: f32,
+    /// Velocity (lines/s) for the under-damped spring used by elastic mode.
+    pub vel: f32,
     /// Skip decay for the first rendered frame after a fresh output-scroll
     /// impulse so an idle gap before the impulse does not eat the animation.
     pub skip_decay: bool,
@@ -1083,6 +1086,7 @@ impl App {
             tab.term.resize(cols, rows);
             tab.scroll.visual = 0.0;
             tab.scroll.target = 0.0;
+            tab.scroll.vel = 0.0;
             tab.scroll.skip_decay = false;
             tab.selection = None;
             tab.drag = None;
@@ -1913,6 +1917,7 @@ impl State {
             self.hover_url = None;
             self.scroll.visual = 0.0;
             self.scroll.target = 0.0;
+            self.scroll.vel = 0.0;
             self.scroll.skip_decay = false;
             self.scroll_accum = 0.0;
             self.zoom_accum = 0.0;
@@ -1945,6 +1950,7 @@ impl State {
             self.sync_epoch();
             self.scroll.visual = 0.0;
             self.scroll.target = 0.0;
+            self.scroll.vel = 0.0;
             self.scroll_accum = 0.0;
             self.hover_url = None;
             self.drag = None;
@@ -2078,22 +2084,46 @@ impl State {
         self.last_frame = now;
         self.now = now;
 
-        // Smooth scrolling (critically-damped exponential approach).
+        // Smooth scrolling: critically damped exponential normally, or an
+        // under-damped spring with visible bounce in elastic mode.
         if cfg.scrolling.smooth && cfg.scrolling.duration_ms > 0 {
-            let tau = (cfg.scrolling.duration_ms as f32 / 1000.0 / 3.0).max(0.005);
+            let duration = (cfg.scrolling.duration_ms as f32 / 1000.0).max(0.005);
             let dt_scroll = if self.scroll.skip_decay {
                 self.scroll.skip_decay = false;
                 0.0
             } else {
                 dt
             };
-            let k = 1.0 - (-dt_scroll / tau).exp();
-            self.scroll.visual += (self.scroll.target - self.scroll.visual) * k;
-            if (self.scroll.visual - self.scroll.target).abs() < 0.003 {
-                self.scroll.visual = self.scroll.target;
+            if cfg.ui.spring_animations {
+                let omega = 6.0 / duration;
+                let (v, vel) = anim::spring_step(
+                    self.scroll.visual,
+                    self.scroll.vel,
+                    self.scroll.target,
+                    omega,
+                    anim::ELASTIC_ZETA,
+                    dt_scroll,
+                );
+                self.scroll.visual = v;
+                self.scroll.vel = vel;
+                if (self.scroll.visual - self.scroll.target).abs() < 0.003
+                    && self.scroll.vel.abs() < 0.01
+                {
+                    self.scroll.visual = self.scroll.target;
+                    self.scroll.vel = 0.0;
+                }
+            } else {
+                self.scroll.vel = 0.0;
+                let tau = duration / 3.0;
+                let k = 1.0 - (-dt_scroll / tau).exp();
+                self.scroll.visual += (self.scroll.target - self.scroll.visual) * k;
+                if (self.scroll.visual - self.scroll.target).abs() < 0.003 {
+                    self.scroll.visual = self.scroll.target;
+                }
             }
         } else {
             self.scroll.visual = self.scroll.target;
+            self.scroll.vel = 0.0;
             self.scroll.skip_decay = false;
         }
 
@@ -2166,7 +2196,7 @@ impl State {
     }
 
     pub fn has_frame_animations(&self, cfg: &Config, now: Instant) -> bool {
-        if (self.scroll.visual - self.scroll.target).abs() > 0.002 {
+        if (self.scroll.visual - self.scroll.target).abs() > 0.002 || self.scroll.vel.abs() > 0.01 {
             return true;
         }
         if !self.cursor.is_settled() || self.vfx.is_active() {
@@ -2895,6 +2925,7 @@ impl App {
                 st.text_fade.reset();
                 st.scroll.visual = 0.0;
                 st.scroll.target = 0.0;
+                st.scroll.vel = 0.0;
                 st.scroll.skip_decay = false;
                 st.scroll_accum = 0.0;
                 st.zoom_accum = 0.0;
@@ -2954,6 +2985,7 @@ impl App {
                 st.text_fade.reset();
                 st.scroll.visual = 0.0;
                 st.scroll.target = 0.0;
+                st.scroll.vel = 0.0;
                 st.scroll.skip_decay = false;
                 let (win_w, win_h) = self
                     .window
@@ -3034,6 +3066,7 @@ impl App {
             let diff = new_off - st.scroll.target;
             st.scroll.visual += diff;
             st.scroll.target = new_off;
+            st.scroll.vel = 0.0;
         }
 
         // Smooth output scrolling: when following the live output, new lines

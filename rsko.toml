@@ -140,6 +140,8 @@ wheel_lines = 3.0
 [ui]
 # 查找栏、右键菜单、新输出文本的淡入/滑入动画
 animations = true
+# 弹性动画：缩放/滑动/切换/滚动/光标移动带过冲回弹效果；false 为普通缓动
+spring_animations = true
 fade_ms = 120
 # 新输出文本淡入（默认开启；同时需要 animations = true 且 text_fade_ms > 0）
 text_fade = true
