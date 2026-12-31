@@ -7,7 +7,7 @@
 中文 | [English](README.en.md)
 
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.2-informational.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.4.3-informational.svg)](Cargo.toml)
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20WebGPU-lightgrey.svg)
 [![Build](https://img.shields.io/github/actions/workflow/status/mifongjvav/rsko/build.yml?branch=main&label=build)](https://github.com/mifongjvav/rsko/actions/workflows/build.yml)
@@ -86,7 +86,7 @@ cargo test --locked -p extension-wayland-wm
 ./target/release/rsko-cli ansi-test
 ```
 
-当前包含 132 项单元测试（根包 127 + `rsko-cli` 5）与插件测试 10 项。架构与实现细节见 [docs/architecture.md](docs/architecture.md) 与 [AGENTS.md](AGENTS.md)。
+当前包含 134 项单元测试（根包 129 + `rsko-cli` 5）与插件测试 10 项。架构与实现细节见 [docs/architecture.md](docs/architecture.md) 与 [AGENTS.md](AGENTS.md)。
 
 ## 已知限制
 

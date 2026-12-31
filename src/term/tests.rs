@@ -604,6 +604,29 @@ fn custom_shader_dcs_places_advances_and_deletes() {
 }
 
 #[test]
+fn custom_shader_dcs_handles_crlf_and_unicode_comments() {
+    let (mut t, mut p) = new_term(80, 24);
+    t.set_pixel_size(80 * 8, 24 * 16);
+    let glsl = "#version 330\r\nout vec4 FragColor;  // 输出颜色\r\nvoid main()\r\n{\r\n    FragColor = vec4(1.0, 0.0, 0.0, 1.0);  // 输出红色\r\n}\r\n";
+    let seq = format!("\x1bP+s cmd=set id=12 cols=20 rows=5\n{glsl}\x1b\\");
+    for chunk in seq.as_bytes().chunks(5) {
+        feed(&mut p, &mut t, chunk);
+    }
+    // Nothing from the DCS payload may leak onto the terminal grid.
+    let leaked: Vec<(usize, String)> = (0..24)
+        .map(|r| (r, row_text(&t, r)))
+        .filter(|(_, s)| !s.is_empty())
+        .collect();
+    assert!(leaked.is_empty(), "leaked rows: {leaked:?}");
+    assert_eq!(t.pending_shader_compiles.len(), 1);
+    compile_pending_shaders(&mut t);
+    assert_eq!(t.shaders.placements().len(), 1, "shader should compile");
+    let pl = &t.shaders.placements()[0];
+    assert!(pl.wgsl().contains("@fragment"));
+    assert_eq!((pl.id, pl.cols, pl.rows), (12, 20, 5));
+}
+
+#[test]
 fn custom_shader_dcs_accepts_full_glsl450_main() {
     let (mut t, mut p) = new_term(80, 24);
     t.set_pixel_size(80 * 8, 24 * 16);

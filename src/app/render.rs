@@ -1499,13 +1499,16 @@ impl App {
                 if p.alt != alt {
                     continue;
                 }
-                let x = pad_x + p.col as f32 * cw + p.offset_x;
-                let y = pad_y + (p.anchor_abs as f32 - (h as f32 - v_off)) * ch + p.offset_y;
-                if x + p.dst_w < pad_x
-                    || x > pad_x + vp_w
-                    || y + p.dst_h < pad_y
-                    || y > pad_y + vp_h
-                {
+                // Scale inline images with font zoom so they keep the same
+                // cell footprint instead of staying at fixed pixels.
+                let img_scale = (ch / p.base_cell_h.max(1.0)).clamp(0.05, 20.0);
+                let dst_w = p.dst_w * img_scale;
+                let dst_h = p.dst_h * img_scale;
+                let x = pad_x + p.col as f32 * cw + p.offset_x * img_scale;
+                let y = pad_y
+                    + (p.anchor_abs as f32 - (h as f32 - v_off)) * ch
+                    + p.offset_y * img_scale;
+                if x + dst_w < pad_x || x > pad_x + vp_w || y + dst_h < pad_y || y > pad_y + vp_h {
                     continue;
                 }
                 let iw = p.image.width.max(1) as f32;
@@ -1516,7 +1519,7 @@ impl App {
                 let v1 = ((p.src_y + p.src_h) / ih).clamp(0.0, 1.0);
                 let draw = ImageDraw {
                     image: p.image.clone(),
-                    rect: [x, y, p.dst_w, p.dst_h],
+                    rect: [x, y, dst_w, dst_h],
                     uv: [u0, v0, u1, v1],
                     alpha: 1.0,
                 };

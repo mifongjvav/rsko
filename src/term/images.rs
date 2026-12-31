@@ -41,6 +41,9 @@ pub struct Placement {
     pub offset_y: f32,
     pub dst_w: f32,
     pub dst_h: f32,
+    /// Cell height (physical px) when the image was placed, so font zoom can
+    /// scale the image along with the terminal cells.
+    pub base_cell_h: f32,
     /// Source crop rectangle in image pixels.
     pub src_x: f32,
     pub src_y: f32,
@@ -171,6 +174,7 @@ impl Images {
             offset_y: 0.0,
             dst_w: w as f32,
             dst_h: h as f32,
+            base_cell_h: ctx.cell_h.max(1.0),
             src_x: 0.0,
             src_y: 0.0,
             src_w: w as f32,
@@ -452,6 +456,7 @@ mod tests {
         let p = &images.placements()[0];
         assert_eq!((p.image.width, p.image.height), (2, 6));
         assert_eq!((p.col, p.anchor_abs), (2, 5));
+        assert_eq!(p.base_cell_h, 16.0);
         images.clear_alt();
         assert_eq!(images.placements().len(), 1);
         images.clear_main_display();

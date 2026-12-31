@@ -12,9 +12,52 @@ use crate::theme::{
 };
 
 /// Feed bytes from the PTY into the terminal using a persistent `vte::Parser`.
-pub fn feed<const N: usize>(parser: &mut vte::Parser<N>, term: &mut Terminal, bytes: &[u8]) {
-    let mut performer = Performer { term };
-    parser.advance(&mut performer, bytes);
+pub fn feed<const N: usize>(parser: &mut vte::Parser<N>, term: &mut Terminal, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        if term.dcs_raw_shader {
+            // Collect shader DCS bytes raw: vte only passes 7-bit DCS data
+            // through (UTF-8 bytes >= 0x80 are dropped and 0x9C terminates),
+            // which breaks non-ASCII GLSL comments. Stop only at ST (ESC \\),
+            // preserving arbitrary UTF-8 source bytes across feed chunks.
+            const CAP: usize = 1024 * 1024;
+            let mut consumed = 0usize;
+            let mut done = false;
+            for &b in bytes {
+                consumed += 1;
+                if term.dcs_shader_esc {
+                    term.dcs_shader_esc = false;
+                    if b == b'\\' {
+                        done = true;
+                        break;
+                    }
+                    if term.dcs_buf.len() < CAP {
+                        term.dcs_buf.push(0x1b);
+                    }
+                }
+                if b == 0x1b {
+                    term.dcs_shader_esc = true;
+                    continue;
+                }
+                if term.dcs_buf.len() < CAP {
+                    term.dcs_buf.push(b);
+                }
+            }
+            bytes = &bytes[consumed..];
+            if done {
+                // Let vte consume the terminator so its state returns to
+                // Ground; unhook() handles the collected shader payload.
+                let mut performer = Performer { term };
+                parser.advance(&mut performer, b"\x1b\\");
+            }
+            continue;
+        }
+        let mut performer = Performer { term };
+        let consumed = parser.advance_until_terminated(&mut performer, bytes);
+        if consumed == 0 {
+            break;
+        }
+        bytes = &bytes[consumed..];
+    }
 }
 
 struct Performer<'a> {
@@ -669,10 +712,16 @@ impl Perform for Performer<'_> {
         self.term.dcs_is_query = intermediates == b"$" && action == 'q';
         self.term.dcs_is_sixel = intermediates.is_empty() && action == 'q';
         self.term.dcs_is_shader = intermediates == b"+" && action == 's';
+        self.term.dcs_raw_shader = self.term.dcs_is_shader;
+        self.term.dcs_shader_esc = false;
         // Sixel P2: 0/2 = opaque background, 1 = transparent. Most emitters
         // omit params and expect transparent background.
         self.term.dcs_sixel_bg = p_at(params, 1).unwrap_or(1).min(2) as u8;
         self.term.dcs_buf.clear();
+    }
+
+    fn terminated(&self) -> bool {
+        self.term.dcs_raw_shader
     }
 
     fn put(&mut self, byte: u8) {
@@ -710,6 +759,8 @@ impl Perform for Performer<'_> {
         self.term.dcs_is_query = false;
         self.term.dcs_is_sixel = false;
         self.term.dcs_is_shader = false;
+        self.term.dcs_raw_shader = false;
+        self.term.dcs_shader_esc = false;
         self.term.dcs_buf.clear();
     }
 

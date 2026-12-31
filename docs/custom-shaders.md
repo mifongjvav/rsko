@@ -4,7 +4,7 @@
 
 通过自定义 DCS `ESC P + s <header>\n<GLSL 源码> ESC \` 可以在终端网格中嵌入并实时渲染 GLSL fragment shader。
 
-首次渲染新 shader 时，原生平台会在后台线程完成 GLSL 编译（`glslangValidator`/naga），不会阻塞终端输入与绘制；浏览器版由于没有后台线程会同步编译。相同源码会命中编译缓存。
+首次渲染新 shader 时，原生平台会在后台线程完成 GLSL 编译（`glslangValidator`/naga），不会阻塞终端输入与绘制；浏览器版由于没有后台线程会同步编译。相同源码会命中编译缓存。shader 源码支持 UTF-8 注释与 CRLF 换行（DCS 负载按原始字节收集）。
 
 ## 协议
 

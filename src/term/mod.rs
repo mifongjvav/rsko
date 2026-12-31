@@ -248,6 +248,10 @@ pub struct Terminal {
     pub(crate) dcs_is_sixel: bool,
     pub(crate) dcs_sixel_bg: u8,
     pub(crate) dcs_is_shader: bool,
+    /// Shader DCS payload is collected raw until ST (`ESC \\`) so UTF-8
+    /// comments/source bytes are not mangled by vte's C1 control handling.
+    pub(crate) dcs_raw_shader: bool,
+    pub(crate) dcs_shader_esc: bool,
     /// Sixel images.
     pub images: images::Images,
     /// Custom GLSL shader placements.
@@ -324,6 +328,8 @@ impl Terminal {
             dcs_is_sixel: false,
             dcs_sixel_bg: 1,
             dcs_is_shader: false,
+            dcs_raw_shader: false,
+            dcs_shader_esc: false,
             images: images::Images::new(),
             shaders: shaders::ShaderStore::new(),
             pending_shader_compiles: Vec::new(),

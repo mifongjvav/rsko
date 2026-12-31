@@ -232,7 +232,13 @@ fn csi_functional(
         None
     };
     let mod_field = modifier_param(mods, kind, flags.events);
-    let needs_params = mods.any() || event_suffix(kind, flags.events).is_some() || serial.is_some();
+    // F1-F4 must keep their numeric prefix in CSI form (CSI P would be a DCS
+    // introducer, not a key).
+    let force_prefix = matches!(final_byte, b'P' | b'Q' | b'R' | b'S');
+    let needs_params = force_prefix
+        || mods.any()
+        || event_suffix(kind, flags.events).is_some()
+        || serial.is_some();
     let mut out = String::from("\x1b[");
     if !needs_params {
         // No modifiers: omit the default prefix (1) as per the spec.
@@ -411,14 +417,18 @@ fn encode_special(
             if let Some((final_byte, _, cursor_affected)) = letter {
                 // Without modifiers, legacy forms use SS3 in cursor-key mode
                 // (arrows/Home/End) and for F1-F4.
-                if no_mods
+                if !flags.events
+                    && no_mods
                     && (app_cursor
                         || final_byte == b'P'
                         || final_byte == b'Q'
                         || final_byte == b'R'
                         || final_byte == b'S')
                 {
-                    // F1-F4 always use SS3 in legacy mode.
+                    // F1-F4 always use SS3 in legacy mode. With kitty event
+                    // reporting enabled, release/repeat events must use the
+                    // CSI functional form with the event suffix instead of
+                    // emitting another plain SS3 key press.
                     if cursor_affected && app_cursor || matches!(key, SpecialKey::F(1..=4)) {
                         let mut out = vec![0x1b, b'O', final_byte];
                         if flags.serial {
@@ -888,5 +898,29 @@ mod tests {
             encode_key(&mut t, &special(SpecialKey::Enter, none)).unwrap(),
             b"\x1b[13u"
         );
+    }
+
+    #[test]
+    fn kitty_arrow_events_do_not_duplicate_press_as_ss3() {
+        let mut t = term();
+        let none = Mods::default();
+        t.modes.app_cursor_keys = true;
+        t.modes.kitty_keyboard_stack.push(3); // disambiguate + report key events
+        let press = encode_key(&mut t, &special(SpecialKey::Up, none)).unwrap();
+        assert_eq!(press, b"\x1b[A");
+        let mut repeat = special(SpecialKey::Up, none);
+        repeat.kind = EventKind::Repeat;
+        assert_eq!(encode_key(&mut t, &repeat).unwrap(), b"\x1b[1;1:2A");
+        let mut release = special(SpecialKey::Down, none);
+        release.kind = EventKind::Release;
+        assert_eq!(encode_key(&mut t, &release).unwrap(), b"\x1b[1;1:3B");
+        // Without event reporting, arrows keep legacy SS3 in application mode
+        // and releases are suppressed entirely.
+        t.modes.kitty_keyboard_stack.clear();
+        assert_eq!(
+            encode_key(&mut t, &special(SpecialKey::Up, none)).unwrap(),
+            b"\x1bOA"
+        );
+        assert!(encode_key(&mut t, &release).is_none());
     }
 }
