@@ -2031,6 +2031,10 @@ void main() {
                 "cube_triangle",
                 include_str!("../../examples/cube_triangle.glsl"),
             ),
+            (
+                "rgb_triangle",
+                include_str!("../../examples/rgb_triangle.glsl"),
+            ),
         ] {
             let rewritten = rewrite_legacy_texture_calls(src);
             let expanded = split_combined_samplers(&rewritten).unwrap();

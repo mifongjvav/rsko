@@ -19,7 +19,7 @@ header 使用空白分隔的 `key=value`：
 
 - **完整 GLSL 450 fragment shader**：自有 `#version`/`void main()`、多个函数/结构体/数组/矩阵/循环/`switch`/位运算/导数/`discard`、自定义输出变量（支持 `gl_FragColor` 回退与 `gl_FragDepth` 安全忽略）；`in` varying 会自动合成一个全屏四边形顶点阶段（`vec2` 为矩形内 uv、标量取 u、int/uint 为 0），无需另写 vertex shader；兼容旧式 `varying`、`texture2D()` 等写法。
 - **内置与自动绑定**：`iResolution`（vec3）、`iTime`（float，秒）、`iFrame`（int）、`rskoFragCoord` 始终可用；默认 uniform 中名为 `u_time`/`time`、`u_frame`/`frame`、`u_resolution`/`resolution`/`u_viewport`、`u_rect`/`rect` 的成员每帧自动填值；其余默认 uniform、自定义 uniform 块、SSBO/storage buffer、`sampler2D`/`samplerCube`/shadow/integer sampler、`image2D` storage image 会自动分配绑定并惰性创建默认资源（采样纹理为纯白占位、SSBO 清零，写操作不会影响终端）；组合 sampler 自动拆成 texture + sampler。
-- **编译链路**：优先调用系统 `glslangValidator`（`-V -R --amb --aml`，例如安装 Arch 的 `glslang`）编译为 SPIR-V，再经 `naga`（`spv-in` + `wgsl-out`）转成 WGSL 并校验。没有 glslang 时回退到 naga 自带 `glsl-in`；wasm 浏览器版始终走该路径，编译前自动为普通 `uniform`/采样器补 `layout(binding=...)`、为 `in`/`out` 补 `layout(location=...)`，并把独立 uniform 映射为自动填充资源。仓库中的 `examples/plasma.glsl`、`examples/full.glsl`、`examples/cube_triangle.glsl` 均可在浏览器版运行。
+- **编译链路**：优先调用系统 `glslangValidator`（`-V -R --amb --aml`，例如安装 Arch 的 `glslang`）编译为 SPIR-V，再经 `naga`（`spv-in` + `wgsl-out`）转成 WGSL 并校验。没有 glslang 时回退到 naga 自带 `glsl-in`；wasm 浏览器版始终走该路径，编译前自动为普通 `uniform`/采样器补 `layout(binding=...)`、为 `in`/`out` 补 `layout(location=...)`，并把独立 uniform 映射为自动填充资源。仓库中的 `examples/plasma.glsl`、`examples/full.glsl`、`examples/cube_triangle.glsl`、`examples/rgb_triangle.glsl` 均可在浏览器版运行。
 - **输出与动画**：fragment 输出按 sRGB 解释、经离屏目标合成并预乘 alpha 混合（`discard`/半透明可透出终端背景）；时间从 shader 放置时刻起算，存在可见 shader 时持续重绘。
 - **布局与生命周期**：区域按绝对行/列锚定，随文本滚动、回滚、输出平滑滚动移动，裁剪在终端网格内；显示后光标自动换到矩形下方行首；`CSI 2J`、备用屏切换、清除回滚会清理；最多 32 个 shader。语法错误只记日志，不影响终端。
 
@@ -31,6 +31,7 @@ header 使用空白分隔的 `key=value`：
 ./target/release/rsko-cli shader examples/plasma.glsl --id 1 --cols 50 --rows 20
 ./target/release/rsko-cli shader examples/full.glsl --id 2 --mode full --cols 50 --rows 20
 ./target/release/rsko-cli shader examples/cube_triangle.glsl --id 3 --mode full --cols 60 --rows 22
+./target/release/rsko-cli shader examples/rgb_triangle.glsl --id 4 --cols 50 --rows 20
 ./target/release/rsko-cli shader --delete 1
 ./target/release/rsko-cli shader --clear
 ```
