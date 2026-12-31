@@ -28,20 +28,20 @@ complete -c rsko-cli -n '__fish_use_subcommand' -a ansi-test -d '运行 ANSI/SGR
 complete -c rsko-cli -n '__fish_use_subcommand' -a wm -d '开关嵌套 Wayland 合成器插件'
 
 # image
-complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l width -x -d '目标宽度（像素，保持比例）'
-complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l height -x -d '目标高度（像素；与 --width 同用时作为 fit 框）'
-complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l scale -x -d '缩放比例（1.0 为原始大小）'
+complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l width -r -f -d '目标宽度（像素，保持比例）'
+complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l height -r -f -d '目标高度（像素；与 --width 同用时作为 fit 框）'
+complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l scale -r -f -d '缩放比例（1.0 为原始大小）'
 complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel' -l no-dither -d '禁用 Floyd–Steinberg 抖动'
-complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel; and __rsko_cli_can_complete_files' -a '(__fish_complete_path)' -d '图片文件'
+complete -c rsko-cli -n '__fish_seen_subcommand_from image img sixel; and __rsko_cli_can_complete_files' -F
 
 # shader
-complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l id -x -d '着色器矩形 ID（0 自动分配）'
-complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l cols -x -d '矩形宽度（单元格列数，默认 40）'
-complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l rows -x -d '矩形高度（单元格行数，默认 15）'
-complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l mode -x -a 'auto full shadertoy' -d '着色器模式：auto / full / shadertoy'
-complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l delete -x -d '删除指定 ID 的着色器'
+complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l id -r -f -d '着色器矩形 ID（0 自动分配）'
+complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l cols -r -f -d '矩形宽度（单元格列数，默认 40）'
+complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l rows -r -f -d '矩形高度（单元格行数，默认 15）'
+complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l mode -r -f -a 'auto full shadertoy' -d '着色器模式：auto / full / shadertoy'
+complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l delete -r -f -d '删除指定 ID 的着色器'
 complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl' -l clear -d '清空全部着色器'
-complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl; and __rsko_cli_can_complete_files' -a '(__fish_complete_path)' -d 'GLSL 源文件'
+complete -c rsko-cli -n '__fish_seen_subcommand_from shader glsl; and __rsko_cli_can_complete_files' -F
 
 # ansi-test
 complete -c rsko-cli -n '__fish_seen_subcommand_from ansi-test' -l no-animation -d '跳过休眠与 2 秒同步输出动画'
