@@ -7,7 +7,7 @@
 中文 | [English](README.en.md)
 
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.0-informational.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.4.1-informational.svg)](Cargo.toml)
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20WebGPU-lightgrey.svg)
 [![Build](https://img.shields.io/github/actions/workflow/status/mifongjvav/rsko/build.yml?branch=main&label=build)](https://github.com/mifongjvav/rsko/actions/workflows/build.yml)
@@ -21,7 +21,7 @@ rsko 是一个用 Rust + wgpu 编写的 GPU 终端模拟器，主要面向 Linux
 - **查找与链接**：`Ctrl+Shift+F` 增量查找（正则、大小写、整词、OSC 133 命令块范围）；URL 与本地路径悬停波浪线，`Ctrl+单击` 或 `Ctrl+Shift+U` 打开，`Ctrl+Shift+P` 复制路径，`Ctrl+Shift+X` 复制命令输出。
 - **标签页与概览**：`Ctrl+Shift+O` 打开概览，默认堆叠卡片样式，按 `S` 切换 3D 立方体样式；实时标签预览；Unix 下可把标签页拖为独立窗口或移动到其他 rsko 窗口。
 - **背景与进入动画**：背景默认关闭（`kind = "none"`），可为每个标签页配置图片、GLSL 或视频背景（视频需 `ffmpeg`/`ffprobe`）；支持 `cover` / `contain` / `stretch` / `center` / `tile` 裁剪、位置、偏移、缩放、透明度、压暗与模糊；进入或切换标签页时终端文字默认渐入并由小放大（Hyprland 风格弹簧缩放），配置背景后背景同时渐入并从大缩放到正常大小。
-- **动效**：`ui.spring_animations` 弹性动画（默认开启，所有缩放/滑动/切换/滚动/光标移动带过冲回弹）；Neovide 风格光标弹簧、拖尾与粒子；平滑滚动；新文本淡入；ANSI 闪烁淡入淡出；固定节奏帧提交。
+- **动效**：`ui.spring_animations` 弹性动画（默认开启，缩放/滑动/切换/光标移动与自动输出滚动带过冲回弹；手动滚轮/翻页滚动保持无回弹的平滑缓动）；Neovide 风格光标弹簧、拖尾与粒子；平滑滚动；新文本淡入；ANSI 闪烁淡入淡出；固定节奏帧提交。
 - **终端内 GLSL shader**：`rsko-cli shader` 在终端网格中实时渲染 fragment shader，内置 `iTime`、`iResolution` 等 uniform；协议与示例见 [docs/custom-shaders.md](docs/custom-shaders.md)。
 - **原生扩展**：ABI v2 动态库扩展，可热改配置、拦截输入输出、操作标签页并绘制覆盖层；格式与 API 见 [docs/extensions.md](docs/extensions.md)。
 - **辅助工具**：`rsko-cli` 提供 Sixel 图片输出、GLSL shader DCS、ANSI 测试与嵌套 Wayland WM 开关；附带 man page、fish/bash/zsh 补全与桌面条目。

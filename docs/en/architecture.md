@@ -49,7 +49,7 @@ shaders/
 
 ## Elastic animations
 
-- `ui.spring_animations` (enabled by default) controls the rebound effect: `app/anim.rs` provides overshooting back-out progress, an analytic under-damped spring step, and easing helpers; slide/scale/shift animations use elastic progress, smooth scrolling and the four cursor corners use under-damped springs, overview stack scrolling and cube rotation/pitch/zoom use lower damping, and background/text entry uses the Hyprland spring when enabled. Opacity fades stay monotonic.
+- `ui.spring_animations` (enabled by default) controls the rebound effect: `app/anim.rs` provides overshooting back-out progress, an analytic under-damped spring step, and easing helpers; slide/scale/shift animations use elastic progress, automatic smooth output scrolling (`ScrollAnim.elastic`) and the four cursor corners use under-damped springs (manual wheel/jump scrolling resets to non-elastic), overview stack scrolling and cube rotation/pitch/zoom use lower damping, and background/text entry uses the Hyprland spring when enabled. Opacity fades stay monotonic.
 
 ## Backgrounds and entry animation
 

@@ -119,6 +119,10 @@ pub struct ScrollAnim {
     pub target: f32,
     /// Velocity (lines/s) for the under-damped spring used by elastic mode.
     pub vel: f32,
+    /// Whether the current motion may use the elastic spring. Only automatic
+    /// output scrolling sets this; manual wheel/keyboard scrolling keeps the
+    /// non-bouncing ease so it does not feel dizzy.
+    pub elastic: bool,
     /// Skip decay for the first rendered frame after a fresh output-scroll
     /// impulse so an idle gap before the impulse does not eat the animation.
     pub skip_decay: bool,
@@ -1087,6 +1091,7 @@ impl App {
             tab.scroll.visual = 0.0;
             tab.scroll.target = 0.0;
             tab.scroll.vel = 0.0;
+            tab.scroll.elastic = false;
             tab.scroll.skip_decay = false;
             tab.selection = None;
             tab.drag = None;
@@ -1918,6 +1923,7 @@ impl State {
             self.scroll.visual = 0.0;
             self.scroll.target = 0.0;
             self.scroll.vel = 0.0;
+            self.scroll.elastic = false;
             self.scroll.skip_decay = false;
             self.scroll_accum = 0.0;
             self.zoom_accum = 0.0;
@@ -2094,7 +2100,7 @@ impl State {
             } else {
                 dt
             };
-            if cfg.ui.spring_animations {
+            if cfg.ui.spring_animations && self.scroll.elastic {
                 let omega = 6.0 / duration;
                 let (v, vel) = anim::spring_step(
                     self.scroll.visual,
@@ -2114,6 +2120,7 @@ impl State {
                 }
             } else {
                 self.scroll.vel = 0.0;
+                self.scroll.elastic = false;
                 let tau = duration / 3.0;
                 let k = 1.0 - (-dt_scroll / tau).exp();
                 self.scroll.visual += (self.scroll.target - self.scroll.visual) * k;
@@ -2124,6 +2131,7 @@ impl State {
         } else {
             self.scroll.visual = self.scroll.target;
             self.scroll.vel = 0.0;
+            self.scroll.elastic = false;
             self.scroll.skip_decay = false;
         }
 
@@ -2926,6 +2934,7 @@ impl App {
                 st.scroll.visual = 0.0;
                 st.scroll.target = 0.0;
                 st.scroll.vel = 0.0;
+                st.scroll.elastic = false;
                 st.scroll.skip_decay = false;
                 st.scroll_accum = 0.0;
                 st.zoom_accum = 0.0;
@@ -2986,6 +2995,7 @@ impl App {
                 st.scroll.visual = 0.0;
                 st.scroll.target = 0.0;
                 st.scroll.vel = 0.0;
+                st.scroll.elastic = false;
                 st.scroll.skip_decay = false;
                 let (win_w, win_h) = self
                     .window
@@ -3084,7 +3094,10 @@ impl App {
             st.term.alt_active,
         );
         if st.scroll.visual > old_visual + 0.001 {
+            // Automatic smooth output scrolling keeps the elastic spring.
             st.scroll.skip_decay = true;
+            st.scroll.elastic = true;
+            st.scroll.vel = 0.0;
         }
 
         // Terminal replies (DA, DSR, colors, kitty keyboard, ...).

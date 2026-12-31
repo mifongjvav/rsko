@@ -650,6 +650,7 @@ impl App {
                 st.term.scroll_to_bottom();
                 st.scroll.target = 0.0;
                 st.scroll.vel = 0.0;
+                st.scroll.elastic = false;
                 if !self.config.scrolling.smooth {
                     st.scroll.visual = 0.0;
                 }
@@ -857,6 +858,7 @@ impl App {
                         st.term.scroll_to_bottom();
                         st.scroll.target = 0.0;
                         st.scroll.vel = 0.0;
+                        st.scroll.elastic = false;
                         if !self.config.scrolling.smooth {
                             st.scroll.visual = 0.0;
                         }
@@ -1148,6 +1150,7 @@ impl App {
         st.term.scroll_to_bottom();
         st.scroll.target = 0.0;
         st.scroll.vel = 0.0;
+        st.scroll.elastic = false;
         if !self.config.scrolling.smooth {
             st.scroll.visual = 0.0;
         }
@@ -1178,6 +1181,10 @@ impl App {
         st.term
             .set_display_offset(off.round().clamp(0.0, max) as usize);
         st.scroll.target = off;
+        // Manual wheel/keyboard scrolling stays non-bouncing (dizzy otherwise);
+        // only automatic output scrolling enables the elastic scroll spring.
+        st.scroll.elastic = false;
+        st.scroll.vel = 0.0;
         if !smooth {
             st.scroll.visual = off;
         }

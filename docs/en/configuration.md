@@ -23,7 +23,7 @@ The comments in [`rsko.toml`](../../rsko.toml) also describe each field.
 
 ### Elastic animations (`ui.spring_animations`)
 
-Enabled by default (`true`). When on, movement, scaling, rotation, switching, and spring-based animations use overshooting elastic curves: overview open/close zoom, card pop-in/delete/shift, stack scrolling and cube rotation/pitch/zoom, tab rotation switching, find bar and context menu, smooth scrolling, cursor corner following, and background/text entry animations all overshoot and settle back. Set it to `false` to restore monotonic easing/critically damped motion. Opacity fades remain monotonic and are unaffected.
+Enabled by default (`true`). When on, movement, scaling, rotation, switching, and spring-based animations use overshooting elastic curves: overview open/close zoom, card pop-in/delete/shift, stack scrolling and cube rotation/pitch/zoom, tab rotation switching, find bar and context menu, automatic smooth output scrolling, cursor corner following, and background/text entry animations all overshoot and settle back. Manual wheel/page/jump scrolling stays smoothly damped without bounce to avoid dizziness. Set it to `false` to restore monotonic easing/critically damped motion. Opacity fades remain monotonic and are unaffected.
 
 ## Background (`[background]`)
 
